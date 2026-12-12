@@ -570,6 +570,43 @@ def task_body(task: dict[str, Any], *, parent_issue: int, parent_repo: str) -> s
     )
 
 
+def find_existing_task(
+    gh: GitHub,
+    *,
+    repo: str,
+    parent_issue: int,
+    parent_repo: str,
+    title: str,
+) -> dict[str, Any] | None:
+    """Найти уже открытую задачу того же родителя с тем же заголовком.
+
+    Тело задачи содержит строку «Родитель: {parent_repo}#{parent_issue}»
+    (см. task_body). Сравнение заголовков — по нормализованному тексту
+    (без регистра и лишних пробелов). Ошибка API — fail-open: вернём None,
+    и задача создастся как раньше. Ничего не закрываем.
+    """
+    try:
+        issues = gh.get_open_issues(repo)
+    except Exception as exc:  # noqa: BLE001 — fail-open: создаём как раньше
+        print(
+            f"[test-user] task dedup: cannot list open issues {repo}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    parent_line = f"Родитель: {parent_repo}#{parent_issue}"
+    norm_title = " ".join(str(title).split()).strip().lower()
+    for issue in issues or []:
+        if str(issue.get("state") or "").lower() != "open":
+            continue
+        body = str(issue.get("body") or "")
+        if parent_line not in body:
+            continue
+        issue_title = " ".join(str(issue.get("title") or "").split()).strip().lower()
+        if issue_title == norm_title:
+            return issue
+    return None
+
+
 def render_spec(issue: dict[str, Any], *, verdict: dict[str, Any] | None = None) -> str:
     """Снимок требований изначального ишью → SPEC.md проекта.
 
@@ -799,6 +836,20 @@ class GitHub:
 
     def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
         return self._request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+    def get_open_issues(self, repo: str) -> list[dict[str, Any]]:
+        """Открытые issues репо (с пагинацией) — для дедупликации задач."""
+        issues: list[dict[str, Any]] = []
+        for page in range(1, 11):  # 1000 issues — потолок
+            data = self._request(
+                "GET", f"/repos/{repo}/issues?state=open&per_page=100&page={page}"
+            ) or []
+            if not isinstance(data, list):
+                break
+            issues.extend(item for item in data if isinstance(item, dict))
+            if len(data) < 100:
+                break
+        return issues
 
     def create_issue(
         self, repo: str, title: str, body: str, labels: list[str] | None = None
@@ -1126,12 +1177,31 @@ def main(argv: list[str] | None = None) -> int:
             task_labels = ["harness:backlog"]
             if args.target_alias:
                 task_labels.append(f"target:{args.target_alias}")
-            created = core.create_issue(
-                parent_repo,
-                f"{prefix} {task['title'][:120]}",
-                body=task_body(task, parent_issue=args.issue, parent_repo=parent_repo),
-                labels=task_labels,
+            title = f"{prefix} {task['title'][:120]}"
+            # Дедупликация: если открытая задача того же родителя с таким же
+            # заголовком уже существует — переиспользуем её, не создаём дубль.
+            # Линковка sub_issue всё равно выполняется. Ошибка API — fail-open.
+            existing = find_existing_task(
+                core,
+                repo=parent_repo,
+                parent_issue=args.issue,
+                parent_repo=parent_repo,
+                title=title,
             )
+            if existing is not None:
+                created = existing
+                print(
+                    f"[test-user] task already exists: {parent_repo}#{existing.get('number')} "
+                    f"(дубль {title!r} — переиспользуем)",
+                    file=sys.stderr,
+                )
+            else:
+                created = core.create_issue(
+                    parent_repo,
+                    title,
+                    body=task_body(task, parent_issue=args.issue, parent_repo=parent_repo),
+                    labels=task_labels,
+                )
             # A4: задача становится саб-ишью родителя. Для линковки нужен
             # внутренний id issue (не номер); нет id в ответе — пропускаем,
             # отказ API add_sub_issue глотает сам (опциональное обогащение).

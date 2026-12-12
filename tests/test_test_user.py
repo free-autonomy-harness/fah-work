@@ -713,6 +713,7 @@ class FakeGH:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
         self.comments: list[dict] = []
+        self.open_issues: list[dict] = []
         self.create_issue_responses: list[dict] = [{"number": 101, "id": 5001}]
         self.add_sub_issue_results: list = [{"id": 1}]
 
@@ -724,6 +725,9 @@ class FakeGH:
 
     def get_comments(self, repo: str, number: int) -> list[dict]:
         return list(self.comments)
+
+    def get_open_issues(self, repo: str) -> list[dict]:
+        return list(self.open_issues)
 
     def comment(self, repo: str, number: int, body: str) -> dict:
         self.calls.append(("comment", repo, number))
@@ -816,6 +820,143 @@ class SubIssueLinkTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("add_sub_issue", [c[0] for c in gh.calls])
         self.assertEqual(summary["queued"][0]["sub_issue_linked"], False)
+
+
+class TaskDedupTest(unittest.TestCase):
+    """Дедупликация создания задач: не плодить дубли уже открытых задач
+    того же родителя с тем же заголовком."""
+
+    VERDICT_RAW = json.dumps({
+        "verdict": "new_tasks",
+        "aligned_with_issue": True,
+        "good": ["открывается"],
+        "broken": [],
+        "missing": [],
+        "tasks": [{"title": "Добавить rate limit", "details": "429 на флуд",
+                   "priority": "high", "from_issue": True}],
+    })
+
+    def _run_main(self, gh: FakeGH) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots",
+                                                  return_value=[]))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", return_value=(self.VERDICT_RAW, "model", [])))
+            stack.enter_context(mock.patch.object(tu, "MAX_TASKS_PER_RUN", 1))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}))
+            out = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            rc = tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+            ])
+        return rc, json.loads(out.getvalue())
+
+    def _existing_issue(self, number: int, title: str, body: str) -> dict:
+        return {
+            "id": 9000 + number,
+            "number": number,
+            "title": title,
+            "body": body,
+            "state": "open",
+        }
+
+    def test_existing_backlog_not_duplicated(self) -> None:
+        """Уже открытая задача того же родителя с таким же заголовком —
+        переиспользуем, create_issue не вызываем, но sub_issue линкуем."""
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Задача от тестирующего юзера (автономное ревью проекта).\n\n"
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        # create_issue не вызывался — дубль не создан
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(create_calls, [])
+        # но sub_issue линкуется (внутренний id существующего issue)
+        link_calls = [c for c in gh.calls if c[0] == "add_sub_issue"]
+        self.assertEqual(link_calls, [("add_sub_issue", "o/core", 13, 9077)])
+        # номер возвращён существующий
+        self.assertEqual(summary["queued"][0]["number"], 77)
+        self.assertEqual(summary["queued"][0]["sub_issue_linked"], True)
+
+    def test_new_task_created_when_no_existing(self) -> None:
+        """Нет подходящего открытого задания — создаём как раньше."""
+        gh = FakeGH()
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(summary["queued"][0]["number"], 101)
+
+    def test_different_title_not_duplicate(self) -> None:
+        """Другой заголовок — не дубль, создаём новую задачу."""
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(
+            77,
+            "[test-user] Изменить верстку",
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(summary["queued"][0]["number"], 101)
+
+    def test_different_parent_not_duplicate(self) -> None:
+        """Другой родитель — не дубль, создаём новую задачу."""
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Родитель: o/other#99\n\n## Что сделать\n...",
+        )]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(summary["queued"][0]["number"], 101)
+
+    def test_closed_existing_issue_not_a_duplicate(self) -> None:
+        """Закрытая задача того же родителя с тем же заголовком — не считается,
+        создаём новую."""
+        gh = FakeGH()
+        existing = self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )
+        existing["state"] = "closed"
+        gh.open_issues = [existing]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(summary["queued"][0]["number"], 101)
+
+    def test_api_error_fail_open_creates_anyway(self) -> None:
+        """Ошибка API при получении открытых issue — fail-open: создаём задачу
+        как раньше, не валим прогон."""
+        gh = FakeGH()
+
+        def failing_get_open(repo: str) -> list[dict]:
+            raise RuntimeError("api down")
+
+        gh.get_open_issues = failing_get_open
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(summary["queued"][0]["number"], 101)
 
 
 class TargetAliasTest(unittest.TestCase):
