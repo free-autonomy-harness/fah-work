@@ -889,6 +889,29 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(summary["queued"][0]["number"], 77)
         self.assertEqual(summary["queued"][0]["sub_issue_linked"], True)
 
+    def test_parent_issue_matches_exact_line(self) -> None:
+        """Parent #13 не совпадает с #135, но совпадает с реальной строкой #13."""
+        gh = FakeGH()
+        gh.open_issues = [
+            self._existing_issue(
+                135,
+                "[test-user] Добавить rate limit",
+                "Родитель: o/core#135\n\n## Что сделать\n...",
+            ),
+            self._existing_issue(
+                13,
+                "[test-user] Добавить rate limit",
+                "Родитель: o/core#13\n\n## Что сделать\n...",
+            ),
+        ]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [c for c in gh.calls if c[0] == "create_issue"],
+            [],
+        )
+        self.assertEqual(summary["queued"][0]["number"], 13)
+
     def test_new_task_created_when_no_existing(self) -> None:
         """Нет подходящего открытого задания — создаём как раньше."""
         gh = FakeGH()

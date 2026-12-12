@@ -593,13 +593,16 @@ def find_existing_task(
             file=sys.stderr,
         )
         return None
-    parent_line = f"Родитель: {parent_repo}#{parent_issue}"
+    parent_pattern = re.compile(
+        rf"(?m)^Родитель: {re.escape(parent_repo)}#{parent_issue}[ \t]*\r?$"
+    )
     norm_title = " ".join(str(title).split()).strip().lower()
     for issue in issues or []:
         if str(issue.get("state") or "").lower() != "open":
             continue
         body = str(issue.get("body") or "")
-        if parent_line not in body:
+        # Родитель должен совпасть целой строкой: #13 не является #135.
+        if not parent_pattern.search(body):
             continue
         issue_title = " ".join(str(issue.get("title") or "").split()).strip().lower()
         if issue_title == norm_title:
