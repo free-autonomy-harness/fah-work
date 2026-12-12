@@ -59,6 +59,11 @@ on:
           - "off"
           - "on"
         default: "off"
+      llm:
+        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = локальный OpenAI-compatible роутер (HARNESS_FREELLMAPI_BASE_URL, по умолчанию http://localhost:3001/v1; ключ — секрет FREELLMAPI_KEY; цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json). Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -263,8 +268,15 @@ jobs:
           # P5.5: хендофф между маршрутами — часть инструкций, поэтому язык
           # хендоффа должен совпадать с языком промпта.
           EN_PROMPT_RU_RESPONSE: ${{ inputs.en_prompt_ru_response == 'on' && '1' || '0' }}
+          # FreeLLMAPI opt-in (issue с маркером `llm: freellmapi` в теле):
+          # без маркера все значения пустые и поведение прежнее.
+          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}
+          FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && secrets.FREELLMAPI_KEY || '' }}
+          HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
+          LLM_MODE: ${{ inputs.llm || 'default' }}
         run: |
           echo "key slot: ${HARNESS_KEY_SLOT} (issue ${ISSUE})"
+          echo "llm: ${LLM_MODE}"
           bash work/scripts/run_agent.sh \
             "$PWD/target" \
             "$PWD/workspace" \

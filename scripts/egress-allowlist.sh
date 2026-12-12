@@ -72,6 +72,39 @@ if [[ -n "${ALLOWED_DOMAINS[$PROVIDER]:-}" ]]; then
     DOMAINS+=("${ALLOWED_DOMAINS[$PROVIDER]}")
 fi
 
+# FreeLLMAPI / custom OpenAI-compatible endpoint: allow exactly its host:port.
+# (localhost/127.0.0.1 внутри контейнера — это сам контейнер; роутер на хосте
+# доступен как host.docker.internal — см. --add-host в docker_command.)
+BASE_URL_IPS=()
+BASE_URL_PORT=""
+if [[ -n "${HERMES_BASE_URL:-}" ]]; then
+    bu_scheme="${HERMES_BASE_URL%%://*}"
+    bu_rest="${HERMES_BASE_URL#*://}"
+    bu_hostport="${bu_rest%%/*}"
+    bu_host="${bu_hostport%%:*}"
+    bu_port=""
+    if [[ "$bu_hostport" == *:* ]]; then
+        bu_port="${bu_hostport##*:}"
+    fi
+    if [[ -z "$bu_port" ]]; then
+        if [[ "$bu_scheme" == "https" ]]; then bu_port=443; else bu_port=80; fi
+    fi
+    if [[ "$bu_host" != "localhost" && "$bu_host" != "127.0.0.1" && "$bu_host" != "::1" && "$bu_host" != "[::1]" ]]; then
+        bu_ips=$(resolve_domain "$bu_host")
+        if [[ -z "$bu_ips" ]]; then
+            log "WARNING: could not resolve HERMES_BASE_URL host $bu_host"
+        else
+            while IFS= read -r ip; do
+                [[ -n "$ip" ]] && BASE_URL_IPS+=("$ip")
+            done <<< "$bu_ips"
+            BASE_URL_PORT="$bu_port"
+            log "Allowing HERMES_BASE_URL $bu_host:$bu_port -> ${BASE_URL_IPS[*]}"
+        fi
+    else
+        log "HERMES_BASE_URL=$HERMES_BASE_URL указывает на loopback; из контейнера хост доступен как host.docker.internal"
+    fi
+fi
+
 # Add always-allowed domains
 DOMAINS+=("${ALWAYS_ALLOWED[@]}")
 
@@ -120,6 +153,11 @@ for ip in "${ALLOWED_IPS[@]}"; do
     iptables -A OUTPUT -d "$ip" -p tcp --dport 443 -j ACCEPT
     # Also allow HTTP for some registries
     iptables -A OUTPUT -d "$ip" -p tcp --dport 80 -j ACCEPT
+done
+
+# Allow FreeLLMAPI/custom endpoint exactly at its port (может быть :3001 и т.п.)
+for ip in "${BASE_URL_IPS[@]+"${BASE_URL_IPS[@]}"}"; do
+    iptables -A OUTPUT -d "$ip" -p tcp --dport "$BASE_URL_PORT" -j ACCEPT
 done
 
 # Log dropped packets (for debugging); non-fatal if the kernel lacks xt_LOG.

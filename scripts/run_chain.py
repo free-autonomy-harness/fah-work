@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -94,9 +95,30 @@ ALLOWED_NVIDIA_MODELS = {
     NVIDIA_SUPER_VL,
 }
 
+# FreeLLMAPI / любой OpenAI-compatible роутер (напр. http://localhost:3001/v1).
+# Провайдер в манифесте при этом — ярлык "freellmapi"/"openai": Hermes для
+# произвольного OpenAI-compatible endpoint умеет только --provider custom
+# (роль ярлыка — chain selection + allowlist в validate_chain). Работает
+# только вместе с HERMES_BASE_URL; без неё цепочка прежняя (только nvidia).
+FREELLMAPI_PROVIDERS = ("openai", "freellmapi")
+
 
 class ChainError(RuntimeError):
     pass
+
+
+def hermes_base_url() -> str:
+    """HERMES_BASE_URL → нормализованный base URL OpenAI-compatible API ('' если не задан).
+
+    Ожидается схема http(s)://host[:port][/v1]; хвостовой '/' срезается.
+    Мусор — ChainError: лучше упасть на старте, чем слать запросы в никуда.
+    """
+    raw = os.environ.get("HERMES_BASE_URL", "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if not re.fullmatch(r"https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?", raw):
+        raise ChainError(f"HERMES_BASE_URL: ожидается http(s)://host[:port][/v1], получено {raw!r}")
+    return raw
 
 
 def log(message: str) -> None:
@@ -106,6 +128,7 @@ def log(message: str) -> None:
 def validate_chain(chain: list[dict[str, Any]]) -> None:
     if not chain:
         raise ChainError("model chain is empty")
+    base_url = hermes_base_url()
     names: set[str] = set()
     for route in chain:
         name = str(route.get("name") or "")
@@ -122,31 +145,41 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
                 raise ChainError(f"{name}: NVIDIA model not allowed: {model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
             if key_env != "NVIDIA_API_KEY":
                 raise ChainError(f"{name}: nvidia route must use NVIDIA_API_KEY")
-            preflight_params = route.get("preflight_params", {})
-            if not isinstance(preflight_params, dict) or set(preflight_params) - {
-                "max_tokens", "seed", "temperature", "top_p",
-                "frequency_penalty", "presence_penalty", "reasoning_effort",
-            }:
-                raise ChainError(f"{name}: invalid preflight_params")
-            timeout_seconds = route.get("timeout_seconds")
-            if not isinstance(timeout_seconds, int) or timeout_seconds <= 0:
-                raise ChainError(f"{name}: timeout_seconds must be positive int")
-            # Optional subagent config
-            subagent = route.get("subagent")
-            if subagent is not None:
-                if not isinstance(subagent, dict):
-                    raise ChainError(f"{name}: subagent must be an object")
-                enabled = subagent.get("enabled")
-                if enabled is not None and not isinstance(enabled, bool):
-                    raise ChainError(f"{name}: subagent.enabled must be boolean")
-                sub_model = subagent.get("model")
-                if sub_model is not None:
-                    if not isinstance(sub_model, str):
-                        raise ChainError(f"{name}: subagent.model must be string")
-                    if sub_model not in ALLOWED_NVIDIA_MODELS:
-                        raise ChainError(f"{name}: subagent model not allowed: {sub_model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
+        elif provider in FREELLMAPI_PROVIDERS:
+            if not base_url:
+                raise ChainError(
+                    f"{name}: provider {provider} требует HERMES_BASE_URL "
+                    "(OpenAI-compatible endpoint, напр. http://localhost:3001/v1)"
+                )
+            # model — id в роутере (свободный), key_env — любой ключ из окружения.
         else:
-            raise ChainError(f"{name}: unsupported provider {provider}")
+            raise ChainError(
+                f"{name}: unsupported provider {provider}"
+                + ("" if base_url else f" (non-nvidia провайдер требует HERMES_BASE_URL)")
+            )
+        preflight_params = route.get("preflight_params", {})
+        if not isinstance(preflight_params, dict) or set(preflight_params) - {
+            "max_tokens", "seed", "temperature", "top_p",
+            "frequency_penalty", "presence_penalty", "reasoning_effort",
+        }:
+            raise ChainError(f"{name}: invalid preflight_params")
+        timeout_seconds = route.get("timeout_seconds")
+        if not isinstance(timeout_seconds, int) or timeout_seconds <= 0:
+            raise ChainError(f"{name}: timeout_seconds must be positive int")
+        # Optional subagent config
+        subagent = route.get("subagent")
+        if subagent is not None:
+            if not isinstance(subagent, dict):
+                raise ChainError(f"{name}: subagent must be an object")
+            enabled = subagent.get("enabled")
+            if enabled is not None and not isinstance(enabled, bool):
+                raise ChainError(f"{name}: subagent.enabled must be boolean")
+            sub_model = subagent.get("model")
+            if sub_model is not None:
+                if not isinstance(sub_model, str) or not sub_model.strip():
+                    raise ChainError(f"{name}: subagent.model must be non-empty string")
+                if provider == "nvidia" and sub_model not in ALLOWED_NVIDIA_MODELS:
+                    raise ChainError(f"{name}: subagent model not allowed: {sub_model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
 
 
 def route_environment(route: dict[str, Any]) -> dict[str, str]:
@@ -671,11 +704,26 @@ def docker_command(
     egress_script = script_dir / "egress-allowlist.sh"
     provider = str(route["provider"])
     model = str(route["model"])
+    base_url = hermes_base_url()
+    # Hermes знает только --provider custom для произвольного OpenAI-compatible
+    # endpoint'а; "freellmapi"/"openai" из манифеста — ярлыки для chain/preflight,
+    # на CLI отдаём custom + --base-url. nvidia-маршруты идут как раньше.
+    hermes_provider = provider
+    base_url_args: list[str] = []
+    add_host_args: list[str] = []
+    if base_url and provider != "nvidia":
+        hermes_provider = "custom"
+        base_url_args = ["--base-url", base_url]
+        host = base_url.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[0].strip("[]")
+        if host == "host.docker.internal":
+            # Локальный роутер на хосте: из контейнера localhost != хост.
+            add_host_args = ["--add-host=host.docker.internal:host-gateway"]
     common = [
         "--provider",
-        provider,
+        hermes_provider,
         "-m",
         model,
+        *base_url_args,
         "--toolsets",
         "file,terminal",
         "--safe-mode",
@@ -719,6 +767,7 @@ def docker_command(
         # Capabilities needed for iptables inside container
         "--cap-add=NET_ADMIN",
         "--cap-add=NET_RAW",
+        *add_host_args,
         # Образ использует s6-overlay и должен стартовать как root/PID 1.
         # HERMES_UID/HERMES_GID переmap-ят пользователя hermes на host UID,
         # чтобы файлы в /workspace принадлежали runner-пользователю.
@@ -777,6 +826,14 @@ def run_route(
     if reset or not workspace.exists():
         reset_workspace(base, workspace)
     env_values = route_environment(route)
+    base_url = hermes_base_url()
+    if base_url:
+        # HERMES_BASE_URL видит egress-скрипт (allowlist) и процесс Hermes;
+        # OPENAI_* — дублирующий канал для openai-compatible транспорта.
+        # Секрет — тот же key_env, что и у маршрута, второе имя, тот же класс.
+        env_values["HERMES_BASE_URL"] = base_url
+        env_values["OPENAI_BASE_URL"] = base_url
+        env_values["OPENAI_API_KEY"] = env_values.get(str(route["key_env"]), "")
     # Write env file to RUNNER_TEMP (not out/) so secrets never land in the
     # uploaded harness-output artifact (gitleaks only scans workspace).
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))

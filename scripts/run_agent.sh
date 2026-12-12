@@ -36,10 +36,18 @@ fi
 mkdir -p "${WORKSPACE}" "${OUT}"
 
 # Start subagent monitor in background (if NVIDIA_API_KEY available)
+# FreeLLMAPI / custom OpenAI-compatible endpoint: подменяемая цепочка маршрутов
+# (роль ярлыка provider'а и т.п. задаётся в файле, см. model_chain.freellmapi.json).
+HERMES_CHAIN_FILE="${HERMES_CHAIN_FILE:-${SCRIPT_DIR}/model_chain.json}"
+
 MONITOR_PID=""
-if [[ -n "${NVIDIA_API_KEY:-}" ]]; then
+if [[ -n "${HERMES_BASE_URL:-}" ]]; then
+    # Монитор субагентов ходит в NVIDIA напрямую и с локальным роутером
+    # не совместим — выключаем, чтобы не спамить 401 в лог.
+    echo "[run_agent] HERMES_BASE_URL задан — subagent monitor отключён"
+elif [[ -n "${NVIDIA_API_KEY:-}" ]]; then
     echo "[run_agent] Starting subagent monitor..."
-    MONITOR_CHAIN_ARGS=(--chain "${SCRIPT_DIR}/model_chain.json")
+    MONITOR_CHAIN_ARGS=(--chain "${HERMES_CHAIN_FILE}")
     if [[ -n "${HERMES_SUBAGENT_MODEL:-}" ]]; then
         MONITOR_CHAIN_ARGS+=(--model "${HERMES_SUBAGENT_MODEL}")
     fi
@@ -80,7 +88,7 @@ trap cleanup EXIT INT TERM
 
 # Run the model chain
 python3 "${SCRIPT_DIR}/run_chain.py" \
-  --chain "${SCRIPT_DIR}/model_chain.json" \
+  --chain "${HERMES_CHAIN_FILE}" \
   --prompt "${PROMPT}" \
   --base "${BASE}" \
   --workspace "${WORKSPACE}" \

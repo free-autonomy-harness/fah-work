@@ -1,0 +1,12 @@
+[
+  {
+    "name": "freellmapi-auto",
+    "provider": "freellmapi",
+    "model": "auto",
+    "key_env": "FREELLMAPI_KEY",
+    "timeout_seconds": 3300,
+    "preflight_params": {
+      "max_tokens": 256
+    }
+  }
+]
