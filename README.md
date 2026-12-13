@@ -63,6 +63,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 | `scripts/fetch_issue.py` | промпт из issue + state + команды verify |
 | `scripts/notify.py` | dispatch `core/publish`, structured-диагностика |
 | `scripts/smoke_model.py` | smoke одного маршрута (`--preflight`, `--deep`) |
+| `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 15 штук): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
 | `scripts/egress-allowlist.sh` | iptables-белый список исходящих соединений контейнера |
 | `scripts/subagent_*.py` | субагенты: explore/review, atomic queue, route deadline |
 | `scripts/structured_memory.py`, `memory/playbook.md` | память агента (shadow / playbook / retrieved) |
