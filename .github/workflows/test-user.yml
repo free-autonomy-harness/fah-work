@@ -54,8 +54,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}
-  cancel-in-progress: true
+  # Serialize check+create for one issue repository.  The request ledger is
+  # rebuilt from GitHub; cancelling a run between POST and ledger write would
+  # leave a duplicate window.
+  group: work-test-user-${{ inputs.issue_repo }}
+  cancel-in-progress: false
 
 jobs:
   review:
@@ -165,6 +168,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-user-${{ github.event.inputs.issue }}
+          # Includes the rebuilt out/test-user-ledger.json materialized view
+          # and compact out/test-user-dedup.json duplicate explanations.
           path: |
             out/
           if-no-files-found: warn

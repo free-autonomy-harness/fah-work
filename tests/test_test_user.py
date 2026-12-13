@@ -729,6 +729,10 @@ class FakeGH:
     def get_open_issues(self, repo: str) -> list[dict]:
         return list(self.open_issues)
 
+    def get_issues(self, repo: str, *, state: str = "all") -> list[dict]:
+        self.calls.append(("get_issues", repo, state))
+        return list(self.open_issues)
+
     def comment(self, repo: str, number: int, body: str) -> dict:
         self.calls.append(("comment", repo, number))
         return {}
@@ -745,7 +749,17 @@ class FakeGH:
             response = self.create_issue_responses.pop(0)
         else:
             response = {"number": 101, "id": 5001}
-        return dict(response)
+        result = dict(response)
+        # Эмулируем GitHub source of truth: следующий reconciliation видит
+        # только что созданный issue.
+        self.open_issues.append({
+            **result,
+            "title": title,
+            "body": body,
+            "labels": list(labels or ()),
+            "state": "open",
+        })
+        return result
 
     def add_sub_issue(self, repo: str, parent_number: int, child_issue_id: int):
         self.calls.append(("add_sub_issue", repo, parent_number, child_issue_id))
@@ -949,9 +963,8 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(summary["queued"][0]["number"], 101)
 
-    def test_closed_existing_issue_not_a_duplicate(self) -> None:
-        """Закрытая задача того же родителя с тем же заголовком — не считается,
-        создаём новую."""
+    def test_closed_without_done_is_not_a_completed_duplicate(self) -> None:
+        """Закрытая без harness:done задача не подтверждает выполненный дубль."""
         gh = FakeGH()
         existing = self._existing_issue(
             77,
@@ -966,20 +979,38 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(summary["queued"][0]["number"], 101)
 
-    def test_api_error_fail_open_creates_anyway(self) -> None:
-        """Ошибка API при получении открытых issue — fail-open: создаём задачу
-        как раньше, не валим прогон."""
+    def test_closed_done_issue_blocks_duplicate(self) -> None:
+        """Closed+harness:done — completed witness: новый issue не создаётся."""
         gh = FakeGH()
-
-        def failing_get_open(repo: str) -> list[dict]:
-            raise RuntimeError("api down")
-
-        gh.get_open_issues = failing_get_open
+        existing = self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )
+        existing["state"] = "closed"
+        existing["labels"] = [{"name": "harness:done"}]
+        gh.open_issues = [existing]
         rc, summary = self._run_main(gh)
         self.assertEqual(rc, 0)
-        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
-        self.assertEqual(len(create_calls), 1)
-        self.assertEqual(summary["queued"][0]["number"], 101)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        self.assertEqual(summary["queued"][0]["number"], 77)
+        self.assertTrue(summary["queued"][0]["completed"])
+        self.assertEqual([c for c in gh.calls if c[0] == "add_sub_issue"], [])
+
+    def test_api_error_fail_closed_disables_create(self) -> None:
+        """Ошибка reconciliation запрещает create, но не роняет review."""
+        gh = FakeGH()
+
+        def failing_get_issues(repo: str, *, state: str = "all") -> list[dict]:
+            raise RuntimeError("api down")
+
+        gh.get_issues = failing_get_issues
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        self.assertIsNone(summary["queued"][0]["number"])
+        self.assertTrue(summary["queued"][0]["create_blocked"])
+        self.assertFalse(summary["ledger"]["reconciled"])
 
 
 class TargetAliasTest(unittest.TestCase):
