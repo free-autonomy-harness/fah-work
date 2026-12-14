@@ -579,9 +579,14 @@ def _main() -> int:
     meta_status = str((meta or {}).get("status") or "")
     # partial — маршруты не завершились, но правки сохранены и патч отдан:
     # это не «успех», но и не пустота, публикацию запускать надо.
-    failed = conclusion != "success" or (
-        meta is not None and meta_status not in ("success", "partial")
-    )
+    # meta.json — авторитетный учёт цепочки: status=success/partial туда
+    # пишет run_chain только после патча и гейтов успешного (возможно,
+    # позднего после 429/idle-kill предыдущих) маршрута. conclusion
+    # workflow_run может быть failure из-за шагов ПОСЛЕ агента
+    # (gitleaks/upload) — это не должно хоронить успешный маршрут: иначе
+    # issue помечался harness:failed, а publish не запускался.
+    meta_ok = meta is not None and meta_status in ("success", "partial")
+    failed = (conclusion != "success" or meta is not None) and not meta_ok
     subagents = (meta or {}).get("subagents") or {}
     if not isinstance(subagents, dict):
         subagents = {}

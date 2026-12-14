@@ -298,6 +298,11 @@ class SubagentMonitor:
                     self._record_usage(model, None)
                     errors.append(f"{model} attempt {attempt}: {type(exc).__name__}: {exc}"[:500])
                     if attempt < 3 and deadline - time.time() > 2:
+                        # 429: тот же маршрут за 1–2 с квоту не вернёт —
+                        # сразу следующий маршрут цепочки, а не retry
+                        # впустую (он есть в списке models).
+                        if getattr(exc, "code", None) == 429 or "429" in str(exc) or "Too Many Requests" in str(exc):
+                            break
                         time.sleep(min(2 ** (attempt - 1), max(0.0, deadline - time.time())))
                         continue
                     break

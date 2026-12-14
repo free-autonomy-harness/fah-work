@@ -1307,6 +1307,32 @@ def load_subagent_stats(out_dir: Path) -> dict[str, Any]:
     return empty
 
 
+def summarize_attempt_failures(attempts: list[dict[str, Any]]) -> str:
+    """Терминальная причина цепочки из ВСЕХ попыток, а не «all routes failed».
+
+    Включает упавшие preflight и route-попытки (429, idle-kill/no-progress,
+    timeout, reject гейтов verify/review — у них exit может быть 0, но
+    error заполнен на момент мутации attempt). Успешные попытки без ошибки
+    пропускаются. Если причин нет (бюджет исчерпан до первого маршрута) —
+    прежняя короткая форма.
+    """
+    parts: list[str] = []
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        error = " ".join(redact(str(attempt.get("error") or "")).split())
+        if attempt.get("exit") == 0 and not error:
+            continue
+        if not error:
+            error = f"exit={attempt.get('exit')}"
+        route = str(attempt.get("route") or "?")
+        kind = str(attempt.get("kind") or "route")
+        parts.append(f"{route} ({kind}): {error[:300]}")
+    if not parts:
+        return "all routes failed"
+    return "all routes failed: " + "; ".join(parts)
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -1610,8 +1636,9 @@ def _main(argv: list[str] | None = None) -> int:
         log(f"success via {route['name']}, files={len(files)}, subagents={meta['subagents']['calls']}")
         return 0
 
+    failure_error = summarize_attempt_failures(attempts)
     meta["status"] = "failed"
-    meta["error"] = "all routes failed"
+    meta["error"] = failure_error
     meta["subagents"] = load_subagent_stats(out_dir)
     if workspace.exists():
         try:
@@ -1632,7 +1659,7 @@ def _main(argv: list[str] | None = None) -> int:
         (out_dir / "meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        log("all routes failed and patch was rejected by gate — nothing to publish")
+        log(f"patch rejected by gate — nothing to publish: {failure_error}")
         return 1
 
     partial = save_partial_patch(base, workspace, out_dir, "final")
@@ -1648,7 +1675,7 @@ def _main(argv: list[str] | None = None) -> int:
                 "partial": True,
                 "files": partial["files"],
                 "patch_sha256": sha256(patch_path),
-                "error": "all routes failed; partial work preserved",
+                "error": failure_error + "; partial work preserved",
             }
         )
         meta["subagents"] = load_subagent_stats(out_dir)
@@ -1663,7 +1690,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     patch_path.unlink(missing_ok=True)
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    log("all routes failed")
+    log(failure_error)
     return 1
 
 

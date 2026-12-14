@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -872,7 +873,8 @@ class ChainTest(unittest.TestCase):
         import notify
 
         source = Path(notify.__file__).read_text(encoding="utf-8")
-        self.assertIn('meta_status not in ("success", "partial")', source)
+        self.assertIn('meta_status in ("success", "partial")', source)
+        self.assertIn("meta_ok", source)
 
     def test_review_rejection_removes_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1021,6 +1023,182 @@ class ChainTest(unittest.TestCase):
             body = (out / "route-r.log").read_text(encoding="utf-8")
             self.assertNotIn(key, body)
             self.assertIn("***", body)
+
+    def _fake_chain_argv(self, root: Path, chain: list[dict]) -> tuple[list[str], Path, Path, Path]:
+        base = root / "base"
+        workspace = root / "workspace"
+        out = root / "out"
+        out.mkdir(exist_ok=True)
+        base.mkdir(exist_ok=True)
+        git(base, "init", "-q")
+        git(base, "config", "user.name", "test")
+        git(base, "config", "user.email", "test@local")
+        (base / "README.md").write_text("base\n", encoding="utf-8")
+        git(base, "add", "-A")
+        git(base, "commit", "-qm", "base")
+        prompt_file = root / "prompt.txt"
+        prompt_file.write_text("do the task", encoding="utf-8")
+        chain_file = root / "chain.json"
+        chain_file.write_text(json.dumps(chain), encoding="utf-8")
+        argv = [
+            "--chain", str(chain_file), "--prompt", str(prompt_file),
+            "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+            "--target", "sandbox", "--issue", "194", "--base-sha", "a" * 40,
+        ]
+        return argv, base, workspace, out
+
+    def _fake_route(self, name: str, model: str) -> dict:
+        return {
+            "name": name, "provider": "nvidia", "model": model,
+            "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+        }
+
+    def test_audit_chain_429_then_idle_then_late_success_is_success(self) -> None:
+        """Аудит #194/#200: kimi 429 → glm idle-kill → mistral success.
+
+        Успешный поздний маршрут обязан дать success run (rc=0,
+        meta.status=success), а не failure из-за ранних попыток.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chain = [
+                self._fake_route("kimi", run_chain.NVIDIA_KIMI_K31_PRO),
+                self._fake_route("glm", run_chain.NVIDIA_GLM53_FLASH),
+                self._fake_route("mistral", run_chain.NVIDIA_MISTRAL_LARGE_4),
+            ]
+            argv, base, workspace, out = self._fake_chain_argv(root, chain)
+
+            def fake_run_route(route, **kwargs):
+                if route["name"] == "kimi":
+                    run_chain.reset_workspace(base, workspace)
+                    (workspace / "README.md").write_text("partial from kimi\n", encoding="utf-8")
+                    return {
+                        "route": "kimi", "exit": 2,
+                        "error": 'exit 2: HTTP 429: {"status":429,"title":"Too Many Requests"}',
+                        "failed": True, "failure": "HTTP 429: Too Many Requests",
+                    }
+                # Накопленная работа предыдущих маршрутов не сброшена.
+                self.assertFalse(kwargs["reset"])
+                self.assertEqual(
+                    (workspace / "README.md").read_text(encoding="utf-8"),
+                    "partial from kimi\n",
+                )
+                if route["name"] == "glm":
+                    return {
+                        "route": "glm", "exit": 137, "idle_killed": True,
+                        "error": "no progress for 1200.0s (idle limit 1200s), container killed",
+                    }
+                (workspace / "README.md").write_text("finished by mistral\n", encoding="utf-8")
+                return {"route": "mistral", "exit": 0, "error": None}
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), mock.patch.object(
+                run_chain,
+                "call_orchestrated_subagent",
+                side_effect=lambda *args, **kwargs: {
+                    "status": "completed",
+                    "result": "PASS" if kwargs["kind"] == "review" else "findings",
+                },
+            ):
+                self.assertEqual(run_chain._main(argv), 0)
+
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "success")
+            self.assertEqual(meta["route"], "mistral")
+            self.assertIsNone(meta["error"])
+            route_attempts = [a for a in meta["attempts"] if a.get("kind") == "route"]
+            self.assertEqual([a["route"] for a in route_attempts], ["kimi", "glm", "mistral"])
+            self.assertIn("HTTP 429", route_attempts[0]["error"])
+            self.assertIn("no progress", route_attempts[1]["error"])
+            self.assertIn("finished by mistral", (out / "patch.diff").read_text(encoding="utf-8"))
+
+    def test_all_routes_fail_terminal_error_collects_every_attempt_reason(self) -> None:
+        """Все маршруты упали: meta.error называет причину КАЖДОЙ попытки."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            chain = [
+                self._fake_route("kimi", run_chain.NVIDIA_KIMI_K31_PRO),
+                self._fake_route("glm", run_chain.NVIDIA_GLM53_FLASH),
+            ]
+            argv, base, workspace, out = self._fake_chain_argv(root, chain)
+            attempts_by_route = {
+                "kimi": {"route": "kimi", "exit": 2, "error": "exit 2: HTTP 429: Too Many Requests"},
+                "glm": {
+                    "route": "glm", "exit": 137, "idle_killed": True,
+                    "error": "no progress for 1200.0s (idle limit 1200s), container killed",
+                },
+            }
+            # Фейковые модели правок не оставляют: partial-патча нет,
+            # терминальный исход — честный failure.
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "run_route",
+                side_effect=lambda route, **kwargs: dict(attempts_by_route[route["name"]]),
+            ), mock.patch.object(
+                run_chain,
+                "call_orchestrated_subagent",
+                return_value={"status": "completed", "result": "findings"},
+            ):
+                self.assertEqual(run_chain._main(argv), 1)
+
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "failed")
+            self.assertTrue(meta["error"].startswith("all routes failed"))
+            self.assertIn("kimi", meta["error"])
+            self.assertIn("HTTP 429", meta["error"])
+            self.assertIn("glm", meta["error"])
+            self.assertIn("no progress for 1200", meta["error"])
+            self.assertFalse((out / "patch.diff").exists())
+
+    def test_summarize_attempt_failures_skips_successful_attempts(self) -> None:
+        summary = run_chain.summarize_attempt_failures([
+            {"kind": "preflight", "route": "kimi", "exit": 0, "error": None},
+            {"kind": "route", "route": "kimi", "exit": 2, "error": "HTTP 429\nsecond line"},
+            {"kind": "route", "route": "mistral", "exit": 0, "error": None},
+        ])
+        self.assertIn("kimi (route): HTTP 429 second line", summary)
+        self.assertNotIn("mistral", summary)
+        self.assertEqual(run_chain.summarize_attempt_failures([]), "all routes failed")
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("python3"), "need bash+python3")
+    def test_run_agent_wrapper_preserves_chain_exit_code(self) -> None:
+        """EXIT-trap cleanup не должен превращать exit 0 цепочки в 143.
+
+        Регрессия: `wait` после SIGTERM монитора возвращал 143, и при
+        `set -e` trap завершался этим кодом — шаг агента падал при
+        meta.json status=success. Стабы монитора/цепочки — фейковые.
+        """
+        for expected in (0, 1):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                scripts = root / "scripts"
+                scripts.mkdir()
+                (scripts / "run_agent.sh").write_text(
+                    (SCRIPTS / "run_agent.sh").read_text(encoding="utf-8"), encoding="utf-8"
+                )
+                (scripts / "subagent_monitor.py").write_text(
+                    "import time\ntime.sleep(60)\n", encoding="utf-8"
+                )
+                (scripts / "run_chain.py").write_text(
+                    "import os, sys\nsys.exit(int(os.environ.get('FAKE_CHAIN_EXIT', '0')))\n",
+                    encoding="utf-8",
+                )
+                env = dict(os.environ)
+                env.pop("HERMES_BASE_URL", None)
+                env["NVIDIA_API_KEY"] = "x" * 12
+                env["HARNESS_COMPLEXITY_GRADING"] = "0"
+                env["FAKE_CHAIN_EXIT"] = str(expected)
+                proc = subprocess.run(
+                    [
+                        "bash", str(scripts / "run_agent.sh"),
+                        str(root / "base"), str(root / "workspace"), str(root / "out"),
+                        str(root / "prompt.txt"), "sandbox", "194", "a" * 40, "[]",
+                    ],
+                    env=env, text=True, capture_output=True, timeout=60,
+                )
+                self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
 
     def test_partial_disabled_routes(self) -> None:
         # Test that partial disabled routes still work

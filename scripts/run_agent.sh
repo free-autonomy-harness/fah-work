@@ -68,19 +68,23 @@ else
     echo "[run_agent] NVIDIA_API_KEY not set, subagent monitor disabled"
 fi
 
-# Cleanup function
+# Cleanup function. ВАЖНО: все fallible-команды — с `|| true`. Скрипт идёт
+# под `set -e`, а cleanup висит на EXIT trap: падающий `wait` после SIGTERM
+# монитора (код 143) при set -e завершал trap с этим кодом и превращал
+# успешный run_chain (exit 0, поздний маршрут цепочки) в failure шага —
+# run помечался failed при meta.json status=success.
 cleanup() {
     if [[ -n "${MONITOR_PID}" ]]; then
         # Check if process exists before attempting to kill
         if kill -0 "${MONITOR_PID}" 2>/dev/null; then
             echo "[run_agent] Stopping subagent monitor (PID: ${MONITOR_PID})"
-            kill -TERM "${MONITOR_PID}" 2>/dev/null
-            sleep 1
+            kill -TERM "${MONITOR_PID}" 2>/dev/null || true
+            sleep 1 || true
             if kill -0 "${MONITOR_PID}" 2>/dev/null; then
                 echo "[run_agent] Monitor still alive, sending SIGKILL"
-                kill -KILL "${MONITOR_PID}" 2>/dev/null
+                kill -KILL "${MONITOR_PID}" 2>/dev/null || true
             fi
-            wait "${MONITOR_PID}" 2>/dev/null
+            wait "${MONITOR_PID}" 2>/dev/null || true
         fi
     fi
 }

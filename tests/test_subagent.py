@@ -193,6 +193,33 @@ class SubagentStatsTest(unittest.TestCase):
             self.assertEqual(data["requests"][0]["status"], "completed")
             self.assertEqual(data["requests"][0]["model"], "second")
 
+    def test_monitor_429_moves_to_next_model_without_same_model_retries(self) -> None:
+        """429 на первой модели: сразу следующий маршрут, не 3 retry той же."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            monitor = SubagentMonitor(
+                workspace=workspace,
+                api_key="x" * 12,
+                models=["first", "second"],
+                stats_file=root / "out" / "subagents.json",
+            )
+            seen: list[str] = []
+
+            def fake_call(prompt, system_prompt, timeout, model=None, usage_cb=None):
+                seen.append(str(model))
+                if model == "first":
+                    raise RuntimeError("NVIDIA API 429: Too Many Requests")
+                return "continued"
+
+            request = SubagentRequest.create("general", "Continue work")
+            with mock.patch.object(monitor, "_call_nvidia", side_effect=fake_call):
+                response = monitor._execute_subagent(request)
+            self.assertEqual(seen, ["first", "second"])
+            self.assertEqual(response.status, "completed")
+            self.assertEqual(response.result, "continued")
+
     def test_long_subagent_uses_route_deadline_not_120_seconds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)

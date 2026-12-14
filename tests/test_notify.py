@@ -305,6 +305,88 @@ class NotifyTest(unittest.TestCase):
             self.assertIn("mistral: success / 840 s", body)
             self.assertNotIn("PROMPT_SENTINEL", body)
 
+    def test_meta_success_overrides_workflow_conclusion_failure(self) -> None:
+        """Поздний успешный маршрут при красном conclusion шага — не failure.
+
+        meta.json status=success пишет run_chain только после патча и
+        гейтов; conclusion=failure после агента (trap/gitleaks/upload)
+        не должен помечать issue harness:failed и блокировать publish.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            artifact = tmp_path / "artifact"
+            artifact.mkdir()
+            (artifact / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "target": "sandbox",
+                        "issue": 194,
+                        "status": "success",
+                        "route": "mistral",
+                        "model": "mistralai/mistral-large-4-1t-a52b",
+                        "attempts": [
+                            {"kind": "route", "route": "kimi", "exit": 2,
+                             "duration_s": 10, "error": "exit 2: HTTP 429"},
+                            {"kind": "route", "route": "glm", "exit": 137,
+                             "duration_s": 1200, "error": "no progress"},
+                            {"kind": "route", "route": "mistral", "exit": 0,
+                             "duration_s": 840, "error": None},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            event_path = tmp_path / "event.json"
+            event_path.write_text(
+                json.dumps(
+                    {
+                        "workflow_run": {
+                            "id": 777,
+                            "name": "agent sandbox issue-194",
+                            "conclusion": "failure",
+                            "html_url": "https://example.test/run",
+                            "repository": {"full_name": "o/harness-work"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[tuple[str, str, dict | None]] = []
+
+            def fake_api(method: str, path: str, token: str, data: dict | None = None):
+                calls.append((method, path, data))
+                if method == "GET" and "/comments?" in path:
+                    return []
+                if method == "GET" and path == "/repos/o/harness-core":
+                    return {"default_branch": "main"}
+                return None
+
+            env = {
+                "GH_TOKEN": "x" * 12,
+                "CORE_REPO": "o/harness-core",
+                "WORK_REPO": "o/harness-work",
+                "ARTIFACT_DIR": str(artifact),
+                "GITHUB_EVENT_PATH": str(event_path),
+                "HARNESS_BOT_LOGIN": BOT,
+            }
+            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
+                os.environ, env, clear=False
+            ):
+                self.assertEqual(notify.main(), 0)
+
+            labels_posts = [
+                d for m, p, d in calls
+                if m == "POST" and p.endswith("/labels") and d
+            ]
+            self.assertFalse(
+                any("harness:failed" in (d.get("labels") or []) for d in labels_posts),
+                labels_posts,
+            )
+            self.assertIn(
+                ("POST", "/repos/o/harness-core/actions/workflows/publish.yml/dispatches"),
+                [(m, p) for m, p, _ in calls],
+            )
+
     def test_update_state_preserves_trailing_cost_report(self) -> None:
         """Хвост комментария (cost-отчёт прошлого прогона) не стирается без нового."""
         existing = [
