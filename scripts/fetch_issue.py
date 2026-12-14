@@ -92,9 +92,10 @@ def render(template: str, values: dict[str, object]) -> str:
 
 
 STATE_MARKER = "<!-- harness-state v1 -->"
-# Первый ```json-блок после маркера. Комментарий может содержать несколько
+# Первый fenced-блок после маркера. Комментарий может содержать несколько
 # блоков (state + цитаты/отчёт), поэтому склеивать всё от `{` до `}` нельзя.
-FENCED_JSON_RE = re.compile(r"```json\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+# `json` может быть отделён пробелом: "``` json".
+FENCED_JSON_RE = re.compile(r"```\s*json\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 FENCED_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*(.*?)\s*```", re.DOTALL)
 
 

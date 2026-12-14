@@ -221,6 +221,21 @@ class FetchIssueTest(unittest.TestCase):
             state = fetch_issue.load_state("t", "o/r", 1, bot_login="bot[bot]")
         self.assertEqual(state, {"iteration": 2})
 
+    def test_load_state_accepts_space_after_fence(self) -> None:
+        """Fence с пробелом: "``` json" тоже валидный state-блок."""
+        comments = [
+            {
+                "user": {"login": "bot[bot]"},
+                "body": (
+                    fetch_issue.STATE_MARKER
+                    + "\n``` json\n" + json.dumps({"iteration": 3}) + "\n```\n"
+                ),
+            }
+        ]
+        with mock.patch.object(fetch_issue, "api_get", return_value=comments):
+            state = fetch_issue.load_state("t", "o/r", 1, bot_login="bot[bot]")
+        self.assertEqual(state, {"iteration": 3})
+
     def test_known_models_reads_actual_chain_file(self) -> None:
         """M19: модели берутся из HERMES_CHAIN_FILE (freellmapi), не из дефолта."""
         with mock.patch.dict(

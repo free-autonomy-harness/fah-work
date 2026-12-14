@@ -1248,6 +1248,31 @@ class ChainTest(unittest.TestCase):
             self.assertEqual(meta["status"], "partial")
             self.assertIn("second partial", (out / "patch.diff").read_text(encoding="utf-8"))
 
+    def test_timeout_error_reports_actual_attempt_timeout(self) -> None:
+        """TimeoutExpired: в сообщении фактический лимит попытки, не исходный."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+
+            def fake_run(cmd, **kwargs):
+                if len(cmd) > 1 and cmd[1] == "run":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                    deadline=time.monotonic() + 5.5,
+                )
+            # Остаток бюджета (5s), а не полный timeout маршрута (10s).
+            self.assertEqual(attempt["error"], "timeout after 5s")
+            self.assertIn("timeout after 5s", (out / "route-r.log").read_text(encoding="utf-8"))
+
     def test_partial_disabled_routes(self) -> None:
         # Test that partial disabled routes still work
         chain = [

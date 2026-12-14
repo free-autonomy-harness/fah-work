@@ -503,6 +503,12 @@ class PublishDispatchTest(unittest.TestCase):
         bodies = comment_bodies(calls)
         self.assertIn('"publish": {', bodies)
         self.assertIn('"state": "failed"', bodies)
+        # Как и на пути падения агента: active снят, failed поставлен.
+        paths = [(method, path) for method, path, _ in calls]
+        self.assertIn(
+            ("DELETE", "/repos/o/harness-core/issues/10/labels/harness%3Aactive"), paths
+        )
+        self.assertIn(("POST", "/repos/o/harness-core/issues/10/labels"), paths)
 
     def test_dispatch_success_reports_dispatched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

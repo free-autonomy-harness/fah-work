@@ -181,6 +181,17 @@ class PreflightEndpointTest(unittest.TestCase):
         self.assertEqual(url, "http://localhost:3001/v1/chat/completions")
         self.assertEqual(keys, ["FREELLMAPI_KEY", "NVIDIA_API_KEY"])
 
+    def test_resolve_endpoint_maps_host_gateway_to_host_loopback(self) -> None:
+        """Preflight идёт с хоста, где host.docker.internal на Linux не резолвится."""
+        with mock.patch.dict(
+            os.environ,
+            {"HERMES_BASE_URL": "http://host.docker.internal:3001/v1"},
+            clear=False,
+        ):
+            url, keys = preflight_once.resolve_endpoint()
+        self.assertEqual(url, "http://127.0.0.1:3001/v1/chat/completions")
+        self.assertEqual(keys, ["FREELLMAPI_KEY", "NVIDIA_API_KEY"])
+
     def test_resolve_endpoint_rejects_garbage(self) -> None:
         with mock.patch.dict(os.environ, {"HERMES_BASE_URL": "localhost:3001"}, clear=False):
             with self.assertRaises(RuntimeError):
@@ -241,11 +252,11 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
 
-    def test_agent_yml_default_base_url_uses_host_gateway(self) -> None:
-        """localhost:3001 из контейнера недостижим: дефолт — host.docker.internal."""
+    def test_agent_yml_default_base_url_is_host_local(self) -> None:
+        """Дефолт workflow — localhost: preflight идёт С ХОСТА, а контейнерный
+        URL (host.docker.internal) делает run_chain при запуске маршрута."""
         text = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
-        self.assertIn("host.docker.internal:3001", text)
-        self.assertNotIn("|| 'http://localhost:3001/v1'", text)
+        self.assertIn("|| 'http://localhost:3001/v1'", text)
 
     def test_egress_script_rewrites_loopback_and_allows_port(self) -> None:
         """Egress разрешает именно порт роутера на host-gateway."""

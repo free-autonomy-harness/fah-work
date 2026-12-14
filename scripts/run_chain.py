@@ -1040,6 +1040,8 @@ def run_route(
         }
     except subprocess.TimeoutExpired as exc:
         subprocess.run(["docker", "rm", "-f", container_name], text=True, capture_output=True)
+        # Фактический лимит попытки (остаток бюджета), а не исходный timeout.
+        attempt_timeout = getattr(exc, "timeout", None) or timeout
         out = (exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = (exc.stderr or b"") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         if isinstance(out, bytes):
@@ -1053,7 +1055,7 @@ def run_route(
             out_dir,
             str(route["name"]),
             stdout=out,
-            stderr=f"timeout after {timeout}s\n{err}",
+            stderr=f"timeout after {attempt_timeout}s\n{err}",
             events=events,
             secrets=list(env_values.values()),
         )
@@ -1063,7 +1065,7 @@ def run_route(
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),
             "idle_killed": bool(idle_state.get("killed")),
-            "error": f"timeout after {timeout}s",
+            "error": f"timeout after {attempt_timeout}s",
         }
     except OSError as exc:
         return {
@@ -1511,10 +1513,6 @@ def _main(argv: list[str] | None = None) -> int:
         disabled = set()
     elif len(available_routes) < len(chain):
         log(f"WARNING: {len(chain) - len(available_routes)} route(s) disabled by smoke gate: {', '.join(disabled)}")
-    # Патч, который отклонил гейт (verify/review), публиковать нельзя:
-    # отличаем это от «модель не успела доделать» — такой результат отдаём
-    # как частичный.
-    gate_rejected = False
     monitor_enabled = subagent_monitor_enabled()
     if not monitor_enabled:
         # FreeLLMAPI/custom endpoint: монитор субагентов не запускается
@@ -1658,20 +1656,14 @@ def _main(argv: list[str] | None = None) -> int:
             patch_path.unlink(missing_ok=True)
             log(f"route {route['name']} produced no patch: {exc}")
             continue
-        # Новый патч: reject прошлого патча к нему больше не относится.
-        gate_rejected = False
 
         if verify_checks:
             try:
                 check_results = verify_patch(base, workspace, verify_checks, args.target, patch=patch_path)
             except ChainError as exc:
                 attempt["error"] = str(exc)
-                gate_rejected = True
                 patch_path.unlink(missing_ok=True)
                 reset_workspace(base, workspace)
-                # Workspace снова чистый: reject не должен блокировать
-                # partial-результат следующих маршрутов.
-                gate_rejected = False
                 log(f"route {route['name']} could not be verified: {exc}")
                 continue
             attempt["verify"] = check_results
@@ -1681,15 +1673,11 @@ def _main(argv: list[str] | None = None) -> int:
                     f"{c['name']}: {c.get('error') or 'exit!=0'}" for c in failed
                 )
                 attempt["error"] = f"verify failed: {detail}"
-                gate_rejected = True
                 log(f"route {route['name']} rejected by verify: {detail}")
                 # Патч отклонён: не оставляем его в артефакте для publish
                 # и не тащим отклонённые правки в следующий маршрут.
                 patch_path.unlink(missing_ok=True)
                 reset_workspace(base, workspace)
-                # Workspace снова чистый: reject не должен блокировать
-                # partial-результат следующих маршрутов.
-                gate_rejected = False
                 continue
 
         if monitor_enabled:
@@ -1718,12 +1706,8 @@ def _main(argv: list[str] | None = None) -> int:
                     "independent review rejected patch: "
                     + (review.get("error") or review_text[:500] or "no PASS verdict")
                 )
-                gate_rejected = True
                 patch_path.unlink(missing_ok=True)
                 reset_workspace(base, workspace)
-                # Workspace снова чистый: reject не должен блокировать
-                # partial-результат следующих маршрутов.
-                gate_rejected = False
                 log(attempt["error"])
                 continue
         else:
@@ -1762,17 +1746,8 @@ def _main(argv: list[str] | None = None) -> int:
     # работы — и ноль артефактов), теперь publish увидит PR и человек сможет
     # продолжить или откатить. Решение о мерже всё равно за гейтами.
     #
-    # Исключение: если работу отклонил гейт (verify/review), публиковать её
-    # нельзя — иначе обошли бы ревью. Частичный результат честно остаётся
-    # только в артефакте (patch-partial-*.patch) для разбора.
-    if gate_rejected:
-        patch_path.unlink(missing_ok=True)
-        (out_dir / "meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        log("all routes failed and patch was rejected by gate — nothing to publish")
-        return 1
-
+    # Отклонённые гейтом правки сюда не попадают: при reject патч удаляется,
+    # а workspace сбрасывается (см. verify/review выше).
     partial = save_partial_patch(base, workspace, out_dir, "final")
     if partial:
         try:

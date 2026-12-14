@@ -765,6 +765,14 @@ def _main() -> int:
         work_repo=work_repo,
     ):
         detail = "dispatch core/publish не удался"
+        # Как и на пути падения агента: не держим задачу активной после сбоя.
+        api("DELETE", f"/repos/{core_repo}/issues/{issue}/labels/harness%3Aactive", token)
+        api(
+            "POST",
+            f"/repos/{core_repo}/issues/{issue}/labels",
+            token,
+            {"labels": ["harness:failed"]},
+        )
         update_progress(token, core_repo, issue, "publish", "failed", detail, url=agent_url)
         print(f"publish dispatch FAILED: {target} #{issue} run={run_id}")
         kick_integrations("publish_failed", f"[{target}] #{issue}", detail=detail, url=agent_url)
