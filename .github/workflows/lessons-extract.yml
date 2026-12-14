@@ -8,8 +8,9 @@ name: work / lessons-extract
 #   verify-результаты), модель их формулирует, но не выдумывает;
 # * невалидный ответ модели/урок → карантин, в снапшот не попадает
 #   (fail-closed);
-# * публикация идёт через доверенный публикатор core (`publish_lessons.py`),
-#   PR открывается в harness-work и НЕ мержается автоматически.
+# * публикация идёт через доверенный публикатор fah-shell
+#   (`publish_lessons.py`), PR открывается в harness-work и НЕ мержается
+#   автоматически.
 #
 # Входы (run_id и т.п.) идут только через env — CV103: пользовательский
 # input нельзя интерполировать в run-блок (GitHub подставит его до bash).
@@ -45,14 +46,29 @@ jobs:
           path: work
           persist-credentials: false
 
-      # Публикатор и схема живут в core; extractor — в work. Рядом: два
-      # checkout'а, один путь публикации (work/scripts) — схема урока берётся
-      # из harness-work (единственный источник истины).
-      - name: Checkout core
+      # Публикатор и схема живут в fah-shell; extractor — в work. Рядом: два
+      # checkout'а, один путь публикации (work/memory) — валидация схемы и в
+      # extractor, и в публикаторе идёт по structured_memory из fah-shell
+      # (parity с work-копией): extractor получает её через
+      # --structured-memory-dir, публикатор — через --work-scripts.
+      # Чекаут fah-shell — отдельным узким App-токеном (contents: read только
+      # на fah-shell): `repositories:` ждёт ИМЯ без owner (CV107).
+      - name: Fah-shell read token
+        id: fah-shell-read
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: fah-shell
+          permission-contents: read
+
+      - name: Checkout fah-shell
         uses: actions/checkout@v4
         with:
-          repository: free-autonomy-harness/harness-core
-          path: core
+          repository: free-autonomy-harness/fah-shell
+          token: ${{ steps.fah-shell-read.outputs.token }}
+          path: fah-shell
           persist-credentials: false
 
       - uses: actions/setup-python@v5
@@ -108,17 +124,19 @@ jobs:
             --work-repo "$WORK_REPO" \
             --out draft.json \
             --quarantine memory/quarantine \
-            --facts-out facts.json
+            --facts-out facts.json \
+            --structured-memory-dir fah-shell/scripts
 
       - name: Publish snapshot and EXPERIENCE.md
         run: |
-          # Публикатор — доверенный процесс core: валидация схемы, карантин,
-          # дедуп по id, versioned snapshot, регенерация EXPERIENCE.md.
-          python3 core/scripts/publish_lessons.py publish \
+          # Публикатор — доверенный процесс fah-shell: валидация схемы
+          # (structured_memory из fah-shell/scripts), карантин, дедуп по id,
+          # versioned snapshot, регенерация EXPERIENCE.md.
+          python3 fah-shell/scripts/publish_lessons.py publish \
             --draft draft.json \
             --snapshot work/memory/published.json \
             --quarantine memory/quarantine/publish \
-            --work-scripts work/scripts \
+            --work-scripts fah-shell/scripts \
             --report report.json
 
       - name: Open PR with new snapshot
@@ -153,7 +171,7 @@ jobs:
             echo "- Добавлено уроков: ${ADDED}; в карантине: ${QUARANTINED}."
             echo "- Snapshot version: ${VERSION}; уроков с контрастом (evidence_contrast): ${WITH_CONTRAST} из ${TOTAL}."
             echo "- Факты прогона: только артефакт (meta.json, route-*-answer.md, verify); модель формулирует текст."
-            echo "- Валидация схемы: structured_memory.validate_lesson (URL/секреты/CoT — в карантин)."
+            echo "- Валидация схемы: structured_memory.validate_lesson из fah-shell (URL/секреты/CoT — в карантин)."
             echo "- PR не мержатся автоматически: оператор смотрит дифф перед merge."
           } > pr-body.md
           gh pr create --repo "$WORK_REPO" \

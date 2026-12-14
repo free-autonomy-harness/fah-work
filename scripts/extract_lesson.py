@@ -2,9 +2,8 @@
 """P1.1: харнес сам извлекает урок из артефакта верифицированного прогона.
 
 Вход: id прогона `work / agent` (или уже скачанный каталог артефакта).
-Выход: `draft.json` в формате `core/memory/draft.json` (`{"lessons": [...]}`) —
-тот же формат, который принимает доверенный публикатор
-`core/scripts/publish_lessons.py publish`.
+Выход: `draft.json` в формате `{"lessons": [...]}` — тот же формат, который
+принимает доверенный публикатор `fah-shell/scripts/publish_lessons.py publish`.
 
 Принципы (fail-closed):
 - факты берутся ТОЛЬКО из артефакта прогона (meta.json, `route-*-answer.md`,
@@ -12,8 +11,11 @@
 - модель обязана вернуть строгий JSON; мусор/пусто/не-JSON → ошибка, урок не
   создаётся;
 - каждый урок проверяется `structured_memory.validate_lesson` (strict=True);
-  невалидный урок уходит в карантин `memory/quarantine/<id>.json` и НЕ попадает
-  в draft (значит — и в снапшот);
+  по умолчанию схема — work-копия рядом, `--structured-memory-dir` берёт
+  `structured_memory.py` из явного каталога (workflow `lessons-extract`
+  передаёт `fah-shell/scripts` — parity с work-копией); невалидный урок
+  уходит в карантин `memory/quarantine/<id>.json` и НЕ попадает в draft
+  (значит — и в снапшот);
 - секреты и URL в тексте урока запрещены схемой (FORBIDDEN/STRICT_FORBIDDEN).
 
 Никакой сети, кроме GitHub API (артефакт прогона) и NVIDIA NIM (текст урока).
@@ -21,6 +23,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -534,17 +537,53 @@ def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
     return lesson
 
 
+def load_structured_memory(directory: Path | None = None) -> Any:
+    """Модуль схемы урока: work-копия по умолчанию, явный каталог — оттуда.
+
+    Загрузка по пути файла (без кэша `sys.modules`), как в публикаторе
+    fah-shell. Отсутствующий/битый модуль — ExtractError (fail-closed):
+    тихий откат на другую копию изменил бы схему валидации молча.
+    """
+    if directory is None:
+        return structured_memory
+    candidate = Path(directory) / "structured_memory.py"
+    if not candidate.is_file():
+        raise ExtractError(
+            f"structured_memory.py not found in {directory}: "
+            "checkout fah-shell рядом (см. workflow lessons-extract.yml)"
+        )
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "structured_memory_external", candidate
+        )
+        if spec is None or spec.loader is None:
+            raise ExtractError(f"structured_memory.py не загружается из {candidate}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except ExtractError:
+        raise
+    except Exception as exc:  # битый модуль схемы — fail-closed, не fallback
+        raise ExtractError(f"structured_memory.py из {candidate} не загрузился: {exc}") from exc
+    return module
+
+
 def validate_lesson(
     raw: dict[str, Any],
     *,
     run_id: str | None = None,
     issue: int | None = None,
     target: str | None = None,
+    memory: Any = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Проверить урок по схеме harness-work. Возвращает (lesson, error)."""
+    """Проверить урок по схеме structured_memory. Возвращает (lesson, error).
+
+    `memory` — модуль схемы (по умолчанию work-копия); workflow передаёт
+    копию из fah-shell/scripts (parity — см. load_structured_memory).
+    """
+    validator = memory if memory is not None else structured_memory
     candidate = _coerce_ints(raw) if isinstance(raw, dict) else raw
     try:
-        lesson = structured_memory.validate_lesson(candidate, strict=True)
+        lesson = validator.validate_lesson(candidate, strict=True)
     except ValueError as exc:
         return None, str(exc)
     if not str(lesson.get("evidence_contrast") or "").strip():
@@ -552,7 +591,7 @@ def validate_lesson(
         # карантин публикатора, а не в снапшот.
         return None, "evidence_contrast is required on the publish path"
     try:
-        structured_memory.parse_created_at(lesson.get("created_at"))
+        validator.parse_created_at(lesson.get("created_at"))
     except (ValueError, TypeError, OverflowError) as exc:
         return None, f"created_at must be timezone-aware ISO-8601: {exc}"
     if run_id and str(run_id) not in str(lesson.get("source_run") or ""):
@@ -634,10 +673,13 @@ def extract_lesson(
     api_key: str = "",
     timeout: int = 300,
     github: Any = None,
+    structured_memory_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Собрать факты → спросить модель → проверить уроки → записать draft.json."""
     if not run_id and not artifact_dir:
         raise ExtractError("either --run-id or --artifact-dir is required")
+    # Схема валидации грузится до сети/модели: битый путь — fail-closed сразу.
+    memory = load_structured_memory(structured_memory_dir)
 
     run: dict[str, Any] | None = None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -685,7 +727,7 @@ def extract_lesson(
         quarantined: list[str] = []
         for raw in raw_lessons:
             lesson, error = validate_lesson(
-                raw, run_id=run_id, issue=issue, target=target
+                raw, run_id=run_id, issue=issue, target=target, memory=memory
             )
             if lesson is None:
                 quarantined.append(
@@ -741,6 +783,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quarantine", type=Path, default=Path("memory/quarantine"))
     parser.add_argument("--facts-out", type=Path, default=None)
     parser.add_argument("--model", default="", help="override LESSON_MODEL")
+    parser.add_argument(
+        "--structured-memory-dir",
+        type=Path,
+        default=None,
+        help="каталог с structured_memory.py для валидации (по умолчанию — "
+        "scripts/ этого репозитория; workflow lessons-extract передаёт "
+        "fah-shell/scripts)",
+    )
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args(argv)
 
@@ -755,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
             model=resolve_model(args.model),
             api_key=os.environ.get("NVIDIA_API_KEY", ""),
             timeout=args.timeout,
+            structured_memory_dir=args.structured_memory_dir,
         )
     except ExtractError as exc:
         print(f"error: {exc}", file=sys.stderr)
