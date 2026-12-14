@@ -37,6 +37,30 @@ def prompt_language() -> str:
     return LANG_EN if env_flag(EN_PROMPT_RU_RESPONSE_ENV) else LANG_RU
 
 
+def features_report() -> dict[str, object]:
+    """Фактические arm-фичи прогона для A/B-отчёта.
+
+    Пишутся значения, которые реально увидели prompt и memory-контекст, а не
+    подписи inputs dispatch: core сверяет пары по артефакту и должен видеть,
+    что arm действительно включён. complexity_grading сравнивается с "1"
+    ровно так же, как гейт в run_agent.sh, иначе features.json обещал бы
+    градацию, которую цепочка не применит.
+    """
+    return {
+        "memory_mode": os.environ.get("HARNESS_MEMORY_MODE", ""),
+        "memory": {
+            "enabled": env_flag("HARNESS_MEMORY_ENABLED"),
+            "shadow": env_flag("HARNESS_MEMORY_SHADOW"),
+            "playbook": env_flag("HARNESS_MEMORY_PLAYBOOK"),
+            "strict": env_flag("HARNESS_MEMORY_STRICT"),
+        },
+        "en_prompt_ru_response": env_flag(EN_PROMPT_RU_RESPONSE_ENV),
+        "complexity_grading": os.environ.get(
+            "HARNESS_COMPLEXITY_GRADING", ""
+        ).strip() == "1",
+    }
+
+
 def resolve_template(template_arg: str) -> tuple[Path, str]:
     """Выбрать шаблон промпта под текущий режим языка.
 
@@ -450,6 +474,12 @@ def main(argv: list[str] | None = None) -> int:
     (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
     (out_dir / "memory.json").write_text(
         json.dumps(memory_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    # P1.3 arm features: фактический набор флагов прогона (memory-режим,
+    # язык промпта, градация сложности) для A/B-отчёта core.
+    (out_dir / "features.json").write_text(
+        json.dumps(features_report(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
     )
     # В issue.json — сырое тело (снимок для meta.json:issue_body): core
     # (ab_report) при сверке пар вырезает run-сводку сам, поэтому отдавать

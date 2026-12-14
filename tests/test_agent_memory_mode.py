@@ -27,7 +27,8 @@ class AgentMemoryModeWorkflowTest(unittest.TestCase):
         mode = inputs["memory_mode"]
         self.assertEqual(mode["type"], "choice")
         self.assertEqual(
-            set(mode["options"]), {"baseline", "shadow", "playbook", "retrieved"}
+            set(mode["options"]),
+            {"baseline", "shadow", "playbook", "retrieved", "full"},
         )
         self.assertEqual(mode["default"], "shadow")
 
@@ -42,6 +43,7 @@ class AgentMemoryModeWorkflowTest(unittest.TestCase):
             "shadow": "HARNESS_MEMORY_SHADOW=true HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=false",
             "playbook": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=false HARNESS_MEMORY_STRICT=true",
             "retrieved": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true HARNESS_MEMORY_STRICT=true",
+            "full": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=true HARNESS_MEMORY_STRICT=true",
         }
         for mode, flags in expected.items():
             with self.subTest(mode=mode):
@@ -50,16 +52,31 @@ class AgentMemoryModeWorkflowTest(unittest.TestCase):
         self.assertNotIn('HARNESS_MEMORY_SHADOW: "true"', self.prompt_step["env"])
 
     def test_experiment_modes_fail_loudly_on_missing_memory(self) -> None:
-        """baseline/shadow не strict; playbook/retrieved не деградируют молча."""
+        """baseline/shadow не strict; playbook/retrieved/full не деградируют молча."""
         script = self.prompt_step["run"]
-        self.assertEqual(script.count("HARNESS_MEMORY_STRICT=true"), 2)
-        for mode in ("baseline", "shadow", "playbook", "retrieved"):
+        self.assertEqual(script.count("HARNESS_MEMORY_STRICT=true"), 3)
+        for mode in ("baseline", "shadow", "playbook", "retrieved", "full"):
             branch = script.split(f"{mode})", 1)[1].split(";;", 1)[0]
             with self.subTest(mode=mode):
-                if mode in ("playbook", "retrieved"):
+                if mode in ("playbook", "retrieved", "full"):
                     self.assertIn("HARNESS_MEMORY_STRICT=true", branch)
                 else:
                     self.assertNotIn("HARNESS_MEMORY_STRICT", branch)
+
+    def test_actual_complexity_grading_is_shared_with_features_report(self) -> None:
+        """features.json пишет fetch_issue; флаг градации должен быть фактическим."""
+        env = self.doc["jobs"]["agent"]["env"]
+        self.assertEqual(
+            env["HARNESS_COMPLEXITY_GRADING"],
+            "${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}",
+        )
+        # Одно значение на весь job: Build prompt (features) и chain видят одно и то же.
+        run_step = next(
+            step for step in self.doc["jobs"]["agent"]["steps"]
+            if step.get("name") == "Run Hermes model chain"
+        )
+        self.assertNotIn("HARNESS_COMPLEXITY_GRADING", run_step["env"])
+        self.assertIn("fetch_issue.py", self.prompt_step["run"])
 
 
 if __name__ == "__main__":
