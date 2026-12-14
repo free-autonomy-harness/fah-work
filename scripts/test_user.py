@@ -28,6 +28,17 @@ from pathlib import Path
 from typing import Any
 
 from issue_summary import strip_run_summary
+from test_user_requests import (
+    DuplicateResult,
+    RequestIdentity,
+    append_created_request,
+    find_duplicate_request,
+    reconcile_request_ledger,
+    request_identity,
+    render_request_marker,
+    write_duplicate_results,
+    write_request_ledger,
+)
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = os.environ.get(
@@ -57,12 +68,15 @@ RUBRIC = """Ты — придирчивый тестовый пользоват�
   "broken": ["что сломано или раздражает, с шагом воспроизведения"],
   "missing": ["чего не хватает относительно изначального ишью"],
   "tasks": [
-    {"title": "коротко", "details": "что сделать и как проверить",
+    {"key": "project.action", "title": "коротко", "details": "что сделать и как проверить",
      "priority": "high|medium|low", "from_issue": true}
   ]
 }
 verdict: done = ишью полностью закрыто результатом; continue = у текущего
 ишью остались пробелы; new_tasks = основное сделано, но найдены доработки.
+key — короткий канонический идентификатор intent в scope проекта, например
+console.create_repository. Для того же действия key должен совпадать; разные
+действия (создание репозитория и управление ключами) получают разные key.
 """
 
 
@@ -554,12 +568,21 @@ def diary_note_exists(
     return False
 
 
-def task_body(task: dict[str, Any], *, parent_issue: int, parent_repo: str) -> str:
+def task_body(
+    task: dict[str, Any],
+    *,
+    parent_issue: int,
+    parent_repo: str,
+    identity: RequestIdentity | None = None,
+) -> str:
     # Секция «Done when» — ровно один содержательный критерий: её пункты
     # сопоставляются с выполненными проверками (coverage-отчёт P2.5), поэтому
     # служебные строки («Приоритет», «Источник») живут в отдельной секции.
     details = str(task.get('details') or '').strip()
+    marker = render_request_marker(identity) if identity is not None else ""
+    marker_block = f"{marker}\n\n" if marker else ""
     return (
+        f"{marker_block}"
         f"Задача от тестирующего юзера (автономное ревью проекта).\n\n"
         f"Родитель: {parent_repo}#{parent_issue}\n\n"
         f"## Что сделать\n\n{details[:2000]}\n\n"
@@ -568,46 +591,6 @@ def task_body(task: dict[str, Any], *, parent_issue: int, parent_repo: str) -> s
         f"- Приоритет: {task.get('priority') or 'medium'}\n"
         f"- Источник: скриншот-ревью живого проекта\n"
     )
-
-
-def find_existing_task(
-    gh: GitHub,
-    *,
-    repo: str,
-    parent_issue: int,
-    parent_repo: str,
-    title: str,
-) -> dict[str, Any] | None:
-    """Найти уже открытую задачу того же родителя с тем же заголовком.
-
-    Тело задачи содержит строку «Родитель: {parent_repo}#{parent_issue}»
-    (см. task_body). Сравнение заголовков — по нормализованному тексту
-    (без регистра и лишних пробелов). Ошибка API — fail-open: вернём None,
-    и задача создастся как раньше. Ничего не закрываем.
-    """
-    try:
-        issues = gh.get_open_issues(repo)
-    except Exception as exc:  # noqa: BLE001 — fail-open: создаём как раньше
-        print(
-            f"[test-user] task dedup: cannot list open issues {repo}: {exc}",
-            file=sys.stderr,
-        )
-        return None
-    parent_pattern = re.compile(
-        rf"(?m)^Родитель: {re.escape(parent_repo)}#{parent_issue}[ \t]*\r?$"
-    )
-    norm_title = " ".join(str(title).split()).strip().lower()
-    for issue in issues or []:
-        if str(issue.get("state") or "").lower() != "open":
-            continue
-        body = str(issue.get("body") or "")
-        # Родитель должен совпасть целой строкой: #13 не является #135.
-        if not parent_pattern.search(body):
-            continue
-        issue_title = " ".join(str(issue.get("title") or "").split()).strip().lower()
-        if issue_title == norm_title:
-            return issue
-    return None
 
 
 def render_spec(issue: dict[str, Any], *, verdict: dict[str, Any] | None = None) -> str:
@@ -840,19 +823,28 @@ class GitHub:
     def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
         return self._request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
 
-    def get_open_issues(self, repo: str) -> list[dict[str, Any]]:
-        """Открытые issues репо (с пагинацией) — для дедупликации задач."""
+    def get_issues(self, repo: str, *, state: str = "all") -> list[dict[str, Any]]:
+        """Issues репо с пагинацией; source of truth для request ledger.
+
+        ``state=all`` нужен не только для unresolved, но и для поиска уже
+        завершённого дубля. Неверный ответ API считается ошибкой: пустой
+        список не должен выглядеть как успешная reconciliation.
+        """
         issues: list[dict[str, Any]] = []
-        for page in range(1, 11):  # 1000 issues — потолок
+        for page in range(1, 101):  # 10 000 issues — защитный потолок
             data = self._request(
-                "GET", f"/repos/{repo}/issues?state=open&per_page=100&page={page}"
-            ) or []
+                "GET", f"/repos/{repo}/issues?state={state}&per_page=100&page={page}"
+            )
             if not isinstance(data, list):
-                break
+                raise RuntimeError(f"GitHub issues response is not a list: {type(data).__name__}")
             issues.extend(item for item in data if isinstance(item, dict))
             if len(data) < 100:
-                break
-        return issues
+                return issues
+        raise RuntimeError("GitHub issues pagination exceeded 100 pages")
+
+    def get_open_issues(self, repo: str) -> list[dict[str, Any]]:
+        """Совместимый helper: только открытые issues."""
+        return self.get_issues(repo, state="open")
 
     def create_issue(
         self, repo: str, title: str, body: str, labels: list[str] | None = None
@@ -1161,7 +1153,32 @@ def main(argv: list[str] | None = None) -> int:
 
     comment = render_comment(verdict, live_url=args.live_url, shots=shots)
     queued: list[dict[str, Any]] = []
+    duplicate_results: list[DuplicateResult] = []
     spec_result: dict[str, Any] | None = None
+    parent_repo = args.issue_repo
+    ledger_path = args.out_dir / "test-user-ledger.json"
+    dedup_path = args.out_dir / "test-user-dedup.json"
+    ledger_view = None
+    ledger_error = ""
+    try:
+        # Materialized view: GitHub — единственный source of truth. Ошибка
+        # list/reconcile запрещает create, но не роняет review/comment.
+        all_issues = core.get_issues(parent_repo, state="all")
+        ledger_view = reconcile_request_ledger(
+            all_issues,
+            repo=parent_repo,
+            alias=args.target_alias,
+            parent_issue=args.issue,
+            parent_repo=parent_repo,
+        )
+    except Exception as exc:  # noqa: BLE001 — fail-closed только для create
+        ledger_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        print(
+            f"[test-user] request ledger: reconciliation failed for {parent_repo}: "
+            f"{ledger_error}; new task creation is disabled",
+            file=sys.stderr,
+        )
+
     if not args.dry_run:
         upsert_project_card(
             core,
@@ -1170,63 +1187,111 @@ def main(argv: list[str] | None = None) -> int:
             verdict,
             tasks=pick_queued_tasks(verdict),
         )
-        parent_repo = args.issue_repo
-        for task in pick_queued_tasks(verdict):
-            # Заголовок и лейбл должны называть ПРОЕКТ, а не «test-user»:
-            # dispatch берёт target из лейбла target:<alias> (иначе из
-            # заголовка), и «test-user» не разрешается в манифест проекта —
-            # задача падала с «Неизвестный target».
-            prefix = f"[{args.target_alias}]" if args.target_alias else "[test-user]"
-            task_labels = ["harness:backlog"]
-            if args.target_alias:
-                task_labels.append(f"target:{args.target_alias}")
-            title = f"{prefix} {task['title'][:120]}"
-            # Дедупликация: если открытая задача того же родителя с таким же
-            # заголовком уже существует — переиспользуем её, не создаём дубль.
-            # Линковка sub_issue всё равно выполняется. Ошибка API — fail-open.
-            existing = find_existing_task(
-                core,
-                repo=parent_repo,
-                parent_issue=args.issue,
-                parent_repo=parent_repo,
-                title=title,
-            )
-            if existing is not None:
-                created = existing
-                print(
-                    f"[test-user] task already exists: {parent_repo}#{existing.get('number')} "
-                    f"(дубль {title!r} — переиспользуем)",
-                    file=sys.stderr,
-                )
-            else:
-                created = core.create_issue(
-                    parent_repo,
-                    title,
-                    body=task_body(task, parent_issue=args.issue, parent_repo=parent_repo),
-                    labels=task_labels,
-                )
-            # A4: задача становится саб-ишью родителя. Для линковки нужен
-            # внутренний id issue (не номер); нет id в ответе — пропускаем,
-            # отказ API add_sub_issue глотает сам (опциональное обогащение).
-            child_id = created.get("id")
-            linked = False
-            if child_id:
-                linked = core.add_sub_issue(
-                    parent_repo, args.issue, child_id
-                ) is not None
-            reopened = False
-            if linked:
-                # A4 (FSM): родитель живёт, пока есть открытые саб-ишью.
-                # Если родитель был закрыт (harness:done), переоткрываем его
-                # и снимаем лейбл done — иначе дерево задач противоречиво:
-                # открытый ребёнок под закрытым родителем.
-                reopened = reopen_parent_for_child(core, parent_repo, args.issue)
+
+    for task in pick_queued_tasks(verdict):
+        # Заголовок и лейбл должны называть ПРОЕКТ, а не «test-user»:
+        # dispatch берёт target из лейбла target:<alias> (иначе из
+        # заголовка), и «test-user» не разрешается в манифест проекта —
+        # задача падала с «Неизвестный target».
+        prefix = f"[{args.target_alias}]" if args.target_alias else "[test-user]"
+        task_labels = ["harness:backlog"]
+        if args.target_alias:
+            task_labels.append(f"target:{args.target_alias}")
+        title = f"{prefix} {task['title'][:120]}"
+        identity = request_identity(
+            task,
+            alias=args.target_alias,
+            title=title,
+        )
+        if ledger_view is None:
             queued.append({
-                "number": created.get("number"),
+                "number": None,
                 "title": task["title"],
-                "sub_issue_linked": linked,
-                "parent_reopened": reopened,
+                "key": identity.key,
+                "sub_issue_linked": False,
+                "parent_reopened": False,
+                "duplicate": False,
+                "duplicate_reason": "",
+                "duplicate_of": "",
+                "completed": False,
+                "create_blocked": True,
+                "would_create": False,
+                "dry_run": args.dry_run,
             })
+            continue
+
+        duplicate = find_duplicate_request(identity, ledger_view.comparable)
+        completed = False
+        duplicate_reason = ""
+        duplicate_of = ""
+        created: dict[str, Any] = {}
+        if duplicate is not None:
+            record, duplicate_reason = duplicate
+            created = record.source
+            completed = record.completed
+            duplicate_of = f"{record.repo}#{record.issue}"
+            duplicate_results.append(DuplicateResult(
+                key=identity.key,
+                reason=duplicate_reason,
+                duplicate_of=duplicate_of,
+            ))
+            print(
+                f"[test-user] task already exists: {parent_repo}#{record.issue} "
+                f"(duplicate by {duplicate_reason}: {title!r} — not creating)",
+                file=sys.stderr,
+            )
+        elif not args.dry_run:
+            # Сначала GitHub, только потом локальный ledger: POST не должен
+            # опережать durable source of truth.
+            created = core.create_issue(
+                parent_repo,
+                title,
+                body=task_body(
+                    task,
+                    parent_issue=args.issue,
+                    parent_repo=parent_repo,
+                    identity=identity,
+                ),
+                labels=task_labels,
+            )
+            append_created_request(
+                ledger_view,
+                created,
+                identity,
+                parent_issue=args.issue,
+            )
+        # A4: открытая задача становится саб-ишью родителя. Завершённый
+        # duplicate остаётся immutable witness и не перелинковывается. В
+        # dry-run этот контур полностью выключен: GitHub только читается.
+        child_id = created.get("id")
+        linked = False
+        if not args.dry_run and child_id and not completed:
+            linked = core.add_sub_issue(
+                parent_repo, args.issue, child_id
+            ) is not None
+        reopened = False
+        if linked:
+            # A4 (FSM): родитель живёт, пока есть открытые саб-ишью.
+            # Если родитель был закрыт (harness:done), переоткрываем его
+            # и снимаем лейбл done — иначе дерево задач противоречиво:
+            # открытый ребёнок под закрытым родителем.
+            reopened = reopen_parent_for_child(core, parent_repo, args.issue)
+        queued.append({
+            "number": created.get("number"),
+            "title": task["title"],
+            "key": identity.key,
+            "sub_issue_linked": linked,
+            "parent_reopened": reopened,
+            "duplicate": duplicate is not None,
+            "duplicate_reason": duplicate_reason,
+            "duplicate_of": duplicate_of,
+            "completed": completed,
+            "create_blocked": False,
+            "would_create": duplicate is None and not args.dry_run,
+            "dry_run": args.dry_run,
+        })
+
+    if not args.dry_run:
         # Вердикт done: ишью закрывается оператором/пайплайном, а требования
         # переносятся в SPEC.md target-репо — дальше надзор от спецификации.
         if verdict["verdict"] == "done" and args.spec_repo:
@@ -1306,12 +1371,65 @@ def main(argv: list[str] | None = None) -> int:
                     f"[test-user] diary: сводка за {date_iso} уже есть — пропуск",
                     file=sys.stderr,
                 )
-    else:
-        queued = pick_queued_tasks(verdict)
+
+    # Ledger — rebuilt artifact, не committed state. При ошибке reconciliation
+    # файл всё равно полезен: он явно показывает, что unresolved неизвестны.
+    try:
+        if ledger_view is not None:
+            write_request_ledger(ledger_path, ledger_view)
+        else:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            ledger_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "source": "github",
+                        "repo": parent_repo,
+                        "reconciled": False,
+                        "error": ledger_error,
+                        "requests": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+    except OSError as exc:
+        print(
+            f"[test-user] request ledger: cannot write {ledger_path}: {exc}",
+            file=sys.stderr,
+        )
+
+    # Компактное объяснение suppressed duplicate — отдельный run-level
+    # artifact. Сам ledger остаётся чистым materialized view: в нём только
+    # unresolved requests, без body/transcript.
+    try:
+        write_duplicate_results(
+            dedup_path,
+            duplicate_results,
+            repo=parent_repo,
+            dry_run=args.dry_run,
+            reconciled=ledger_view is not None,
+            error=ledger_error,
+        )
+    except OSError as exc:
+        print(
+            f"[test-user] request dedup: cannot write {dedup_path}: {exc}",
+            file=sys.stderr,
+        )
 
     print(json.dumps(
         {"verdict": verdict["verdict"], "queued": queued, "spec": spec_result,
-         "comment_chars": len(comment), "screenshots": len(shots)},
+         "comment_chars": len(comment), "screenshots": len(shots),
+         "ledger": {
+             "path": str(ledger_path),
+             "reconciled": ledger_view is not None,
+             "unresolved": len(ledger_view.unresolved) if ledger_view is not None else 0,
+         },
+         "dedup": {
+             "path": str(dedup_path),
+             "duplicates": [result.as_dict() for result in duplicate_results],
+         }},
         ensure_ascii=False,
     ))
     return 0

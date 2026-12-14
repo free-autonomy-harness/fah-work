@@ -1,0 +1,706 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import test_user as tu  # noqa: E402
+import test_user_requests as tur  # noqa: E402
+
+
+class LedgerFakeGH:
+    """Small GitHub fake for test-user integration tests."""
+
+    def __init__(self, issues: list[dict] | None = None) -> None:
+        self.calls: list[tuple] = []
+        self.issues = list(issues or [])
+        self.created = 0
+
+    def get_file(self, repo: str, path: str, ref: str = "main") -> str | None:
+        return None
+
+    def get_issue(self, repo: str, number: int) -> dict:
+        return {"title": "parent", "body": "parent", "state": "open", "labels": []}
+
+    def get_comments(self, repo: str, number: int) -> list[dict]:
+        self.calls.append(("get_comments", repo, number))
+        return []
+
+    def get_issues(self, repo: str, *, state: str = "all") -> list[dict]:
+        self.calls.append(("get_issues", repo, state))
+        return list(self.issues)
+
+    def comment(self, repo: str, number: int, body: str) -> dict:
+        self.calls.append(("comment", repo, number))
+        return {}
+
+    def _request(self, method: str, path: str, data: dict | None = None):
+        self.calls.append((method.lower(), path))
+        return {}
+
+    def create_issue(
+        self,
+        repo: str,
+        title: str,
+        body: str = "",
+        labels: list[str] | None = None,
+    ) -> dict:
+        self.created += 1
+        number = 100 + self.created
+        result = {"number": number, "id": 5000 + number}
+        self.issues.append({
+            **result,
+            "title": title,
+            "body": body,
+            "labels": list(labels or ()),
+            "state": "open",
+        })
+        self.calls.append(("create_issue", repo, title, tuple(labels or ())))
+        return result
+
+    def add_sub_issue(self, repo: str, parent_number: int, child_issue_id: int):
+        self.calls.append(("add_sub_issue", repo, parent_number, child_issue_id))
+        return {"id": 1}
+
+
+def marked_issue(
+    number: int,
+    title: str,
+    details: str,
+    *,
+    key: str,
+    alias: str = "console",
+    state: str = "open",
+    labels: list[str] | None = None,
+) -> dict:
+    identity = tur.request_identity(
+        {"key": key, "title": title, "details": details},
+        alias=alias,
+        title=title,
+        details=details,
+    )
+    return {
+        "id": 9000 + number,
+        "number": number,
+        "title": title,
+        "body": tur.render_request_marker(identity),
+        "state": state,
+        "labels": labels or [],
+    }
+
+
+def legacy_issue(
+    number: int,
+    title: str,
+    *,
+    alias: str = "console",
+    state: str = "open",
+    completed: bool = False,
+    body: str = "legacy body",
+) -> dict:
+    labels = [f"target:{alias}"] if alias else []
+    if completed:
+        labels.append("harness:done")
+    return {
+        "id": 8000 + number,
+        "number": number,
+        "title": title,
+        "body": body,
+        "state": state,
+        "labels": labels,
+    }
+
+
+class RequestLedgerRegressionTest(unittest.TestCase):
+    """The twelve audit regressions plus the real #64/#236 case."""
+
+    def test_01_key_duplicate_blocks_even_when_title_and_details_differ(self) -> None:
+        existing = marked_issue(
+            10,
+            "[console] First title",
+            "first details",
+            key="console.create_repository",
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        candidate = tur.request_identity(
+            {"key": "console.create_repository", "title": "Another title", "details": "other"},
+            alias="console",
+            title="[console] Another title",
+        )
+        duplicate = tur.find_duplicate_request(candidate, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[1], "key")
+
+    def test_02_normalized_title_duplicate_blocks(self) -> None:
+        existing = marked_issue(
+            11,
+            "[console] Добавить rate limit",
+            "other details",
+            key="console.different",
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        candidate = tur.request_identity(
+            {"key": "console.candidate", "title": "добавить  rate-limit", "details": "other"},
+            alias="console",
+            title="[console] добавить  rate-limit",
+        )
+        duplicate = tur.find_duplicate_request(candidate, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[1], "title")
+
+    def test_03_details_fingerprint_duplicate_blocks(self) -> None:
+        identity = tur.request_identity(
+            {"key": "console.one", "title": "One", "details": "Нажать «Создать»"},
+            alias="console",
+            title="[console] One",
+        )
+        existing = marked_issue(
+            12,
+            "[console] Completely different title",
+            "Нажать «Создать»",
+            key="console.two",
+        )
+        # Keep the marker details fingerprint while deliberately changing the key/title.
+        existing["body"] = tur.render_request_marker(
+            tur.RequestIdentity(
+                key="console.two",
+                title="different title",
+                title_sha256=tur.fingerprint("different title"),
+                details_sha256=identity.details_sha256,
+            )
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        duplicate = tur.find_duplicate_request(identity, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[1], "details")
+
+    def test_04_genuinely_different_request_is_not_duplicate(self) -> None:
+        create_repo = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+            completed=True,
+        )
+        manage_keys = legacy_issue(
+            65,
+            "P6.3: NVIDIA-ключи в UI: маска, ротация, количество",
+            state="closed",
+            completed=True,
+        )
+        view = tur.reconcile_request_ledger(
+            [create_repo, manage_keys],
+            repo="o/core",
+            alias="console",
+            parent_issue=48,
+            parent_repo="o/core",
+        )
+        candidate = tur.request_identity(
+            {
+                "key": "console.create_repository",
+                "title": "Реализовать кнопку «Создать репозиторий»",
+                "details": "Карточка issue",
+            },
+            alias="console",
+            title="[console] Реализовать кнопку «Создать репозиторий»",
+        )
+        duplicate = tur.find_duplicate_request(candidate, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 64)
+        self.assertNotEqual(duplicate[0].issue, 65)
+
+    def test_05_reconcile_keeps_open_request_unresolved(self) -> None:
+        existing = marked_issue(
+            13, "[console] Open", "details", key="console.open"
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [13])
+
+    def test_06_reconcile_removes_closed_done_from_unresolved(self) -> None:
+        existing = marked_issue(
+            14,
+            "[console] Closed",
+            "details",
+            key="console.closed",
+            state="closed",
+            labels=["harness:done"],
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [14])
+
+    def test_07_github_record_is_restored_without_local_state(self) -> None:
+        existing = marked_issue(
+            15, "[console] Restored", "details", key="console.restored"
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved[0].issue, 15)
+        self.assertEqual(view.ledger_payload()["requests"][0]["issue"], 15)
+
+    def test_08_stale_local_ledger_is_ignored_and_rebuilt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            stale = out / tur.LEDGER_FILENAME
+            stale.write_text(
+                json.dumps({"requests": [{"issue": 999, "key": "stale"}]}),
+                encoding="utf-8",
+            )
+            gh = LedgerFakeGH()
+            rc, summary = self._run_main(gh, out)
+            self.assertEqual(rc, 0)
+            rebuilt = json.loads(stale.read_text(encoding="utf-8"))
+            self.assertNotIn(999, [item["issue"] for item in rebuilt["requests"]])
+            self.assertTrue(summary["ledger"]["reconciled"])
+
+    def test_09_api_error_fail_closed_does_not_drop_review(self) -> None:
+        gh = LedgerFakeGH()
+
+        def failing(repo: str, *, state: str = "all") -> list[dict]:
+            raise RuntimeError("api down")
+
+        gh.get_issues = failing  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            self.assertEqual(rc, 0)
+            self.assertEqual(gh.created, 0)
+            self.assertTrue(summary["queued"][0]["create_blocked"])
+            self.assertFalse(summary["ledger"]["reconciled"])
+            self.assertTrue(any(call[0] == "get_comments" for call in gh.calls))
+
+    def test_created_issue_carries_marker_before_local_ledger_append(self) -> None:
+        gh = LedgerFakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, _ = self._run_main(gh, out)
+            ledger = json.loads(
+                (out / tur.LEDGER_FILENAME).read_text(encoding="utf-8")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 1)
+        marker = tur.parse_request_marker(gh.issues[0]["body"])
+        self.assertIsNotNone(marker)
+        self.assertEqual(marker.key, "console.create_repository")
+        self.assertEqual(ledger["requests"][0]["issue"], 101)
+        self.assertEqual(ledger["requests"][0]["key"], "console.create_repository")
+
+    def test_10_two_sequential_runs_do_not_duplicate(self) -> None:
+        gh = LedgerFakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc1, first = self._run_main(gh, out)
+            rc2, second = self._run_main(gh, out)
+        self.assertEqual((rc1, rc2), (0, 0))
+        self.assertEqual(gh.created, 1)
+        self.assertFalse(first["queued"][0]["duplicate"])
+        self.assertTrue(second["queued"][0]["duplicate"])
+        self.assertEqual(second["queued"][0]["number"], 101)
+
+    def test_11_closed_legacy_issue_is_witness_not_unresolved(self) -> None:
+        existing = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+            completed=True,
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertTrue(view.comparable[0].completed)
+        self.assertTrue(view.comparable[0].legacy)
+
+    def test_12_unresolved_ledger_has_no_body_or_transcript(self) -> None:
+        existing = marked_issue(
+            16,
+            "[console] Compact",
+            "secret details must not be copied",
+            key="console.compact",
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        payload = json.dumps(view.ledger_payload(), ensure_ascii=False)
+        self.assertNotIn("secret details must not be copied", payload)
+        self.assertNotIn('"body"', payload)
+        self.assertNotIn("transcript", payload)
+        self.assertLess(len(payload), 1000)
+
+    def test_dry_run_duplicate_is_reported_without_any_github_write(self) -> None:
+        existing = marked_issue(
+            10,
+            "[console] First title",
+            "first details",
+            key="console.create_repository",
+        )
+        gh = LedgerFakeGH([existing])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out, dry_run=True)
+            dedup = json.loads((out / tur.DEDUP_FILENAME).read_text(encoding="utf-8"))
+            ledger = json.loads(
+                (out / tur.LEDGER_FILENAME).read_text(encoding="utf-8")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertFalse(any(
+            call[0] in {"create_issue", "comment", "add_sub_issue"}
+            for call in gh.calls
+        ))
+        self.assertFalse(any(
+            call[0] in {"post", "patch", "put", "delete"}
+            for call in gh.calls
+        ))
+        self.assertTrue(summary["queued"][0]["duplicate"])
+        self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#10")
+        self.assertFalse(summary["queued"][0]["would_create"])
+        self.assertTrue(dedup["dry_run"])
+        self.assertTrue(dedup["reconciled"])
+        self.assertEqual(dedup["duplicates"], [{
+            "key": "console.create_repository",
+            "reason": "key",
+            "duplicate_of": "o/core#10",
+        }])
+        self.assertEqual([item["issue"] for item in ledger["requests"]], [10])
+
+    def test_dry_run_reconciliation_error_never_falls_back_to_a_write(self) -> None:
+        gh = LedgerFakeGH()
+
+        def failing(repo: str, *, state: str = "all") -> list[dict]:
+            raise RuntimeError("api down")
+
+        gh.get_issues = failing  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out, dry_run=True)
+            dedup = json.loads((out / tur.DEDUP_FILENAME).read_text(encoding="utf-8"))
+            ledger = json.loads(
+                (out / tur.LEDGER_FILENAME).read_text(encoding="utf-8")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertFalse(any(
+            call[0] in {"create_issue", "comment", "add_sub_issue"}
+            for call in gh.calls
+        ))
+        self.assertFalse(any(
+            call[0] in {"post", "patch", "put", "delete"}
+            for call in gh.calls
+        ))
+        self.assertFalse(dedup["reconciled"])
+        self.assertEqual(dedup["duplicates"], [])
+        self.assertIn("api down", dedup["error"])
+        self.assertEqual(ledger["requests"], [])
+        self.assertTrue(summary["queued"][0]["create_blocked"])
+
+    def test_normal_duplicate_result_is_available_to_daily_artifact(self) -> None:
+        existing = marked_issue(
+            18,
+            "[console] Existing",
+            "same details",
+            key="console.create_repository",
+        )
+        gh = LedgerFakeGH([existing])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            dedup = json.loads((out / tur.DEDUP_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertFalse(dedup["dry_run"])
+        self.assertEqual(dedup["duplicates"], [{
+            "key": "console.create_repository",
+            "reason": "key",
+            "duplicate_of": "o/core#18",
+        }])
+        self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#18")
+
+    def test_legacy_details_section_can_supply_a_details_fingerprint(self) -> None:
+        existing = legacy_issue(
+            23,
+            "[console] Completely different title",
+            body="## Что сделать\n\nНажать «Создать»\n\n## Done when\n\n- [ ] done",
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        candidate = tur.request_identity(
+            {"title": "[console] Another title", "details": "нажать «создать»"},
+            alias="console",
+            title="[console] Another title",
+        )
+        duplicate = tur.find_duplicate_request(candidate, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[1], "details")
+
+    def test_empty_details_fingerprint_is_not_a_duplicate(self) -> None:
+        existing = marked_issue(
+            19,
+            "[console] Existing",
+            "",
+            key="console.existing",
+        )
+        view = tur.reconcile_request_ledger(
+            [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        candidate = tur.request_identity(
+            {"key": "console.candidate", "title": "[console] Candidate", "details": ""},
+            alias="console",
+            title="[console] Candidate",
+        )
+        self.assertIsNone(tur.find_duplicate_request(candidate, view.comparable))
+
+    def test_real_64_vs_236_legacy_titles_match(self) -> None:
+        issue_64 = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+            completed=True,
+        )
+        candidate_236 = tur.request_identity(
+            {
+                "key": "console.create_repository",
+                "title": "Реализовать кнопку «Создать репозиторий» на карточке ишью",
+                "details": "Добавить действие на карточке issue",
+            },
+            alias="console",
+            title="[console] Реализовать кнопку «Создать репозиторий» на карточке ишью",
+        )
+        view = tur.reconcile_request_ledger(
+            [issue_64], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        duplicate = tur.find_duplicate_request(candidate_236, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 64)
+        self.assertEqual(duplicate[1], "legacy_key")
+
+    def test_legacy_create_repository_variants_match(self) -> None:
+        issue_64 = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+            completed=True,
+        )
+        view = tur.reconcile_request_ledger(
+            [issue_64], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        for title in (
+            "Добавить кнопку создания репозитория",
+            "Создать репозиторий из интерфейса",
+            "Реализовать кнопку «Создать репозиторий» на карточке ишью",
+        ):
+            with self.subTest(title=title):
+                candidate = tur.request_identity(
+                    {"title": title, "details": "details"},
+                    alias="console",
+                    title=f"[console] {title}",
+                )
+                duplicate = tur.find_duplicate_request(candidate, view.comparable)
+                self.assertIsNotNone(duplicate)
+                self.assertEqual(duplicate[0].issue, 64)
+
+    def test_65_keys_is_not_duplicate_of_64(self) -> None:
+        issue_64 = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+            completed=True,
+        )
+        issue_65 = legacy_issue(
+            65,
+            "P6.3: NVIDIA-ключи в UI: маска, ротация, количество",
+            state="closed",
+            completed=True,
+        )
+        view = tur.reconcile_request_ledger(
+            [issue_64, issue_65], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        keys = tur.request_identity(
+            {"title": "Управлять NVIDIA-ключами", "details": "mask rotate count"},
+            alias="console",
+            title="[console] Управлять NVIDIA-ключами",
+        )
+        duplicate = tur.find_duplicate_request(keys, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 65)
+        self.assertNotEqual(duplicate[0].issue, 64)
+
+    def test_legacy_scope_requires_target_label_and_matching_optional_parent(self) -> None:
+        unrelated = legacy_issue(20, "Unrelated console request", alias="")
+        wrong_parent = legacy_issue(
+            21,
+            "Old console request",
+            alias="console",
+            body="Родитель: o/core#999",
+        )
+        eligible = legacy_issue(22, "Old console request", alias="console")
+        view = tur.reconcile_request_ledger(
+            [unrelated, wrong_parent, eligible],
+            repo="o/core",
+            alias="console",
+            parent_issue=48,
+            parent_repo="o/core",
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [22])
+
+    def test_explicit_canonical_key_is_not_rewritten_by_title_semantics(self) -> None:
+        identity = tur.request_identity(
+            {
+                "key": "console.repository_settings",
+                "title": "Добавить репозиторий в список",
+                "details": "details",
+            },
+            alias="console",
+            title="[console] Добавить репозиторий в список",
+        )
+        self.assertEqual(identity.key, "console.repository_settings")
+
+    def test_unbounded_model_key_is_compacted(self) -> None:
+        identity = tur.request_identity(
+            {"key": "console." + "x" * 200, "title": "Short", "details": "details"},
+            alias="console",
+            title="[console] Short",
+        )
+        self.assertLessEqual(len(identity.key), tur.MAX_CANONICAL_KEY_LENGTH)
+        self.assertTrue(identity.key.startswith("console.request_"))
+
+    def test_marker_round_trip_and_compact_identity(self) -> None:
+        identity = tur.request_identity(
+            {"key": "console.create_repository", "title": "Create", "details": "Do it"},
+            alias="console",
+            title="[console] Create",
+        )
+        marker = tur.render_request_marker(identity)
+        self.assertEqual(tur.parse_request_marker(marker), identity)
+        self.assertLess(len(marker), 400)
+        self.assertNotIn("Do it", marker)
+
+    def _run_main(
+        self,
+        gh: LedgerFakeGH,
+        out: Path,
+        *,
+        dry_run: bool = False,
+    ) -> tuple[int, dict]:
+        raw = json.dumps({
+            "verdict": "new_tasks",
+            "aligned_with_issue": True,
+            "good": [],
+            "broken": [],
+            "missing": [],
+            "tasks": [{
+                "key": "console.create_repository",
+                "title": "Реализовать кнопку «Создать репозиторий» на карточке ишью",
+                "details": "Добавить действие на карточке issue",
+                "priority": "high",
+                "from_issue": True,
+            }],
+        })
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots", return_value=[]))
+            stack.enter_context(mock.patch.object(tu, "fetch_url", return_value=(200, b"ok")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", return_value=(raw, "model", [])
+            ))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}
+            ))
+            output = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(output))
+            args = [
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "48",
+                "--out-dir", str(out),
+                "--target-alias", "console",
+            ]
+            if dry_run:
+                args.append("--dry-run")
+            rc = tu.main(args)
+        return rc, json.loads(output.getvalue())
+
+
+class GitHubPaginationTest(unittest.TestCase):
+    def test_state_all_is_paginated(self) -> None:
+        calls: list[str] = []
+
+        class Response:
+            def __init__(self, payload: object) -> None:
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(self.payload).encode("utf-8")
+
+        def fake_urlopen(req, timeout=60):
+            calls.append(req.full_url)
+            page = 2 if "page=2" in req.full_url else 1
+            payload = [{"number": index} for index in range(100)] if page == 1 else [{"number": 100}]
+            return Response(payload)
+
+        gh = tu.GitHub("t")
+        with mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen):
+            issues = gh.get_issues("o/core", state="all")
+        self.assertEqual(len(issues), 101)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("state=all", calls[0])
+        self.assertIn("per_page=100", calls[0])
+        self.assertIn("page=1", calls[0])
+        self.assertIn("page=2", calls[1])
+
+    def test_non_list_issues_response_is_an_error(self) -> None:
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return b"{}"
+
+        gh = tu.GitHub("t")
+        with mock.patch.object(tu.urllib.request, "urlopen", lambda *a, **k: Response()):
+            with self.assertRaises(RuntimeError):
+                gh.get_issues("o/core", state="all")
+
+
+class WorkflowContractTest(unittest.TestCase):
+    def test_test_user_serializes_per_repo_without_cancel(self) -> None:
+        text = (ROOT / ".github/workflows/test-user.yml").read_text(encoding="utf-8")
+        self.assertIn("group: work-test-user-${{ inputs.issue_repo }}", text)
+        self.assertIn("cancel-in-progress: false", text)
+        self.assertNotIn("group: work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}", text)
+        self.assertIn("out/", text)
+        self.assertIn("test-user-ledger.json", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

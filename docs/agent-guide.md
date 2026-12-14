@@ -61,6 +61,25 @@ GitHub job 360 мин.
 - `scripts/prompt.en.md` — английская версия промпта, ответ **на русском**.
 - Переключатель `EN_PROMPT_RU_RESPONSE` (default off).
 
+## Test-user: request ledger
+
+- `scripts/test_user_requests.py` строит **rebuilt materialized view** запросов:
+  GitHub (`issues?state=all`) — source of truth, локальный ledger состояние не
+  коммитит.
+- В unresolved ledger попадают только открытые запросы. Закрытый
+  `harness:done` issue удаляется из unresolved, но может подтвердить дубль.
+- Identity запроса: короткий key (`console.create_repository`), нормализованный
+  title и fingerprint details; marker хранится в body issue.
+- Legacy issue без marker учитываются по `target:<alias>`; parent marker
+  необязателен, но если присутствует — должен совпадать.
+- Ошибка reconciliation/list запрещает создание нового issue (fail-closed),
+  но не роняет review/comment. В `dry_run` GitHub только читается: issue,
+  comment и sub-issue не меняются.
+- `out/test-user-ledger.json` (только unresolved, без body/transcript) и
+  компактный `out/test-user-dedup.json` попадают в существующий artifact
+  workflow. Для duplicate в dedup-файле есть `duplicate_of` (`repo#issue`),
+  `reason` (`key` / `legacy_key` / `title` / `details`) и canonical `key`.
+
 ## Диагностика и секреты
 
 - Все маршруты используют `NVIDIA_API_KEY` (`key_env` в `model_chain.json`).
