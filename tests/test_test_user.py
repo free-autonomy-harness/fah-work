@@ -904,7 +904,11 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(summary["queued"][0]["sub_issue_linked"], True)
 
     def test_parent_issue_matches_exact_line(self) -> None:
-        """Parent #13 не совпадает с #135, но совпадает с реальной строкой #13."""
+        """Parent #13 не совпадает с #135, но совпадает с реальной строкой #13.
+
+        Дочерний witness — #14 с «Родитель: o/core#13»: сам parent issue #13
+        никогда не является запросом (см. ledger parent exclusion).
+        """
         gh = FakeGH()
         gh.open_issues = [
             self._existing_issue(
@@ -913,7 +917,7 @@ class TaskDedupTest(unittest.TestCase):
                 "Родитель: o/core#135\n\n## Что сделать\n...",
             ),
             self._existing_issue(
-                13,
+                14,
                 "[test-user] Добавить rate limit",
                 "Родитель: o/core#13\n\n## Что сделать\n...",
             ),
@@ -924,7 +928,7 @@ class TaskDedupTest(unittest.TestCase):
             [c for c in gh.calls if c[0] == "create_issue"],
             [],
         )
-        self.assertEqual(summary["queued"][0]["number"], 13)
+        self.assertEqual(summary["queued"][0]["number"], 14)
 
     def test_new_task_created_when_no_existing(self) -> None:
         """Нет подходящего открытого задания — создаём как раньше."""
