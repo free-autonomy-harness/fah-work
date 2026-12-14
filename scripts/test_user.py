@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -81,12 +82,21 @@ console.create_repository. Для того же действия key долже�
 
 
 def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
+    """Живая страница; сетевой сбой не роняет прогон: (0, b"") + лог."""
     req = urllib.request.Request(url, headers={"User-Agent": "harness-test-user/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read(MAX_PAGE_BYTES)
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read(MAX_PAGE_BYTES)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # Live-страница — обогащение ревью, а не условие: DNS/timeout/TLS
+        # не должны отменять вердикт по ишью.
+        print(
+            f"[test-user] live page unavailable: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 0, b""
 
 
 def collect_screenshots(out_dir: Path, live_url: str) -> list[Path]:
@@ -114,11 +124,18 @@ with sync_playwright() as p:
 """,
         encoding="utf-8",
     )
-    import subprocess
-
-    proc = subprocess.run(
-        [sys.executable, str(script)], text=True, capture_output=True, timeout=240
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)], text=True, capture_output=True, timeout=240
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # Скриншоты опциональны: таймаут/сбой playwright-процесса не должен
+        # отменять ревью. Частично снятые кадры всё равно забираем.
+        print(
+            f"[test-user] screenshots unavailable: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return sorted(out_dir.glob("shot-*.png"))
     if proc.returncode != 0:
         print(proc.stderr[-2000:], file=sys.stderr)
     return sorted(out_dir.glob("shot-*.png"))
@@ -494,6 +511,20 @@ def render_diary_note(
     return "\n".join(lines) + "\n"
 
 
+def parse_diary_fields(body: str) -> dict[str, str]:
+    """Поля дневниковой сводки `- Ключ: значение` (точный разбор, не substring).
+
+    Дедуп по подстроке ошибался: alias `sand` совпадал с проектом `sandbox`,
+    а `fain` — с `fain2`. Первое вхождение ключа выигрывает.
+    """
+    fields: dict[str, str] = {}
+    for line in str(body or "").splitlines():
+        match = re.match(r"^- ([^:]+):\s*(.*)$", line.strip())
+        if match:
+            fields.setdefault(match.group(1).strip(), match.group(2).strip())
+    return fields
+
+
 def diary_note_exists(
     gh: GitHub,
     repo: str,
@@ -515,11 +546,13 @@ def diary_note_exists(
             file=sys.stderr,
         )
         return False
+    expected_alias = alias or "—"  # render_diary_note пишет «—» без проекта
     for comment in comments:
         body = str(comment.get("body") or "")
         if DIARY_MARKER not in body:
             continue
-        if f"- Проект: {alias}" in body and f"- Дата: {date_iso}" in body:
+        fields = parse_diary_fields(body)
+        if fields.get("Проект") == expected_alias and fields.get("Дата") == date_iso:
             return True
     return False
 
@@ -581,7 +614,6 @@ def create_spec_pr(
     base_branch: str,
     spec_content: str,
     source_issue: int,
-    token: str,
 ) -> dict[str, Any]:
     """SPEC.md → ветка + commit (contents API) + PR в target-репо.
 
@@ -1007,15 +1039,19 @@ def requirements_source(
     issue: int,
     spec_repo: str = "",
     spec_ref: str = "main",
+    spec_gh: GitHub | None = None,
 ) -> tuple[str, str]:
     """Источник требований: SPEC.md проекта, иначе изначальное ишью.
 
     Жизненный цикл (A2): пока ишью открыто — ревью от ишью; после вердикта done
     требования живут в SPEC.md target-репо, и надзор идёт от спецификации.
+    SPEC.md читается target-клиентом (spec_gh), если он передан: issue-токен
+    имеет доступ только к issue-репо и на target получает 403.
     Возвращает (текст требований, описание источника).
     """
     if spec_repo:
-        spec = gh.get_file(spec_repo, "SPEC.md", spec_ref)
+        spec_client = spec_gh or gh
+        spec = spec_client.get_file(spec_repo, "SPEC.md", spec_ref)
         if spec:
             return spec, f"SPEC.md из {spec_repo}@{spec_ref} (надзор после done)"
     issue_data = gh.get_issue(issue_repo, issue)
@@ -1060,21 +1096,44 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     core = GitHub(os.environ.get("GH_TOKEN", "").strip())
+    # SPEC.md живёт в target-репо, куда issue-токену доступа нет (403):
+    # для чтения спецификации нужен отдельный target-клиент. Он же позже
+    # используется для SPEC PR при вердикте done.
+    target_token = os.environ.get("TARGET_TOKEN", "").strip()
+    target_gh = GitHub(target_token) if target_token else None
     # Жизненный цикл: SPEC.md (если уже есть) → надзор от спецификации;
     # иначе — от изначального ишью.
     issue_text, requirements_from = requirements_source(
         core, issue_repo=args.issue_repo, issue=args.issue, spec_repo=args.spec_repo,
-        spec_ref=args.spec_branch,
+        spec_ref=args.spec_branch, spec_gh=target_gh,
     )
     print(f"[test-user] requirements source: {requirements_from}", file=sys.stderr)
     # Что пайплайн уже подтвердил (verify/verify-live, merge): без этого вердикт
     # требует показать то, что уже сделано и отчитано в комментариях бота.
-    evidence = collect_evidence(core, args.issue_repo, args.issue)
+    # Логин бота настраивается: не в каждой инсталляции он наш default.
+    bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or DEFAULT_BOT_LOGIN
+    evidence = collect_evidence(core, args.issue_repo, args.issue, bot_login=bot_login)
     print(f"[test-user] evidence: {len(evidence)} chars", file=sys.stderr)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    shots = collect_screenshots(args.out_dir, args.live_url)
-    status, page = fetch_url(args.live_url)
+    # Live-страница и скриншоты — обогащение ревью, а не условие прогона:
+    # сетевой сбой не должен отменять вердикт по ишью.
+    try:
+        shots = collect_screenshots(args.out_dir, args.live_url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] screenshots failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        shots = []
+    try:
+        status, page = fetch_url(args.live_url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] live page failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        status, page = 0, b""
     print(
         f"[test-user] live {args.live_url} -> HTTP {status}, {len(page)} bytes, "
         f"screenshots={len(shots)}",
@@ -1256,7 +1315,9 @@ def main(argv: list[str] | None = None) -> int:
             "duplicate_of": duplicate_of,
             "completed": completed,
             "create_blocked": False,
-            "would_create": duplicate is None and not args.dry_run,
+            # L8: в dry-run это «было бы создано», в живом прогоне — создано:
+            # в обоих случаях ровно когда дубля нет.
+            "would_create": duplicate is None,
             "dry_run": args.dry_run,
         })
 
@@ -1264,9 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
         # Вердикт done: ишью закрывается оператором/пайплайном, а требования
         # переносятся в SPEC.md target-репо — дальше надзор от спецификации.
         if verdict["verdict"] == "done" and args.spec_repo:
-            target_token = os.environ.get("TARGET_TOKEN", "").strip()
-            if target_token:
-                target_gh = GitHub(target_token)
+            if target_gh is not None:
                 issue_full = core.get_issue(args.issue_repo, args.issue)
                 spec_result = create_spec_pr(
                     target_gh,
@@ -1274,7 +1333,6 @@ def main(argv: list[str] | None = None) -> int:
                     base_branch=args.spec_branch,
                     spec_content=render_spec(issue_full, verdict=verdict),
                     source_issue=args.issue,
-                    token=target_token,
                 )
                 # Авто-merge SPEC PR: снимок требований — data-файл, ждать
                 # человека нельзя (жизненный цикл «done» должен идти дальше).
@@ -1331,7 +1389,11 @@ def main(argv: list[str] | None = None) -> int:
                         alias=alias,
                         issue_repo=args.issue_repo,
                         issue=args.issue,
-                        queued_count=len(queued),
+                        # M12: только реально созданные задачи; duplicate/
+                        # completed/create_blocked в счётчик не идут.
+                        queued_count=sum(
+                            1 for item in queued if item.get("would_create")
+                        ),
                         date_iso=date_iso,
                     ),
                 )
