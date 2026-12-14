@@ -172,6 +172,15 @@ class WorkflowWiringTest(unittest.TestCase):
         # out/gitleaks.json попадает в артефакт через существующий out/
         self.assertIn("out/", str(upload["with"]["path"]))
 
+    def test_gitleaks_binary_is_sha256_verified(self) -> None:
+        install = next(s for s in self.steps if str(s.get("name", "")).startswith("Install gitleaks"))
+        env = install["env"]
+        self.assertRegex(env["GITLEAKS_SHA256"], r"^[0-9a-f]{64}$")
+        self.assertIn("sha256sum --check", install["run"])
+        self.assertIn("GITLEAKS_SHA256", install["run"])
+        # Архив не распаковывается из curl-пайпа до проверки хеша.
+        self.assertNotIn("| tar", install["run"])
+
 
 class BinaryPathsUnitTest(unittest.TestCase):
     def test_git_binary_patch_header(self) -> None:

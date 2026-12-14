@@ -515,6 +515,13 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
 
+    def test_default_router_url_is_host_reachable_from_container(self) -> None:
+        # localhost внутри контейнера Hermes — сам контейнер; роутер на хосте
+        # доступен как host.docker.internal (run_chain добавляет --add-host).
+        text = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
+        self.assertIn("http://host.docker.internal:3001/v1", text)
+        self.assertNotIn("http://localhost:3001/v1", text)
+
 
 if __name__ == "__main__":
     unittest.main()

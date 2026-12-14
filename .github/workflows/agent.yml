@@ -39,61 +39,80 @@ on:
           - retrieved
           - full
         default: shadow
-      en_prompt_ru_response:
-        description: "P5.5 A/B: English instructions, Russian answer (off = baseline)"
-        required: false
-        type: choice
-        options:
-          - "off"
-          - "on"
-        default: "off"
       key_slot:
         description: "P5.1: слот ключа 1..N (пусто = авто: issue % HARNESS_KEY_SLOTS, 0 → N). Обычно проставляет core/dispatch"
         required: false
         type: string
         default: ""
-      complexity_grading:
-        description: "P5.2 A/B: градация сложности 1–6 → старт с минимально достаточной модели (off = обычный chain)"
-        required: false
-        type: choice
-        options:
-          - "off"
-          - "on"
-        default: "off"
       subagent_max_parallel:
         description: "P3: сколько субагентов держать параллельно (4 = текущее поведение run_agent.sh)"
         required: false
         type: string
         default: "4"
       llm:
-        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = локальный OpenAI-compatible роутер (HARNESS_FREELLMAPI_BASE_URL, по умолчанию http://localhost:3001/v1; ключ — секрет FREELLMAPI_KEY; цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json). Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
+        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = локальный OpenAI-compatible роутер (HARNESS_FREELLMAPI_BASE_URL, по умолчанию http://host.docker.internal:3001/v1 — роутер на хосте runner'а, не в контейнере; ключ — секрет FREELLMAPI_KEY; цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json). Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
         required: false
         type: string
         default: ""
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
-  # P5.1: прогоны, dispatch'нутые core, идут в группу work-agent-slot-K
-  # (K = inputs.key_slot, 1..N, по одному прогону на слот) — итого не более
-  # N параллельных прогонов, по одному на ключ. Ручные запуски без slot
-  # работают как раньше (группа per-issue). GitHub expressions не умеют
-  # арифметику (%), поэтому job рассчитывает слот в шаге Resolve key slot.
-  # P5.1: прогоны, dispatch'нутые core, идут в группу work-agent-slot-K
-  # (K = inputs.key_slot, 1..N, по одному прогону на слот) — итого не более
-  # N параллельных прогонов, по одному на ключ. Ручные запуски без slot
-  # работают как раньше (группа per-issue). GitHub expressions не умеют
-  # арифметику (%), поэтому job рассчитывает слот в шаге Resolve key slot.
-  group: ${{ inputs.key_slot && format('work-agent-slot-{0}', inputs.key_slot) || format('work-agent-{0}-{1}', inputs.target, inputs.issue) }}
+  # Два прогона одной issue не должны идти параллельно: ручной запуск без
+  # key_slot и dispatch от core иначе оказались бы в разных группах.
+  # Сериализация по слоту ключа живёт на уровне job'а agent (см. ниже):
+  # слот считается в plan, а expressions workflow-уровня видят только inputs.
+  group: work-agent-${{ inputs.target }}-${{ inputs.issue }}
   cancel-in-progress: false
 
 jobs:
-  agent:
+  plan:
+    # Слот ключа считается здесь один раз: GitHub expressions не умеют
+    # арифметику (%), а job-level concurrency уже видит needs.outputs.
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      slot: ${{ steps.key-slot.outputs.slot }}
+      slots: ${{ steps.key-slot.outputs.slots }}
+      budget: ${{ steps.key-slot.outputs.budget }}
+    steps:
+      - name: Resolve key slot
+        id: key-slot
+        env:
+          ISSUE: ${{ inputs.issue }}
+          KEY_SLOT: ${{ inputs.key_slot }}
+          KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+          JOB_TIMEOUT_MINUTES: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || '360' }}
+        run: |
+          set -euo pipefail
+          SLOTS="${KEY_SLOTS:-1}"
+          if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
+          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then ISSUE_N=$((10#$ISSUE)); else ISSUE_N=0; fi
+          SLOT="${KEY_SLOT:-}"
+          if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
+            SLOT=$((ISSUE_N % SLOTS))
+            if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
+          fi
+          # Общий бюджет цепочки выводится из лимита job'а: 20 мин запаса на
+          # setup, загрузку артефакта и уборку. GitHub expressions не умеют
+          # арифметику, поэтому считаем здесь.
+          JOB_MINUTES="${JOB_TIMEOUT_MINUTES:-360}"
+          if ! [[ "$JOB_MINUTES" =~ ^[0-9]+$ ]] || [ "$JOB_MINUTES" -le 20 ]; then JOB_MINUTES=360; fi
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
+          echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
+          echo "slot $SLOT of $SLOTS for issue ${ISSUE}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
+
+  agent:
+    needs: plan
+    runs-on: ubuntu-latest
+    concurrency:
+      # Один прогон на ключ: слот разрешён в plan (inputs.key_slot или issue % N).
+      group: work-agent-slot-${{ needs.plan.outputs.slot }}
+      cancel-in-progress: false
     # На GitHub-hosted лимит всё равно 360; переменная помогает на self-hosted.
-    timeout-minutes: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || 360 }}
+    timeout-minutes: ${{ fromJSON(vars.HARNESS_AGENT_TIMEOUT_MINUTES || '360') }}
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
       # P5.2: одно фактическое значение для Build prompt (features.json)
@@ -101,15 +120,17 @@ jobs:
       HARNESS_COMPLEXITY_GRADING: ${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}
     steps:
       - name: Checkout work
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: work
           persist-credentials: false
 
-      # Runtime-guard перед созданием токена: список репозиториев считает
+      # Runtime-guard перед созданием токена: списки репозиториев считает
       # work/scripts/resolve_token_repos.py (валидация owner/name + immune-list),
       # а не shell-подстановка в YAML. Immune-репозитории (fah-verify,
       # fah-manage-settings) здесь отклоняются с exit 2 — токен не будет создан.
+      # Два независимых списка: target-токен видит только target, issue-токен —
+      # только issue-репо (App-токен не должен уметь больше, чем нужно шагу).
       - name: Resolve token repositories
         id: resolve
         env:
@@ -118,35 +139,43 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
         run: |
-          repos=$(python3 work/scripts/resolve_token_repos.py \
+          target=$(python3 work/scripts/resolve_token_repos.py \
             --target-repo "$TARGET_REPO" \
             --issue-repo "$ISSUE_REPO" \
             --owner "$OWNER" \
-            --immune-list "$IMMUNE_LIST")
-          echo "repositories=$repos" >> "$GITHUB_OUTPUT"
+            --immune-list "$IMMUNE_LIST" \
+            --emit target)
+          issue=$(python3 work/scripts/resolve_token_repos.py \
+            --target-repo "$TARGET_REPO" \
+            --issue-repo "$ISSUE_REPO" \
+            --owner "$OWNER" \
+            --immune-list "$IMMUNE_LIST" \
+            --emit issue)
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "issue=$issue" >> "$GITHUB_OUTPUT"
 
       - name: Target read token
         id: target-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.resolve.outputs.repositories }}
+          repositories: ${{ steps.resolve.outputs.target }}
           permission-contents: read
 
       - name: Issue token
         id: issue-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.resolve.outputs.repositories }}
+          repositories: ${{ steps.resolve.outputs.issue }}
           permission-issues: write
 
       - name: Checkout target at base SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.target_repo }}
           ref: ${{ inputs.base_sha }}
@@ -166,8 +195,9 @@ jobs:
           # input, поэтому обычная очередь остаётся в безопасном shadow.
           HARNESS_MEMORY_MODE: ${{ inputs.memory_mode || 'shadow' }}
           # P5.5: английский промпт / русский ответ. По умолчанию off — обычная
-          # очередь и baseline-промпт не меняются (байт-в-байт).
-          EN_PROMPT_RU_RESPONSE: ${{ inputs.en_prompt_ru_response == 'on' && '1' || '0' }}
+          # очередь и baseline-промпт не меняются (input'ов у dispatch максимум
+          # 10, поэтому A/B-флаги P5.5/P5.2 живут в vars, а не в inputs).
+          EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
         run: |
           case "$HARNESS_MEMORY_MODE" in
             baseline)
@@ -230,42 +260,28 @@ jobs:
       # P5.1: слот = issue % N (0 → N), тот же счёт, что в core/dispatch
       # и в work/scripts/key_slots.py. inputs.key_slot (от core/dispatch)
       # имеет приоритет: его считал тот же dispatcher, что и лимит очереди.
-      - name: Resolve key slot
-        id: key-slot
-        env:
-          ISSUE: ${{ inputs.issue }}
-          KEY_SLOT: ${{ inputs.key_slot }}
-          KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
-        run: |
-          set -euo pipefail
-          SLOTS="${KEY_SLOTS:-1}"
-          if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
-          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then ISSUE_N=$((10#$ISSUE)); else ISSUE_N=0; fi
-          SLOT="${KEY_SLOT:-}"
-          if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
-            SLOT=$((ISSUE_N % SLOTS))
-            if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
-          fi
-          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
-          echo "slot $SLOT of $SLOTS for issue ${ISSUE}"
+      # Сам расчёт живёт в job plan: его output нужен и concurrency группы.
 
       - name: Run Hermes model chain
         env:
-          # P5.1: прогон видит только свой ключ. Слот считается в шаге
-          # Resolve key slot (bash), не в expression — GitHub не умеет %.
-          NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', steps.key-slot.outputs.slot)] || secrets.NVIDIA_API_KEY }}
-          HARNESS_KEY_SLOT: ${{ steps.key-slot.outputs.slot }}
-          HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+          # P5.1: прогон видит только свой ключ. Слот разрешён в plan
+          # (inputs.key_slot или issue % N). Fail-closed: если секрет слота
+          # не настроен, шаг падает, а не подставляет чужой ключ.
+          SLOT_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] }}
+          SINGLE_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          HARNESS_KEY_SLOT: ${{ needs.plan.outputs.slot }}
+          HARNESS_KEY_SLOTS: ${{ needs.plan.outputs.slots }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           # Прямо не используется, если в chain задан timeout_seconds, но
           # остаётся запасным значением для маршрута без таймаута.
           HERMES_TIMEOUT_SECONDS: "3600"
-          # Общий бюджет цепочки: 340 мин при лимите job'а в 360 мин.
-          # Сумма маршрутов сейчас 325 мин (5 x 65 мин), запас — на setup,
-          # загрузку артефакта и уборку. Цепочка останавливается МЯГКО на
-          # этом бюджете: если дать job'у умереть по timeout-minutes, шаг
-          # Upload harness artifact не выполнится и вся работа пропадёт.
-          HARNESS_CHAIN_BUDGET_SECONDS: "19800"
+          # Общий бюджет цепочки выводится из лимита job'а (plan: лимит − 20
+          # мин запаса на setup, загрузку артефакта и уборку). Сумма
+          # маршрутов сейчас 330 мин (6 x 55 мин) при лимите 360 мин →
+          # бюджет 340 мин. Цепочка останавливается МЯГКО на этом бюджете:
+          # если дать job'у умереть по timeout-minutes, шаг Upload harness
+          # output не выполнится и вся работа пропадёт.
+          HARNESS_CHAIN_BUDGET_SECONDS: ${{ needs.plan.outputs.budget }}
           DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
           # A/B seed-пин: одна переменная на прогон, обе ноги читают одно
           # значение. Пусто = прежнее поведение (seed не задаётся); мусор
@@ -285,15 +301,29 @@ jobs:
           VERIFY_JSON: ${{ inputs.verify_json }}
           # P5.5: хендофф между маршрутами — часть инструкций, поэтому язык
           # хендоффа должен совпадать с языком промпта.
-          EN_PROMPT_RU_RESPONSE: ${{ inputs.en_prompt_ru_response == 'on' && '1' || '0' }}
+          EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
           # FreeLLMAPI opt-in (issue с маркером `llm: freellmapi` в теле):
-          # без маркера все значения пустые и поведение прежнее.
-          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}
+          # без маркера все значения пустые и поведение прежнее. Дефолт —
+          # host.docker.internal: роутер живёт на хосте runner'а, а localhost
+          # внутри контейнера Hermes указывает на сам контейнер.
+          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL || 'http://host.docker.internal:3001/v1') || '' }}
           FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && secrets.FREELLMAPI_KEY || '' }}
           HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
           LLM_MODE: ${{ inputs.llm || 'default' }}
         run: |
-          echo "key slot: ${HARNESS_KEY_SLOT} (issue ${ISSUE})"
+          set -euo pipefail
+          # P5.1 fail-closed: слот обязан иметь свой секрет. Одиночный
+          # NVIDIA_API_KEY допустим только при одном слоте (legacy-режим).
+          SLOTS="${HARNESS_KEY_SLOTS:-1}"
+          if [ -n "${SLOT_KEY:-}" ]; then
+            export NVIDIA_API_KEY="$SLOT_KEY"
+          elif [ "$SLOTS" = "1" ] && [ -n "${SINGLE_KEY:-}" ]; then
+            export NVIDIA_API_KEY="$SINGLE_KEY"
+          else
+            echo "::error::NVIDIA_API_KEY_${HARNESS_KEY_SLOT} is not configured for slot ${HARNESS_KEY_SLOT}/${SLOTS} (fail-closed)"
+            exit 1
+          fi
+          echo "key slot: ${HARNESS_KEY_SLOT}/${SLOTS} (issue ${ISSUE})"
           echo "llm: ${LLM_MODE}"
           if ! [[ "${HARNESS_SUBAGENT_MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
             echo "error: subagent_max_parallel must be a positive integer: '${HARNESS_SUBAGENT_MAX_PARALLEL}'" >&2
@@ -310,12 +340,19 @@ jobs:
             "$BASE_SHA" \
             "$VERIFY_JSON"
 
-      - name: Install gitleaks
+      - name: Install gitleaks (sha256-pinned)
         if: always()
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
         run: |
+          set -euo pipefail
           mkdir -p "$HOME/.local/bin"
-          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
-            | tar -xz -C "$HOME/.local/bin" gitleaks
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "/tmp/${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  /tmp/${archive}" | sha256sum --check --strict -
+          tar -xz -C "$HOME/.local/bin" -f "/tmp/${archive}" gitleaks
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       # Сканируем только патч агента относительно base, а не весь workspace:
@@ -335,7 +372,7 @@ jobs:
 
       - name: Upload harness output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: harness-output
           path: out/
@@ -344,8 +381,6 @@ jobs:
 
       - name: Job summary
         if: always()
-        env:
-          METADATA: ${{ toJSON(steps.*.outputs) }}
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json

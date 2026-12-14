@@ -176,58 +176,69 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(slot["default"], "")
         self.assertFalse(slot["required"])
 
-    def test_concurrency_group_is_slot_based(self) -> None:
-        # P5.1: прогоны от core/dispatch попадают в группу слота (1 прогон
-        # на слот → не больше N параллельных); ручные запуски без slot —
-        # в прежнюю per-issue группу. % в GitHub expressions не работает,
-        # поэтому сама группа арифметики не содержит.
-        group = self.doc["concurrency"]["group"]
-        self.assertIn("work-agent-slot-", group)
-        self.assertIn("inputs.key_slot", group)
-        self.assertIn("format('work-agent-{0}-{1}', inputs.target, inputs.issue)", group)
-        self.assertEqual(self.doc["concurrency"]["cancel-in-progress"], False)
-        steps = self.doc["jobs"]["agent"]["steps"]
-        slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
-        run = slot_step["run"]
-        # Слот всегда считается в bash: KEY_SLOT от dispatch приоритетен,
-        # иначе issue % SLOTS с маппингом 0 → N (как slot_for_issue).
-        self.assertIn("SLOT=$((ISSUE_N % SLOTS))", run)
-        self.assertIn('if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi', run)
-        self.assertIn('SLOT="${KEY_SLOT:-}"', run)
+    def test_workflow_concurrency_is_per_issue(self) -> None:
+        # Два агента одной issue не параллелятся, даже если один прогон
+        # пришёл с key_slot, а другой (ручной) — без него.
+        concurrency = self.doc["concurrency"]
+        self.assertEqual(
+            concurrency["group"], "work-agent-${{ inputs.target }}-${{ inputs.issue }}"
+        )
+        self.assertEqual(concurrency["cancel-in-progress"], False)
 
-    def test_no_arithmetic_operators_in_expressions(self) -> None:
-        # GitHub expressions не поддерживают % — вся арифметика только в bash.
-        import re
+    def test_job_concurrency_is_resolved_slot(self) -> None:
+        # Сериализация по ключу: слот разрешён в plan (inputs.key_slot или
+        # issue % N), job-level concurrency видит needs.outputs.
+        agent = self.doc["jobs"]["agent"]
+        self.assertEqual(agent["needs"], "plan")
+        self.assertEqual(
+            agent["concurrency"]["group"], "work-agent-slot-${{ needs.plan.outputs.slot }}"
+        )
+        self.assertEqual(agent["concurrency"]["cancel-in-progress"], False)
 
-        text = WF.read_text(encoding="utf-8")
-        for expr in re.findall(r"\$\{\{.*?\}\}", text):
-            self.assertNotIn("%", expr, msg=expr)
-
-    def test_key_slot_step_computes_one_based_slot(self) -> None:
+    def test_slot_step_computes_one_based_slot_in_plan(self) -> None:
         # Слот 1..N, тот же счёт, что в scripts/key_slots.py и core/dispatch.
-        steps = self.doc["jobs"]["agent"]["steps"]
+        steps = self.doc["jobs"]["plan"]["steps"]
         slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
         self.assertEqual(slot_step["env"]["KEY_SLOT"], "${{ inputs.key_slot }}")
         self.assertIn("HARNESS_KEY_SLOTS", slot_step["env"]["KEY_SLOTS"])
+        self.assertIn("JOB_TIMEOUT_MINUTES", slot_step["env"])
         script = slot_step["run"]
         self.assertIn("% SLOTS", script)
         self.assertIn("-eq 0", script)
         self.assertIn("SLOT=$SLOTS", script)
+        # Нормализованный KEY_SLOTS и бюджет цепочки уходят в outputs.
+        self.assertIn('echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('"budget=$(( (JOB_MINUTES - 20) * 60 ))"', script)
 
-    def test_secret_lookup_uses_bash_computed_slot(self) -> None:
+    def test_secret_lookup_uses_resolved_slot_and_fails_closed(self) -> None:
         steps = self.doc["jobs"]["agent"]["steps"]
         run_step = next(s for s in steps if s.get("name") == "Run Hermes model chain")
         env = run_step["env"]
         self.assertEqual(
-            env["NVIDIA_API_KEY"],
-            "${{ secrets[format('NVIDIA_API_KEY_{0}', steps.key-slot.outputs.slot)] || secrets.NVIDIA_API_KEY }}",
+            env["SLOT_KEY"],
+            "${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] }}",
         )
-        self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ steps.key-slot.outputs.slot }}")
+        self.assertEqual(env["SINGLE_KEY"], "${{ secrets.NVIDIA_API_KEY }}")
+        self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ needs.plan.outputs.slot }}")
+        self.assertEqual(env["HARNESS_KEY_SLOTS"], "${{ needs.plan.outputs.slots }}")
+        # Нет секрета слота → шаг падает, а не берёт чужой ключ.
+        self.assertIn("fail-closed", run_step["run"])
+        self.assertIn('exit 1', run_step["run"])
 
     def test_only_selected_key_is_exposed_to_the_job(self) -> None:
         # job env не должен перечислять NVIDIA_API_KEY_1..N поимённо
         text = WF.read_text(encoding="utf-8")
         self.assertNotIn("secrets.NVIDIA_API_KEY_2", text)
+
+    def test_no_arithmetic_operators_in_expressions(self) -> None:
+        # GitHub expressions не поддерживают арифметику (%/*/-): она только
+        # в bash (plan: слот и бюджет цепочки).
+        import re
+
+        text = WF.read_text(encoding="utf-8")
+        for expr in re.findall(r"\$\{\{.*?\}\}", text):
+            self.assertNotIn("%", expr, msg=expr)
+            self.assertNotRegex(expr, r"\d\s*[*/+-]\s*\d", msg=expr)
 
 
 class RunChainKeySlotTest(unittest.TestCase):
