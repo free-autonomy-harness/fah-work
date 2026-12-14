@@ -400,5 +400,133 @@ class NotifyTest(unittest.TestCase):
                 self.assertIn(proc.returncode, expected, f"{name}: {proc.stderr[-500:]}")
 
 
+class ReviewGapNotifyTest(unittest.TestCase):
+    """Пробелы ревью notify: publish только при успехе, битый state не затирать."""
+
+    def _run(
+        self,
+        tmp_path: Path,
+        *,
+        conclusion: str = "success",
+        meta: dict | None = None,
+        comments: list[dict] | None = None,
+    ) -> tuple[int, list[tuple], list[tuple]]:
+        artifact = tmp_path / "artifact"
+        artifact.mkdir()
+        if meta is not None:
+            (artifact / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        event_path = tmp_path / "event.json"
+        event_path.write_text(
+            json.dumps({
+                "workflow_run": {
+                    "id": 7,
+                    "name": "agent sandbox issue-10",
+                    "conclusion": conclusion,
+                    "html_url": "https://example.test/run",
+                    "repository": {"full_name": "o/work"},
+                }
+            }),
+            encoding="utf-8",
+        )
+        calls: list[tuple] = []
+
+        def fake_api(method: str, path: str, token: str, data: dict | None = None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return list(comments or [])
+            if method == "GET" and path == "/repos/o/core":
+                return {"default_branch": "main"}
+            return None
+
+        integrations: list[tuple] = []
+        env = {
+            "GH_TOKEN": "x" * 12,
+            "CORE_REPO": "o/core",
+            "WORK_REPO": "o/work",
+            "ARTIFACT_DIR": str(artifact),
+            "GITHUB_EVENT_PATH": str(event_path),
+            "HARNESS_BOT_LOGIN": BOT,
+        }
+        with mock.patch.object(notify, "api", side_effect=fake_api), \
+                mock.patch.object(
+                    notify, "kick_integrations",
+                    side_effect=lambda *args, **kwargs: integrations.append((args, kwargs)),
+                ), \
+                mock.patch.dict(os.environ, env, clear=False):
+            code = notify.main()
+        return code, calls, integrations
+
+    @staticmethod
+    def _publish_dispatches(calls: list[tuple]) -> list[tuple]:
+        return [
+            call for call in calls
+            if call[0] == "POST" and "publish.yml/dispatches" in call[1]
+        ]
+
+    def test_publish_dispatched_on_success(self) -> None:
+        meta = {"target": "sandbox", "issue": 10, "status": "success", "route": "r", "model": "m"}
+        with tempfile.TemporaryDirectory() as tmp:
+            code, calls, integrations = self._run(Path(tmp), meta=meta)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self._publish_dispatches(calls)), 1)
+        self.assertIn("publish_dispatched", [call[0][0] for call in integrations])
+
+    def test_agent_failure_does_not_dispatch_publish(self) -> None:
+        meta = {"target": "sandbox", "issue": 10, "status": "success", "route": "r", "model": "m"}
+        with tempfile.TemporaryDirectory() as tmp:
+            _, calls, integrations = self._run(Path(tmp), conclusion="failure", meta=meta)
+        self.assertEqual(self._publish_dispatches(calls), [])
+        self.assertNotIn("publish_dispatched", [call[0][0] for call in integrations])
+
+    def test_meta_failure_does_not_dispatch_publish(self) -> None:
+        meta = {"target": "sandbox", "issue": 10, "status": "failed", "route": "r", "model": "m"}
+        with tempfile.TemporaryDirectory() as tmp:
+            _, calls, _ = self._run(Path(tmp), meta=meta)
+        self.assertEqual(self._publish_dispatches(calls), [])
+
+    @unittest.expectedFailure
+    def test_missing_meta_does_not_dispatch_publish(self) -> None:
+        """БАГ: без meta.json (unknown status) publish всё равно диспатчится.
+
+        ``failed`` считается по conclusion И meta, но meta отсутствует →
+        условие ``meta is not None and ...`` ложно, и при зелёном conclusion
+        публикация запускается без единого подтверждения статуса агента.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            _, calls, _ = self._run(Path(tmp), meta=None)
+        self.assertEqual(self._publish_dispatches(calls), [])
+
+    @unittest.expectedFailure
+    def test_broken_state_comment_is_not_overwritten(self) -> None:
+        """БАГ: битый JSON state перезаписывается новым состоянием.
+
+        load_marked возвращает ({}, id), и update_state делает PATCH: старое
+        (пусть и нераспарсенное) содержимое комментария теряется без следа.
+        Нераспознанный state нельзя молча затирать.
+        """
+        existing = [{
+            "id": 10,
+            "user": {"login": BOT},
+            "body": notify.STATE_MARKER + "\n```json\n{broken json\n```\n",
+        }]
+        calls: list[tuple] = []
+
+        def fake_api(method: str, path: str, token: str, data: dict | None = None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return existing
+            return None
+
+        with mock.patch.object(notify, "api", side_effect=fake_api):
+            notify.update_state("tok", "o/core", 14, {"summary": "new"})
+        patched = [
+            data for method, path, data in calls
+            if method == "PATCH" and path.endswith("/issues/comments/10")
+        ]
+        # Либо PATCH нет вовсе, либо старое (нераспознанное) содержимое сохранено.
+        for data in patched:
+            self.assertIn("{broken json", str((data or {}).get("body") or ""))
+
+
 if __name__ == "__main__":
     unittest.main()

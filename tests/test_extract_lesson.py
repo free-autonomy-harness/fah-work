@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -509,3 +510,43 @@ class NoAuthRedirectTest(unittest.TestCase):
         self.assertIsNotNone(new)
         headers = {k.lower(): v for k, v in new.header_items()}
         self.assertNotIn("authorization", headers)
+
+
+class ReviewGapExtractLessonTest(unittest.TestCase):
+    """Пробелы ревью: пустой choices и смешанные naive/aware timestamps."""
+
+    @unittest.expectedFailure
+    def test_empty_choices_is_extract_error(self) -> None:
+        """БАГ: пустой choices даёт IndexError вместо ExtractError.
+
+        ``call_nvidia`` индексирует choices[0] без проверки: пустой ответ
+        API вылетает необъяснимым IndexError, а не fail-closed ExtractError
+        (main ловит только ExtractError и печатает понятную ошибку).
+        """
+        with mock.patch.object(extractor, "post_json", return_value={"choices": []}):
+            with self.assertRaises(extractor.ExtractError):
+                extractor.call_nvidia("facts", model="m", api_key="k")
+
+    def test_wall_seconds_naive_pair_is_computed(self) -> None:
+        """Контраст: обе naive-метки вычитаются как есть."""
+        run = {
+            "run_started_at": "2026-12-08T09:00:00",
+            "updated_at": "2026-12-08T10:00:00",
+        }
+        self.assertEqual(extractor._wall_seconds(run, []), 3600.0)
+
+    @unittest.expectedFailure
+    def test_wall_seconds_mixed_naive_and_aware_falls_back(self) -> None:
+        """БАГ: naive - aware даёт TypeError, а не fallback на attempts.
+
+        Ловится только ValueError: если одна метка пришла без таймзоны, а
+        другая с ``Z``, вычитание datetime бросает TypeError и извлечение
+        урока падает. Неоднозначные метки не угадываются: нужен fallback на
+        сумму duration_s попыток.
+        """
+        run = {
+            "run_started_at": "2026-12-08T09:00:00",
+            "updated_at": "2026-12-08T10:05:00Z",
+        }
+        attempts = [{"duration_s": 120.0}]
+        self.assertEqual(extractor._wall_seconds(run, attempts), 120.0)

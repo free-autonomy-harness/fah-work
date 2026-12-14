@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1034,6 +1035,176 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(len(available), 2)
         self.assertEqual(available[0]["name"], "route2")
         self.assertEqual(available[1]["name"], "route3")
+
+
+class ReviewGapRunChainTest(unittest.TestCase):
+    """Пробелы ревью run_chain: утечки секретов, бюджеты, sticky-флаги."""
+
+    @unittest.expectedFailure
+    def test_route_outputs_redact_transcript_summary(self) -> None:
+        """БАГ: summarize_transcript не редактирует секреты.
+
+        Выжимка пишется в route-*.log и возвращается как attempt["transcript"]
+        (meta.json, handoff), а redact применяется только к сырому jsonl,
+        stderr и answer. Секрет из tool_result/result утекает в артефакт.
+        """
+        secret = "nvapi-" + "a1b2c3d4" * 4
+        events = [
+            {
+                "type": "tool_result", "name": "terminal",
+                "output": f"export KEY={secret}", "is_error": True,
+            },
+            {"type": "result", "exit_code": 0, "text": f"готово, ключ {secret}"},
+        ]
+        stdout = "\n".join(json.dumps(event) for event in events)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            summary = run_chain.write_route_outputs(
+                out, "r", stdout=stdout, stderr="", events=events, secrets=[secret]
+            )
+            log_text = (out / "route-r.log").read_text(encoding="utf-8")
+            jsonl_text = (out / "route-r.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn(secret, summary)
+        self.assertNotIn(secret, log_text)
+        self.assertNotIn(secret, jsonl_text)
+
+    @unittest.expectedFailure
+    def test_handoff_transcript_is_redacted(self) -> None:
+        """БАГ: build_handoff кладёт transcript в handoff.json без redact.
+
+        log_tail/state/error редактируются, а выжимка транскрипта (в ней бывают
+        ответ модели и вывод инструментов) копируется как есть.
+        """
+        secret = "ghp_" + "b2c3d4e5" * 5
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            run_chain.reset_workspace(base, workspace)
+            (workspace / "README.md").write_text("partial\n", encoding="utf-8")
+            (out / "route-first.log").write_text("docker noise\n", encoding="utf-8")
+            attempts = [{
+                "route": "first", "model": "m", "exit": 1, "error": "boom",
+                "transcript": f"final answer: {secret}",
+            }]
+            with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False):
+                handoff = run_chain.build_handoff(base, workspace, out, attempts)
+                saved = (out / "handoff.json").read_text(encoding="utf-8")
+        self.assertNotIn(secret, json.dumps(handoff))
+        self.assertNotIn(secret, saved)
+
+    @unittest.expectedFailure
+    def test_each_attempt_uses_remaining_timeout(self) -> None:
+        """БАГ: повторная попытка получает полный timeout, а не остаток deadline.
+
+        run_route считает timeout один раз на маршрут и передаёт его и
+        transcript-, и legacy-попытке. Если первая попытка съела большую часть
+        бюджета, вторая может выйти за route deadline (job timeout).
+        """
+        route = {
+            "name": "r", "provider": "nvidia", "model": "m",
+            "key_env": "NVIDIA_API_KEY", "timeout_seconds": 1000,
+        }
+        clock = {"now": 0.0}
+        timeouts: list[int | None] = []
+
+        def fake_run(cmd, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
+            clock["now"] += 60.0 if len(timeouts) == 1 else 10.0
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "start_heartbeat", return_value=threading.Event()), \
+                    mock.patch.object(run_chain.time, "monotonic", side_effect=lambda: clock["now"]), \
+                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=50, image="img", deadline=100.0,
+                )
+        self.assertEqual(attempt["exit"], 0)
+        self.assertEqual(len(timeouts), 2)
+        self.assertLessEqual(timeouts[1], 45)
+
+    @unittest.expectedFailure
+    def test_gate_rejection_does_not_stick_to_later_route(self) -> None:
+        """БАГ: gate_rejected от одного маршрута подавляет partial следующего.
+
+        Флаг один на всю цепочку: маршрут A отклонён verify, маршрут B упал
+        по таймауту со своими правками, но его partial-патч не публикуется,
+        потому что «гейт когда-то отказал».
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([
+                {
+                    "name": "first", "provider": "nvidia",
+                    "model": run_chain.NVIDIA_GLM53_FLASH,
+                    "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+                },
+                {
+                    "name": "second", "provider": "nvidia",
+                    "model": run_chain.NVIDIA_GLM53_FLASH,
+                    "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+                },
+            ]), encoding="utf-8")
+
+            def fake_run_route(route, **kwargs):
+                if route["name"] == "first":
+                    return {"route": "first", "exit": 0, "error": None}
+                run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("second partial\n", encoding="utf-8")
+                return {"route": "second", "exit": 1, "error": "Response remained truncated"}
+
+            def fake_make_patch(base_dir, workspace_dir, patch_path):
+                patch_path.parent.mkdir(parents=True, exist_ok=True)
+                patch_path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+                return patch_path, ["README.md"]
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
+                "--verify-json", json.dumps([{"name": "check", "run": "true"}]),
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(
+                        run_chain, "call_orchestrated_subagent",
+                        return_value={"status": "completed", "result": "explore done"},
+                    ), \
+                    mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
+                    mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch), \
+                    mock.patch.object(
+                        run_chain, "verify_patch",
+                        return_value=[{"name": "check", "ok": False, "error": "boom"}],
+                    ):
+                code = run_chain._main(argv)
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(meta["status"], "partial")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1400,6 +1401,265 @@ class GetCommentsPaginationTest(unittest.TestCase):
             "/repos/o/core/issues/13/comments?per_page=100&page=1",
             "/repos/o/core/issues/13/comments?per_page=100&page=2",
         ])
+
+
+class RecordingGH(FakeGH):
+    """FakeGH с журналом тел комментариев/порядка событий и сбоем API."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bodies: list[str] = []
+        self.events: list[tuple] = []
+        self.request_error: Exception | None = None
+
+    def comment(self, repo: str, number: int, body: str) -> dict:
+        self.bodies.append(body)
+        self.events.append(("comment", body))
+        return super().comment(repo, number, body)
+
+    def create_issue(self, repo: str, title: str, body: str = "",
+                     labels: list[str] | None = None) -> dict:
+        self.events.append(("create_issue", title))
+        return super().create_issue(repo, title, body, labels)
+
+    def _request(self, method: str, path: str, data: dict | None = None):
+        self.events.append((method.lower(), path))
+        if self.request_error is not None:
+            raise self.request_error
+        return super()._request(method, path, data)
+
+
+class ReviewGapTestUserTest(unittest.TestCase):
+    """Пробелы ревью test-user: публикация вердикта, SPEC-токен, дедуп, robustness."""
+
+    PLAIN_RAW = json.dumps({
+        "verdict": "continue",
+        "aligned_with_issue": True,
+        "good": ["страница открывается"],
+        "broken": [],
+        "missing": [],
+        "tasks": [],
+    })
+    TASK_RAW = json.dumps({
+        "verdict": "new_tasks",
+        "aligned_with_issue": True,
+        "good": ["открывается"],
+        "broken": [],
+        "missing": [],
+        "tasks": [{
+            "title": "Добавить rate limit",
+            "details": "429 на флуд",
+            "priority": "high",
+            "from_issue": True,
+        }],
+    })
+
+    def _run(
+        self,
+        gh: FakeGH,
+        *,
+        raw: str | None = None,
+        extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        patches: dict[str, dict] | None = None,
+        github=None,
+    ) -> tuple[int, dict, dict]:
+        captured: dict = {}
+
+        def fake_review(api_key, **kwargs):
+            captured.update(kwargs)
+            return raw or self.PLAIN_RAW, "model", []
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", github or (lambda token: gh)))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots", return_value=[]))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", side_effect=fake_review))
+            for name, kwargs in (patches or {}).items():
+                stack.enter_context(mock.patch.object(tu, name, **kwargs))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t", **(env or {})}))
+            out = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            code = tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+                *(extra_args or []),
+            ])
+        return code, json.loads(out.getvalue()), captured
+
+    def _verdict_comment(self, raw: str | None = None) -> str:
+        verdict = tu.parse_verdict(raw or self.PLAIN_RAW)
+        return tu.render_comment(verdict, live_url="https://x.test/", shots=[])
+
+    # --- verdict publication / card vs verdict ---------------------------
+    @unittest.expectedFailure
+    def test_main_publishes_verdict_comment(self) -> None:
+        """БАГ: полный вердикт рендерится, но не публикуется.
+
+        ``comment = render_comment(...)`` больше нигде не используется:
+        в ишью уходит только карточка проекта, а полный отчёт теряется.
+        """
+        gh = RecordingGH()
+        self._run(gh)
+        self.assertTrue(
+            any(tu.VERDICT_COMMENT_MARKER in body for body in gh.bodies),
+            gh.bodies,
+        )
+
+    def test_card_comment_is_not_a_duplicate_verdict(self) -> None:
+        gh = RecordingGH()
+        gh.comments = [{"id": 42, "body": tu.CARD_MARKER + "\n## Карточка проекта\nold"}]
+        self.assertFalse(
+            tu.verdict_comment_exists(gh, "o/core", 13, self._verdict_comment())
+        )
+
+    def test_verdict_comment_is_not_updated_as_card(self) -> None:
+        gh = RecordingGH()
+        gh.comments = [{"id": 7, "body": self._verdict_comment()}]
+        self._run(gh)
+        self.assertFalse(any(
+            method == "patch" and "/issues/comments/7" in path
+            for method, path in gh.events
+        ))
+        self.assertTrue(any(tu.CARD_MARKER in body for body in gh.bodies))
+
+    # --- SPEC token ------------------------------------------------------
+    @unittest.expectedFailure
+    def test_spec_is_read_with_target_token(self) -> None:
+        """БАГ: SPEC.md target-репо читается issue-токеном (403 на target).
+
+        ``requirements_source`` всегда ходит через issue-клиент; отдельный
+        TARGET_TOKEN создаётся только позже, для SPEC PR при вердикте done.
+        """
+        issue_gh = RecordingGH()
+        target_gh = RecordingGH()
+
+        def issue_get_file(repo, path, ref="main"):
+            raise AssertionError("issue token must not read target SPEC.md")
+
+        def target_get_file(repo, path, ref="main"):
+            return "# SPEC: требования проекта\n- требование из target"
+
+        issue_gh.get_file = issue_get_file  # type: ignore[method-assign]
+        target_gh.get_file = target_get_file  # type: ignore[method-assign]
+        clients = {"issue": issue_gh, "target": target_gh}
+        _, _, captured = self._run(
+            issue_gh,
+            github=lambda token: clients[token],
+            env={"GH_TOKEN": "issue", "TARGET_TOKEN": "target"},
+            extra_args=["--spec-repo", "o/sandbox"],
+        )
+        self.assertIn("требование из target", captured["issue_text"])
+
+    # --- diary dedup exactness / counts ---------------------------------
+    @unittest.expectedFailure
+    def test_diary_dedup_matches_alias_exactly(self) -> None:
+        """БАГ: alias `sand` считается записанным из-за проекта `sandbox`.
+
+        Дедуп сравнивает подстроки ``- Проект: {alias}`` и ``- Дата: {date}``:
+        короткий alias совпадает с префиксом чужого проекта, и дневник за
+        день молча пропускается.
+        """
+        gh = RecordingGH()
+        gh.comments = [{
+            "body": tu.DIARY_MARKER + "\n- Проект: sandbox\n- Дата: 2026-12-04\n",
+        }]
+        self.assertFalse(
+            tu.diary_note_exists(gh, "o/core", 15, alias="sand", date_iso="2026-12-04")
+        )
+
+    def test_diary_counts_created_task(self) -> None:
+        gh = RecordingGH()
+        self._run(gh, raw=self.TASK_RAW, extra_args=["--diary-issue", "15"])
+        diary = next(body for body in gh.bodies if tu.DIARY_MARKER in body)
+        self.assertIn("- Новых задач: 1", diary)
+
+    @unittest.expectedFailure
+    def test_diary_does_not_count_duplicate_task(self) -> None:
+        """БАГ: «Новых задач» считает и подавленные дубли (len(queued)).
+
+        В queued попадают записи с duplicate=True/create_blocked=True, а
+        дневник рапортует их как новые задачи.
+        """
+        gh = RecordingGH()
+        gh.open_issues = [{
+            "id": 9001,
+            "number": 77,
+            "title": "[test-user] Добавить rate limit",
+            "body": "Родитель: o/core#13\n\n## Что сделать\n429",
+            "state": "open",
+        }]
+        self._run(gh, raw=self.TASK_RAW, extra_args=["--diary-issue", "15"])
+        diary = next(body for body in gh.bodies if tu.DIARY_MARKER in body)
+        self.assertIn("- Новых задач: 0", diary)
+
+    # --- project card ----------------------------------------------------
+    @unittest.expectedFailure
+    def test_card_failure_is_fail_soft(self) -> None:
+        """БАГ: сбой обновления карточки роняет прогон до создания задач."""
+        gh = RecordingGH()
+        gh.comments = [{"id": 42, "body": tu.CARD_MARKER + "\nold card"}]
+        gh.request_error = RuntimeError("boom")
+        code, _, _ = self._run(gh, raw=self.TASK_RAW)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(event[0] == "create_issue" for event in gh.events))
+
+    @unittest.expectedFailure
+    def test_card_is_updated_after_tasks(self) -> None:
+        """БАГ: карточка обновляется до создания задач и не знает их номеров."""
+        gh = RecordingGH()
+        self._run(gh, raw=self.TASK_RAW)
+        create_at = next(
+            index for index, event in enumerate(gh.events) if event[0] == "create_issue"
+        )
+        card_at = next(
+            index for index, event in enumerate(gh.events)
+            if event[0] == "comment" and tu.CARD_MARKER in event[1]
+        )
+        self.assertGreater(card_at, create_at)
+        self.assertIn("#101", gh.events[card_at][1])
+
+    # --- network robustness ---------------------------------------------
+    @unittest.expectedFailure
+    def test_network_failures_do_not_crash(self) -> None:
+        """БАГ: URLError живой страницы и TimeoutExpired скриншотов роняют main."""
+        gh = RecordingGH()
+        code, _, _ = self._run(
+            gh,
+            patches={
+                "collect_screenshots": {
+                    "side_effect": subprocess.TimeoutExpired("shoot", 240),
+                },
+                "fetch_url": {"side_effect": urllib.error.URLError("dns")},
+            },
+        )
+        self.assertEqual(code, 0)
+
+    # --- dry-run ---------------------------------------------------------
+    @unittest.expectedFailure
+    def test_dry_run_marks_new_task_would_create(self) -> None:
+        """БАГ: в dry-run новая задача помечается would_create=False.
+
+        ``would_create = duplicate is None and not args.dry_run``: в dry-run
+        сводка всегда говорит «не создано бы», хотя задача была бы создана.
+        """
+        gh = RecordingGH()
+        code, summary, _ = self._run(gh, raw=self.TASK_RAW, extra_args=["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertTrue(summary["queued"][0]["would_create"])
+
+    def test_dry_run_does_not_write_to_github(self) -> None:
+        gh = RecordingGH()
+        self._run(gh, raw=self.TASK_RAW, extra_args=["--dry-run"])
+        self.assertEqual(
+            [event for event in gh.events if event[0] in ("create_issue", "comment")],
+            [],
+        )
 
 
 if __name__ == "__main__":

@@ -12,8 +12,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -210,6 +213,119 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("HERMES_BASE_URL", text)
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
+
+
+class RunAgentMonitorTest(unittest.TestCase):
+    """run_agent.sh: с HERMES_BASE_URL монитор субагентов не стартует."""
+
+    def _run_agent(self, env_extra: dict[str, str]) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log = root / "python.log"
+            fake = bin_dir / "python3"
+            fake.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{log}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            base = root / "base"
+            base.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("task", encoding="utf-8")
+            env = dict(os.environ)
+            env.pop("HERMES_BASE_URL", None)
+            env.pop("NVIDIA_API_KEY", None)
+            env.pop("HARNESS_COMPLEXITY_GRADING", None)
+            env.update({
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                **env_extra,
+            })
+            proc = subprocess.run(
+                [
+                    "bash", str(SCRIPTS / "run_agent.sh"),
+                    str(base), str(root / "workspace"), str(root / "out"),
+                    str(prompt), "sandbox", "13", "a" * 40,
+                ],
+                env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for _ in range(100):
+                if log.exists() and "run_chain.py" in log.read_text(encoding="utf-8"):
+                    break
+                time.sleep(0.02)
+            return log.read_text(encoding="utf-8")
+
+    def test_monitor_disabled_with_hermes_base_url(self) -> None:
+        log = self._run_agent({
+            "HERMES_BASE_URL": "http://localhost:3001/v1",
+            "NVIDIA_API_KEY": "nvidia-key",
+        })
+        self.assertIn("run_chain.py", log)
+        self.assertNotIn("subagent_monitor.py", log)
+
+    def test_monitor_enabled_without_base_url(self) -> None:
+        log = self._run_agent({"NVIDIA_API_KEY": "nvidia-key"})
+        self.assertIn("subagent_monitor.py", log)
+
+
+class ComplexityWithFreellmapiTest(unittest.TestCase):
+    """P5.2 + FreeLLMAPI: градация сложности не должна ломать чужую цепочку."""
+
+    @unittest.expectedFailure
+    def test_complexity_grading_does_not_break_freellmapi_chain(self) -> None:
+        """БАГ: --complexity на freellmapi-цепочке валит прогон.
+
+        graded_chain требует capability-уровень для каждой модели из
+        NVIDIA-лестницы, а у маршрутов ``auto`` его нет: ValueError →
+        meta failed, ни один маршрут не запускается. Градация должна
+        мягко пропускаться для цепочки без лестницы.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base").mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([route()]), encoding="utf-8")
+            out = root / "out"
+            out.mkdir()
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt),
+                "--base", str(root / "base"), "--workspace", str(root / "workspace"),
+                "--out", str(out), "--target", "sandbox", "--issue", "13",
+                "--base-sha", "a" * 40, "--complexity", "3",
+            ]
+
+            def fake_patch(base_dir, workspace_dir, path):
+                path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+                return path, ["README.md"]
+
+            env = {
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+                "FREELLMAPI_KEY": "free-key",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(
+                        run_chain, "run_route",
+                        return_value={"route": "freellmapi-auto", "exit": 0, "error": None},
+                    ), \
+                    mock.patch.object(run_chain, "make_patch", side_effect=fake_patch), \
+                    mock.patch.object(
+                        run_chain, "call_orchestrated_subagent",
+                        side_effect=lambda *a, **kw: {
+                            "status": "completed",
+                            "result": "PASS" if kw["kind"] == "review" else "explore done",
+                        },
+                    ):
+                code = run_chain._main(argv)
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(meta["status"], "success")
 
 
 if __name__ == "__main__":

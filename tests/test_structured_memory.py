@@ -307,6 +307,83 @@ class EvidenceContrastTest(unittest.TestCase):
         self.assertTrue(all(item["id"] for item in found))
 
 
+class ReviewGapStructuredMemoryTest(unittest.TestCase):
+    """Пробелы ревью: source_issue=None, невалидный superseder, per-lesson snapshot."""
+
+    NOW = datetime(2027, 1, 15, tzinfo=timezone.utc)
+
+    def retrieve(self, items, **kwargs):
+        report: dict = {}
+        found = memory.retrieve(
+            items,
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+            now=self.NOW,
+            report=report,
+            **kwargs,
+        )
+        return found, report
+
+    @unittest.expectedFailure
+    def test_retrieve_without_exclude_issue_keeps_lesson_without_source_issue(self) -> None:
+        """БАГ: exclude_issue=None отсекает уроки без source_issue.
+
+        Проверка ``lesson.get("source_issue") == exclude_issue`` сравнивает
+        None с None: при вызове без исключения (exclude_issue не задан)
+        пропадают все уроки, у которых источник не указан.
+        """
+        data = lesson()
+        data.pop("source_issue")
+        found, _ = self.retrieve([data])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+
+    def test_lesson_without_source_issue_survives_concrete_exclusion(self) -> None:
+        """Контраст: при exclude_issue=10 урок без источника остаётся."""
+        data = lesson()
+        data.pop("source_issue")
+        found, _ = self.retrieve([data], exclude_issue=10)
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+
+    @unittest.expectedFailure
+    def test_invalid_superseder_does_not_supersede(self) -> None:
+        """БАГ: supersedes применяется до валидации замещающего урока.
+
+        Урок с ``supersedes``, который сам невалиден (например
+        ``status=draft``), всё равно помечает цель замещённой: валидный урок
+        пропадает из выдачи из-за битого соседа.
+        """
+        broken = lesson(
+            id="broken-replacement",
+            supersedes="pages-source-only",
+            created_at="2026-12-05T00:00:00Z",
+            status="draft",
+        )
+        found, report = self.retrieve([lesson(), broken])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+        self.assertNotIn("superseded", report["skipped"])
+
+    @unittest.expectedFailure
+    def test_snapshot_skips_invalid_lesson_but_keeps_valid_ones(self) -> None:
+        """БАГ: один битый урок отбрасывает весь снапшот.
+
+        ``eligible_lessons`` явно терпит битый урок («не должен ронять весь
+        snapshot»), но ``load_snapshot`` валидирует список целиком и падает
+        на первом же невалидном: retrieval теряет и валидные уроки.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(
+                json.dumps({"version": "v1", "lessons": [lesson(), lesson(id="Bad ID!")]}),
+                encoding="utf-8",
+            )
+            digest, lessons = memory.load_snapshot(path)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual([item["id"] for item in lessons], ["pages-source-only"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -309,5 +309,73 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
             )
 
 
+class ReviewGapFetchIssueTest(unittest.TestCase):
+    """Пробелы ревью: хвост state-комментария и активная цепочка моделей."""
+
+    @unittest.expectedFailure
+    def test_load_state_parses_json_before_trailing_text(self) -> None:
+        """БАГ: хвост после JSON в state-комментарии ломает load_state.
+
+        Код берёт срез от первого ``{`` до последнего ``}``: если в хвосте
+        комментария есть фигурные скобки (заметка, цитата), json.loads падает
+        и состояние теряется целиком (iteration сбрасывается в 1).
+        """
+        body = (
+            fetch_issue.STATE_MARKER
+            + "\n"
+            + json.dumps({"iteration": 2, "finished": False})
+            + "\n\nПримечание человека: см. {run 123}\n"
+        )
+
+        def fake_get(path: str, token: str) -> list[dict]:
+            return [{"user": {"login": "bot"}, "body": body}]
+
+        with mock.patch.object(fetch_issue, "api_get", fake_get):
+            state = fetch_issue.load_state("t", "o/r", 1, bot_login="bot")
+        self.assertEqual(state, {"iteration": 2, "finished": False})
+
+    def test_load_state_fenced_json_with_tail_still_parses(self) -> None:
+        """Контраст: JSON в ```-блоке + хвост после него читается и сейчас."""
+        body = (
+            fetch_issue.STATE_MARKER
+            + "\n```json\n"
+            + json.dumps({"iteration": 3, "finished": True})
+            + "\n```\n\nхвост с {скобками}\n"
+        )
+
+        def fake_get(path: str, token: str) -> list[dict]:
+            return [{"user": {"login": "bot"}, "body": body}]
+
+        with mock.patch.object(fetch_issue, "api_get", fake_get):
+            state = fetch_issue.load_state("t", "o/r", 1, bot_login="bot")
+        self.assertEqual(state, {"iteration": 3, "finished": True})
+
+    @unittest.expectedFailure
+    def test_known_models_follows_hermes_chain_file(self) -> None:
+        """БАГ: known_models игнорирует HERMES_CHAIN_FILE.
+
+        run_agent.sh выбирает цепочку через HERMES_CHAIN_FILE (например
+        freellmapi), а prompt перечисляет модели локального model_chain.json:
+        агент видит чужие id и не видит активные.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            chain = Path(tmp) / "chain.json"
+            chain.write_text(
+                json.dumps([{
+                    "name": "freellmapi-auto",
+                    "provider": "freellmapi",
+                    "model": "auto",
+                    "key_env": "FREELLMAPI_KEY",
+                }]),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ, {"HERMES_CHAIN_FILE": str(chain)}, clear=False
+            ):
+                text = fetch_issue.known_models()
+        self.assertIn("`auto`", text)
+        self.assertIn("freellmapi-auto", text)
+
+
 if __name__ == "__main__":
     unittest.main()

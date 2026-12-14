@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -290,6 +291,105 @@ class SubagentUsageAccountingTest(unittest.TestCase):
             text = self.monitor._call_nvidia("p", "s", 30, model="m/one", usage_cb=seen.append)
         self.assertEqual(text, "ok")
         self.assertEqual(seen, [{"prompt_tokens": 5, "completion_tokens": 6}])
+
+
+class SubagentMonitorReviewGapsTest(unittest.TestCase):
+    """Пробелы ревью монитора: мусор в usage, битый id папки, гонка last_model."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.workspace = self.dir / "workspace"
+        self.workspace.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @unittest.expectedFailure
+    def test_record_usage_garbage_tokens_does_not_crash(self) -> None:
+        """БАГ: int() от мусорного usage-поля роняет монитор.
+
+        ``_record_usage`` делает int(inp)/int(out) без проверки: строка или
+        объект от API (``{"prompt_tokens": "n/a"}``) даёт ValueError внутри
+        обработки запроса и теряет уже полученный ответ субагента.
+        """
+        monitor = SubagentMonitor(
+            workspace=self.workspace, api_key="k", models=["m/one"],
+            usage_dir=self.dir,
+        )
+        monitor._record_usage("m/one", {"prompt_tokens": "garbage", "completion_tokens": 5})
+        row = json.loads((self.dir / "usage-subagent-m-one.json").read_text(encoding="utf-8"))
+        self.assertEqual(row["api_calls"], 1)
+
+    @unittest.expectedFailure
+    def test_invalid_queue_folder_id_does_not_crash_monitor(self) -> None:
+        """БАГ: папка очереди с невалидным id роняет `_reject_invalid`.
+
+        Монитор берёт имя папки (``req-*/request.json``) как id и пытается
+        записать failed-ответ через ``write_response`` → ``_validate_id``
+        бросает ValueError, run_once падает и очередь больше не обслуживается.
+        """
+        folder = self.workspace / ".harness-subagents" / "req-bad_id"
+        folder.mkdir(parents=True)
+        (folder / "request.json").write_text(
+            json.dumps({"id": "bad id", "type": "general", "task": "x"}),
+            encoding="utf-8",
+        )
+        monitor = SubagentMonitor(workspace=self.workspace, api_key="k", models=["m"])
+        self.assertFalse(monitor.run_once())
+
+    @unittest.expectedFailure
+    def test_parallel_requests_record_their_own_model(self) -> None:
+        """БАГ: ``last_model`` — общий mutable-стейт параллельных запросов.
+
+        ``_record`` читает self.last_model уже после того, как другой поток
+        мог его перезаписать: в subagents.json запрос A помечается моделью B.
+        """
+        stats = self.dir / "subagents.json"
+        monitor = SubagentMonitor(
+            workspace=self.workspace, api_key="k",
+            models=["m-a", "m-b"], stats_file=stats,
+        )
+        request_a = SubagentRequest.create("general", "a")
+        request_b = SubagentRequest.create("general", "b")
+
+        def models_for(request):
+            return ["m-a"] if request.id == request_a.id else ["m-b"]
+
+        monitor._models_for = models_for  # type: ignore[method-assign]
+        monitor._call_nvidia = (  # type: ignore[method-assign]
+            lambda prompt, system, timeout, model=None, usage_cb=None: f"ok {model}"
+        )
+        a_ready = threading.Event()
+        b_recorded = threading.Event()
+        original_record = SubagentMonitor._record
+
+        def coordinated(monitor_self, request, response, started):
+            if request.id == request_a.id:
+                a_ready.set()
+                if not b_recorded.wait(5):
+                    raise AssertionError("request B did not get recorded in time")
+            original_record(monitor_self, request, response, started)
+            if request.id == request_b.id:
+                b_recorded.set()
+
+        threads = [
+            threading.Thread(target=monitor._process_claimed, args=(request,))
+            for request in (request_a, request_b)
+        ]
+        with mock.patch.object(SubagentMonitor, "_record", coordinated):
+            threads[0].start()
+            self.assertTrue(a_ready.wait(5))
+            threads[1].start()
+            for thread in threads:
+                thread.join(5)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        entries = {
+            entry["id"]: entry
+            for entry in json.loads(stats.read_text(encoding="utf-8"))["requests"]
+        }
+        self.assertEqual(entries[request_a.id]["model"], "m-a")
+        self.assertEqual(entries[request_b.id]["model"], "m-b")
 
 
 if __name__ == "__main__":
