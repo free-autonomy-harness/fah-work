@@ -102,6 +102,7 @@ class SuccessNotifyCostTest(unittest.TestCase):
             tmp_path = Path(tmp)
             artifact = tmp_path / "artifact"
             artifact.mkdir()
+            (artifact / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
             write_json(artifact / "meta.json", {
                 "target": "sandbox",
                 "issue": 10,
@@ -160,9 +161,9 @@ class SuccessNotifyCostTest(unittest.TestCase):
                 "GITHUB_EVENT_PATH": str(event_path),
                 "HARNESS_BOT_LOGIN": BOT,
             }
-            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
-                os.environ, env, clear=False
-            ):
+            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.object(
+                notify, "dispatch_publish", return_value=True
+            ), mock.patch.dict(os.environ, env, clear=False):
                 self.assertEqual(notify.main(), 0)
 
             state_patch = next(

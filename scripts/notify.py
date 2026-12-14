@@ -72,6 +72,56 @@ def api(method: str, path: str, token: str, data: dict | None = None) -> dict | 
         return None
 
 
+def dispatch_publish(
+    core_repo: str,
+    token: str,
+    *,
+    target: str,
+    issue: int,
+    run_id: Any,
+    work_repo: str,
+) -> bool:
+    """POST publish.yml dispatch; True только при реальном HTTP 2xx.
+
+    api() возвращает None и на успехе (204 без тела), и на ошибке, поэтому
+    по нему нельзя печатать «dispatched publish». Здесь статус явный:
+    ошибка логируется и возвращается False.
+    """
+    ref = (api("GET", f"/repos/{core_repo}", token) or {}).get("default_branch", "main")
+    payload = {
+        "ref": ref,
+        "inputs": {
+            "target": target,
+            "issue": str(issue),
+            "run_id": str(run_id),
+            "work_repo": work_repo,
+        },
+    }
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{core_repo}/actions/workflows/publish.yml/dispatches",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "free-autonomy-harness",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read(1_000_000)
+            return 200 <= int(getattr(resp, "status", 200)) < 300
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        print(f"[notify] publish dispatch failed: {exc.code} {body}", file=sys.stderr)
+        return False
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] publish dispatch error: {exc}", file=sys.stderr)
+        return False
+
+
 def parse_run_name(name: str) -> tuple[str | None, int | None]:
     match = re.search(
         r"agent\s+([a-z0-9_-]+)\s+(?:#|issue-)(\d+)", name or "", re.IGNORECASE
@@ -320,6 +370,14 @@ def update_state(
     try:
         comments = fetch_comments(token, repo, issue)
         state, comment_id = load_marked(comments, STATE_MARKER)
+        if comment_id is not None and not state:
+            # Битый state JSON нельзя затирать пустым: старый комментарий
+            # сохраняем как есть и пишем новый (load_marked читает последний).
+            print(
+                "[state] existing state JSON is unreadable; keeping it and posting a new comment",
+                file=sys.stderr,
+            )
+            comment_id = None
         state.update(updates)
         state.setdefault("iteration", 1)
         state.setdefault("finished", False)
@@ -577,11 +635,21 @@ def _main() -> int:
     agent_url = str(run.get("html_url") or "")
     conclusion = str(run.get("conclusion") or "")
     meta_status = str((meta or {}).get("status") or "")
+    patch_file = artifact_dir / "patch.diff"
+    has_patch = patch_file.is_file() and patch_file.stat().st_size > 0
+    meta_ok = meta is not None and meta_status in ("success", "partial")
     # partial — маршруты не завершились, но правки сохранены и патч отдан:
     # это не «успех», но и не пустота, публикацию запускать надо.
-    failed = conclusion != "success" or (
-        meta is not None and meta_status not in ("success", "partial")
-    )
+    # Без meta/патча публиковать нечего: success-путь не dispatch'ит publish.
+    failed = conclusion != "success" or not meta_ok or not has_patch
+    missing_artifact = ""
+    if conclusion == "success" and failed:
+        if meta is None:
+            missing_artifact = "artifact meta.json отсутствует"
+        elif not meta_ok:
+            missing_artifact = f"meta.status={meta_status!r} не публикуется"
+        else:
+            missing_artifact = "artifact patch.diff отсутствует или пуст"
     subagents = (meta or {}).get("subagents") or {}
     if not isinstance(subagents, dict):
         subagents = {}
@@ -597,9 +665,10 @@ def _main() -> int:
         # который мог содержать значительную часть prompt. Вместо него —
         # structured route/exit/duration/usage diagnostics.
         meta_error = diagnostic_error(meta or {}, {})
+        reasons = [part for part in (meta_error, missing_artifact) if part]
         detail = redact(
             f"work/agent завершился с `{conclusion or 'unknown'}`"
-            + (f": {meta_error}" if meta_error else "")
+            + (f": {'; '.join(reasons)}" if reasons else "")
             + (f". Маршруты: {chain_summary}" if chain_summary else "")
         )
         # Действие — изменение комментария: один живой progress-комментарий
@@ -687,21 +756,19 @@ def _main() -> int:
         token, core_repo, issue, "verify", "running", "guard и verify target", url=agent_url
     )
 
-    ref = (api("GET", f"/repos/{core_repo}", token) or {}).get("default_branch", "main")
-    api(
-        "POST",
-        f"/repos/{core_repo}/actions/workflows/publish.yml/dispatches",
+    if not dispatch_publish(
+        core_repo,
         token,
-        {
-            "ref": ref,
-            "inputs": {
-                "target": target,
-                "issue": str(issue),
-                "run_id": str(run_id),
-                "work_repo": work_repo,
-            },
-        },
-    )
+        target=target,
+        issue=issue,
+        run_id=run_id,
+        work_repo=work_repo,
+    ):
+        detail = "dispatch core/publish не удался"
+        update_progress(token, core_repo, issue, "publish", "failed", detail, url=agent_url)
+        print(f"publish dispatch FAILED: {target} #{issue} run={run_id}")
+        kick_integrations("publish_failed", f"[{target}] #{issue}", detail=detail, url=agent_url)
+        return 1
     print(f"dispatched publish: {target} #{issue} run={run_id}")
     kick_integrations(
         "publish_dispatched",

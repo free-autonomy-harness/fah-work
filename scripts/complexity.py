@@ -153,6 +153,20 @@ def resolve_complexity(title: str, body: str, labels: list[str]) -> dict[str, An
     return report
 
 
+def ungraded_route_names(chain: list[dict[str, Any]]) -> list[str]:
+    """Маршруты вне лестницы способностей (напр. FreeLLMAPI "auto").
+
+    Для такой цепочки градация невозможна: вызывающий код обязан явно
+    отключить её (и записать причину), а не падать на старте или молча
+    выкидывать рабочий маршрут.
+    """
+    return [
+        str(route.get("name") or route.get("model") or "?")
+        for route in chain
+        if str(route.get("model") or "") not in MODEL_CAPABILITY_LEVELS
+    ]
+
+
 def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]]:
     """Цепочка для уровня сложности: старт с минимально достаточной модели.
 

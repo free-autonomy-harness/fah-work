@@ -205,6 +205,46 @@ class FetchIssueTest(unittest.TestCase):
             calls, ["/repos/org/harness-core/issues/3/comments?per_page=100&page=1"]
         )
 
+    def test_load_state_parses_only_first_json_block(self) -> None:
+        """M17: второй ```json-блок не склеивается с первым (иначе JSON битый)."""
+        comments = [
+            {
+                "user": {"login": "bot[bot]"},
+                "body": (
+                    fetch_issue.STATE_MARKER
+                    + "\n```json\n" + json.dumps({"iteration": 2}) + "\n```\n"
+                    + "\n```json\n" + json.dumps({"iteration": 99}) + "\n```\n"
+                ),
+            }
+        ]
+        with mock.patch.object(fetch_issue, "api_get", return_value=comments):
+            state = fetch_issue.load_state("t", "o/r", 1, bot_login="bot[bot]")
+        self.assertEqual(state, {"iteration": 2})
+
+    def test_known_models_reads_actual_chain_file(self) -> None:
+        """M19: модели берутся из HERMES_CHAIN_FILE (freellmapi), не из дефолта."""
+        with mock.patch.dict(
+            os.environ,
+            {"HERMES_CHAIN_FILE": "scripts/model_chain.freellmapi.json"},
+            clear=False,
+        ):
+            text = fetch_issue.known_models()
+        self.assertIn("`auto`", text)
+        self.assertIn("freellmapi-auto", text)
+        self.assertNotIn("kimi-k3.1-pro", text)
+
+    def test_known_models_reads_absolute_chain_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chain = Path(tmp) / "chain.json"
+            chain.write_text(
+                json.dumps([{"name": "x", "provider": "openai", "model": "m-1"}]),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"HERMES_CHAIN_FILE": str(chain)}, clear=False):
+                text = fetch_issue.known_models()
+        self.assertIn("`m-1`", text)
+        self.assertIn("маршрут `x`", text)
+
 
 def summary_block(inner: str = "## Harness: текущее состояние\n- Продолжение: **3**") -> str:
     return f"{SUMMARY_START}\n{inner}\n{SUMMARY_END}"

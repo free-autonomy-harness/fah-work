@@ -32,7 +32,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.complexity import graded_chain  # noqa: E402
+from scripts.complexity import (  # noqa: E402
+    MAX_LEVEL,
+    MIN_LEVEL,
+    graded_chain,
+    ungraded_route_names,
+)
 from scripts.key_slots import apply_key_slot  # noqa: E402
 from scripts.redact import redact  # noqa: E402
 from scripts.subagent_protocol import (  # noqa: E402
@@ -119,6 +124,68 @@ def hermes_base_url() -> str:
     if not re.fullmatch(r"https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?", raw):
         raise ChainError(f"HERMES_BASE_URL: ожидается http(s)://host[:port][/v1], получено {raw!r}")
     return raw
+
+
+# Loopback внутри контейнера — это сам контейнер, а не хост: роутер,
+# слушающий localhost:3001 на хосте, из контейнера доступен только как
+# host.docker.internal (docker_command добавляет host-gateway).
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"}
+
+
+def split_host_port(hostport: str) -> tuple[str, str]:
+    """'host:port' / '[::1]:3001' / 'host' → (host, port)."""
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end >= 0:
+            rest = hostport[end + 1 :]
+            return hostport[: end + 1], rest[1:] if rest.startswith(":") else ""
+    if hostport.count(":") == 1:
+        host, port = hostport.rsplit(":", 1)
+        return host, port
+    return hostport, ""
+
+
+def container_base_url(base_url: str) -> str:
+    """URL endpoint'а, каким его видит контейнер: loopback → host.docker.internal.
+
+    На хосте (preflight) localhost корректен, внутри контейнера — нет.
+    Порт сохраняется: egress-allowlist разрешает именно host:port.
+    """
+    if not base_url:
+        return ""
+    scheme, rest = base_url.split("://", 1)
+    hostport, sep, tail = rest.partition("/")
+    host, port = split_host_port(hostport)
+    if host in LOOPBACK_HOSTS:
+        hostport = "host.docker.internal" + (f":{port}" if port else "")
+        return f"{scheme}://{hostport}" + (f"/{tail}" if sep else "")
+    return base_url
+
+
+def subagent_monitor_enabled() -> bool:
+    """Запущен ли subagent monitor (его стартует run_agent.sh).
+
+    Явный HARNESS_SUBAGENT_MONITOR приоритетнее. Без него — обратная
+    совместимость: при HERMES_BASE_URL монитор не стартует (ходит в NVIDIA
+    напрямую), поэтому обязательные explore/review сабагенты недоступны и
+    ждать их до deadline бессмысленно: маршрут сгорал бы целиком.
+    """
+    raw = os.environ.get("HARNESS_SUBAGENT_MONITOR")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return not os.environ.get("HERMES_BASE_URL", "").strip()
+
+
+def remaining_timeout(deadline: float | None, fallback: int, *, now: float | None = None) -> int:
+    """Секунд до deadline (не больше fallback); 0 — попытку начинать нельзя.
+
+    Пересчитывается перед КАЖДОЙ попыткой: иначе transcript + legacy
+    получают по полному timeout и маршрут живёт вдвое дольше бюджета.
+    """
+    if deadline is None:
+        return fallback
+    current = time.monotonic() if now is None else now
+    return max(0, min(fallback, int(deadline - current)))
 
 
 def log(message: str) -> None:
@@ -647,7 +714,11 @@ def write_route_outputs(
     secrets: list[str],
 ) -> str:
     """Записать транскрипт и читаемый лог маршрута. Вернуть выжимку."""
-    summary = summarize_transcript(events, stdout=stdout)
+    # Выжимка уходит не только в route-*.log, но и в meta.json и handoff:
+    # финальный ответ/tool error могут содержать секреты — редактируем ДО записи.
+    summary = redact(
+        summarize_transcript(events, stdout=stdout), extra_secrets=secrets
+    )
     jsonl_path = out_dir / f"route-{route_name}.jsonl"
     try:
         raw = redact(stdout, extra_secrets=secrets)
@@ -704,7 +775,8 @@ def docker_command(
     egress_script = script_dir / "egress-allowlist.sh"
     provider = str(route["provider"])
     model = str(route["model"])
-    base_url = hermes_base_url()
+    # В контейнер отдаём URL, видимый из контейнера: loopback → host.docker.internal.
+    base_url = container_base_url(hermes_base_url())
     # Hermes знает только --provider custom для произвольного OpenAI-compatible
     # endpoint'а; "freellmapi"/"openai" из манифеста — ярлыки для chain/preflight,
     # на CLI отдаём custom + --base-url. nvidia-маршруты идут как раньше.
@@ -714,7 +786,7 @@ def docker_command(
     if base_url and provider != "nvidia":
         hermes_provider = "custom"
         base_url_args = ["--base-url", base_url]
-        host = base_url.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[0].strip("[]")
+        host, _ = split_host_port(base_url.split("://", 1)[1].split("/", 1)[0])
         if host == "host.docker.internal":
             # Локальный роутер на хосте: из контейнера localhost != хост.
             add_host_args = ["--add-host=host.docker.internal:host-gateway"]
@@ -822,7 +894,7 @@ def run_route(
     # Per-route deadline включает обязательных сабагентов и основной вызов.
     timeout = int(route.get("timeout_seconds") or timeout)
     if deadline is not None:
-        timeout = max(1, min(timeout, int(deadline - time.monotonic())))
+        timeout = max(1, remaining_timeout(deadline, timeout))
     if reset or not workspace.exists():
         reset_workspace(base, workspace)
     env_values = route_environment(route)
@@ -831,8 +903,11 @@ def run_route(
         # HERMES_BASE_URL видит egress-скрипт (allowlist) и процесс Hermes;
         # OPENAI_* — дублирующий канал для openai-compatible транспорта.
         # Секрет — тот же key_env, что и у маршрута, второе имя, тот же класс.
-        env_values["HERMES_BASE_URL"] = base_url
-        env_values["OPENAI_BASE_URL"] = base_url
+        # loopback переписывается на host.docker.internal: из контейнера
+        # localhost — это сам контейнер (см. container_base_url).
+        container_url = container_base_url(base_url)
+        env_values["HERMES_BASE_URL"] = container_url
+        env_values["OPENAI_BASE_URL"] = container_url
         env_values["OPENAI_API_KEY"] = env_values.get(str(route["key_env"]), "")
     # Write env file to RUNNER_TEMP (not out/) so secrets never land in the
     # uploaded harness-output artifact (gitleaks only scans workspace).
@@ -869,6 +944,12 @@ def run_route(
         for attempt_mode in ("transcript", "legacy"):
             if attempt_mode == "transcript" and not use_transcript:
                 continue
+            # Остаток бюджета пересчитывается перед каждой попыткой: transcript
+            # и legacy не должны получить по полному timeout (двойной лимит).
+            attempt_timeout = remaining_timeout(deadline, timeout)
+            if attempt_timeout <= 0:
+                log(f"route {route['name']}: no time left for {attempt_mode} attempt")
+                break
             cmd = docker_command(
                 route,
                 prompt=prompt,
@@ -879,7 +960,7 @@ def run_route(
                 container_name=container_name,
                 transcript=(attempt_mode == "transcript"),
             )
-            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=attempt_timeout)
             events = parse_stream_json(proc.stdout)
             summary = write_route_outputs(
                 out_dir,
@@ -909,7 +990,16 @@ def run_route(
                 pass
             mark_transcript_unsupported(image, out_dir, transcript_error)
             log(f"route {route['name']}: {transcript_error}; retrying with legacy -z")
-        assert proc is not None
+        if proc is None:
+            # Бюджет кончился ещё до первой попытки (deadline уже прошёл).
+            return {
+                **activity_snapshot(workspace, out_dir),
+                "route": route["name"],
+                "exit": None,
+                "duration_s": round(time.monotonic() - started, 2),
+                "idle_killed": bool(idle_state.get("killed")),
+                "error": f"timeout after {timeout}s: no attempt could start",
+            }
         duration = round(time.monotonic() - started, 2)
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
@@ -1356,16 +1446,37 @@ def _main(argv: list[str] | None = None) -> int:
     # только к более способным. Без --complexity (значение по умолчанию —
     # пустая строка) цепочка остаётся прежней: обратная совместимость.
     complexity_level = 0
+    complexity_skipped = ""
     if str(args.complexity).strip():
         try:
-            complexity_level = int(str(args.complexity).strip())
-            chain = graded_chain(chain, complexity_level)
+            requested_level = int(str(args.complexity).strip())
         except ValueError as exc:
             raise ChainError(f"invalid --complexity: {exc}") from exc
-        log(
-            f"complexity {complexity_level}: graded chain -> "
-            + " -> ".join(str(route["name"]) for route in chain)
-        )
+        if not MIN_LEVEL <= requested_level <= MAX_LEVEL:
+            raise ChainError(
+                f"invalid --complexity: level must be {MIN_LEVEL}..{MAX_LEVEL}, "
+                f"got {requested_level}"
+            )
+        # Свободные маршруты (FreeLLMAPI "auto") вне лестницы способностей:
+        # резать цепочку по уровням нельзя, иначе рабочий freellmapi-chain
+        # падал бы на старте. Явно отключаем градацию с записью в meta.
+        ungraded = ungraded_route_names(chain)
+        if ungraded:
+            complexity_skipped = (
+                f"complexity {requested_level} not applied: "
+                f"no capability level for {', '.join(ungraded)}"
+            )
+            log(complexity_skipped)
+        else:
+            try:
+                chain = graded_chain(chain, requested_level)
+            except ValueError as exc:
+                raise ChainError(f"invalid --complexity: {exc}") from exc
+            complexity_level = requested_level
+            log(
+                f"complexity {complexity_level}: graded chain -> "
+                + " -> ".join(str(route["name"]) for route in chain)
+            )
     prompt = Path(args.prompt).read_text(encoding="utf-8")
     base = Path(args.base).resolve()
     workspace = Path(args.workspace).resolve()
@@ -1389,6 +1500,8 @@ def _main(argv: list[str] | None = None) -> int:
     # чтобы baseline-артефакты (и их потребители) оставались как раньше.
     if complexity_level:
         meta["complexity_level"] = complexity_level
+    if complexity_skipped:
+        meta["complexity_skipped"] = complexity_skipped
 
     disabled = {name.strip() for name in args.disabled_routes.split(",") if name.strip() not in ("", "none")}
     available_routes = [r for r in chain if r["name"] not in disabled]
@@ -1402,6 +1515,12 @@ def _main(argv: list[str] | None = None) -> int:
     # отличаем это от «модель не успела доделать» — такой результат отдаём
     # как частичный.
     gate_rejected = False
+    monitor_enabled = subagent_monitor_enabled()
+    if not monitor_enabled:
+        # FreeLLMAPI/custom endpoint: монитор субагентов не запускается
+        # (run_agent.sh), поэтому обязательные explore/review недоступны.
+        # Ждать их до deadline нельзя: маршрут сгорал бы целиком без вызова модели.
+        log("subagent monitor disabled: mandatory explore/review skipped, main model call proceeds")
     chain_started = time.monotonic()
     for index, route in enumerate(available_routes):
         budget_left = 0
@@ -1456,42 +1575,43 @@ def _main(argv: list[str] | None = None) -> int:
             # маршрут упирается в лимит job'а и артефакт не загружается.
             route_timeout = min(route_timeout, budget_left)
         deadline = time.monotonic() + route_timeout
-        previous_explore = orchestrator_prompt(orchestrator_entries(out_dir), kinds=("explore",))
-        if previous_explore:
-            explore_text = previous_explore
-        else:
-            explore = call_orchestrated_subagent(
-                workspace,
-                out_dir,
-                kind="explore",
-                task=(
-                    "Read the bounded repository evidence. Identify relevant files, "
-                    "deployment/runtime constraints and concrete checks for this task. "
-                    "Do not edit anything and do not invent unverified facts."
-                ),
-                context=repository_context(base, workspace, prompt),
-                route_id=route_id,
-                deadline=deadline - HANDOFF_RESERVE_SECONDS,
-                caller_model=str(route["model"]),
+        if monitor_enabled:
+            previous_explore = orchestrator_prompt(orchestrator_entries(out_dir), kinds=("explore",))
+            if previous_explore:
+                explore_text = previous_explore
+            else:
+                explore = call_orchestrated_subagent(
+                    workspace,
+                    out_dir,
+                    kind="explore",
+                    task=(
+                        "Read the bounded repository evidence. Identify relevant files, "
+                        "deployment/runtime constraints and concrete checks for this task. "
+                        "Do not edit anything and do not invent unverified facts."
+                    ),
+                    context=repository_context(base, workspace, prompt),
+                    route_id=route_id,
+                    deadline=deadline - HANDOFF_RESERVE_SECONDS,
+                    caller_model=str(route["model"]),
+                )
+                if explore.get("status") != "completed" or not str(explore.get("result") or "").strip():
+                    attempt = {
+                        "kind": "route",
+                        "route": route["name"],
+                        "model": route["model"],
+                        "exit": None,
+                        "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
+                    }
+                    attempts.append(attempt)
+                    log(attempt["error"])
+                    continue
+                explore_text = str(explore["result"])
+            route_prompt += (
+                "\n\n## Mandatory orchestrator explore (read-only)\n\n"
+                + explore_text
+                + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
+                "Дополнительные subagents вызывай через protocol ниже."
             )
-            if explore.get("status") != "completed" or not str(explore.get("result") or "").strip():
-                attempt = {
-                    "kind": "route",
-                    "route": route["name"],
-                    "model": route["model"],
-                    "exit": None,
-                    "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
-                }
-                attempts.append(attempt)
-                log(attempt["error"])
-                continue
-            explore_text = str(explore["result"])
-        route_prompt += (
-            "\n\n## Mandatory orchestrator explore (read-only)\n\n"
-            + explore_text
-            + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
-            "Дополнительные subagents вызывай через protocol ниже."
-        )
         try:
             attempt = run_route(
                 route,
@@ -1538,6 +1658,8 @@ def _main(argv: list[str] | None = None) -> int:
             patch_path.unlink(missing_ok=True)
             log(f"route {route['name']} produced no patch: {exc}")
             continue
+        # Новый патч: reject прошлого патча к нему больше не относится.
+        gate_rejected = False
 
         if verify_checks:
             try:
@@ -1546,6 +1668,10 @@ def _main(argv: list[str] | None = None) -> int:
                 attempt["error"] = str(exc)
                 gate_rejected = True
                 patch_path.unlink(missing_ok=True)
+                reset_workspace(base, workspace)
+                # Workspace снова чистый: reject не должен блокировать
+                # partial-результат следующих маршрутов.
+                gate_rejected = False
                 log(f"route {route['name']} could not be verified: {exc}")
                 continue
             attempt["verify"] = check_results
@@ -1557,39 +1683,51 @@ def _main(argv: list[str] | None = None) -> int:
                 attempt["error"] = f"verify failed: {detail}"
                 gate_rejected = True
                 log(f"route {route['name']} rejected by verify: {detail}")
-                # Патч отклонён: не оставляем его в артефакте для publish.
+                # Патч отклонён: не оставляем его в артефакте для publish
+                # и не тащим отклонённые правки в следующий маршрут.
                 patch_path.unlink(missing_ok=True)
+                reset_workspace(base, workspace)
+                # Workspace снова чистый: reject не должен блокировать
+                # partial-результат следующих маршрутов.
+                gate_rejected = False
                 continue
 
-        review = call_orchestrated_subagent(
-            workspace,
-            out_dir,
-            kind="review",
-            task=(
-                "Independently review the accumulated patch and verification evidence. "
-                "First line must be PASS or FAIL. Reject concrete correctness, security, "
-                "deployment or unmet Done-when blockers; do not invent checks."
-            ),
-            context=(
-                f"Changed files: {files}\n"
-                f"Verify results: {json.dumps(attempt.get('verify') or [], ensure_ascii=False)}\n"
-                f"Patch (bounded):\n{patch_path.read_text(encoding='utf-8', errors='replace')[:20000]}"
-            ),
-            route_id=route_id,
-            deadline=deadline - HANDOFF_RESERVE_SECONDS,
-            caller_model=str(route["model"]),
-        )
-        attempt["review"] = review
-        review_text = str(review.get("result") or "").strip()
-        if review.get("status") != "completed" or not review_text.upper().startswith("PASS"):
-            attempt["error"] = (
-                "independent review rejected patch: "
-                + (review.get("error") or review_text[:500] or "no PASS verdict")
+        if monitor_enabled:
+            review = call_orchestrated_subagent(
+                workspace,
+                out_dir,
+                kind="review",
+                task=(
+                    "Independently review the accumulated patch and verification evidence. "
+                    "First line must be PASS or FAIL. Reject concrete correctness, security, "
+                    "deployment or unmet Done-when blockers; do not invent checks."
+                ),
+                context=(
+                    f"Changed files: {files}\n"
+                    f"Verify results: {json.dumps(attempt.get('verify') or [], ensure_ascii=False)}\n"
+                    f"Patch (bounded):\n{patch_path.read_text(encoding='utf-8', errors='replace')[:20000]}"
+                ),
+                route_id=route_id,
+                deadline=deadline - HANDOFF_RESERVE_SECONDS,
+                caller_model=str(route["model"]),
             )
-            gate_rejected = True
-            patch_path.unlink(missing_ok=True)
-            log(attempt["error"])
-            continue
+            attempt["review"] = review
+            review_text = str(review.get("result") or "").strip()
+            if review.get("status") != "completed" or not review_text.upper().startswith("PASS"):
+                attempt["error"] = (
+                    "independent review rejected patch: "
+                    + (review.get("error") or review_text[:500] or "no PASS verdict")
+                )
+                gate_rejected = True
+                patch_path.unlink(missing_ok=True)
+                reset_workspace(base, workspace)
+                # Workspace снова чистый: reject не должен блокировать
+                # partial-результат следующих маршрутов.
+                gate_rejected = False
+                log(attempt["error"])
+                continue
+        else:
+            log(f"route {route['name']}: review subagent skipped (monitor disabled)")
 
         usage = out_dir / f"usage-{route['name']}.json"
         if usage.exists():

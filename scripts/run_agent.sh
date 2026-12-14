@@ -41,11 +41,15 @@ mkdir -p "${WORKSPACE}" "${OUT}"
 HERMES_CHAIN_FILE="${HERMES_CHAIN_FILE:-${SCRIPT_DIR}/model_chain.json}"
 
 MONITOR_PID=""
+# run_chain обязан знать, доступны ли обязательные explore/review сабагенты:
+# без монитора он не должен ждать их до deadline (FreeLLMAPI-маршрут сгорал).
+HARNESS_SUBAGENT_MONITOR=0
 if [[ -n "${HERMES_BASE_URL:-}" ]]; then
     # Монитор субагентов ходит в NVIDIA напрямую и с локальным роутером
     # не совместим — выключаем, чтобы не спамить 401 в лог.
     echo "[run_agent] HERMES_BASE_URL задан — subagent monitor отключён"
 elif [[ -n "${NVIDIA_API_KEY:-}" ]]; then
+    HARNESS_SUBAGENT_MONITOR=1
     echo "[run_agent] Starting subagent monitor..."
     MONITOR_CHAIN_ARGS=(--chain "${HERMES_CHAIN_FILE}")
     if [[ -n "${HERMES_SUBAGENT_MODEL:-}" ]]; then
@@ -85,6 +89,8 @@ cleanup() {
     fi
 }
 trap cleanup EXIT INT TERM
+
+export HARNESS_SUBAGENT_MONITOR
 
 # Run the model chain
 python3 "${SCRIPT_DIR}/run_chain.py" \

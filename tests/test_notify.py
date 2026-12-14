@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +19,55 @@ sys.path.insert(0, str(SCRIPTS))
 import notify  # noqa: E402
 
 BOT = "free-autonomy-harness-bot[bot]"
+
+
+def write_event(tmp: Path, *, conclusion: str = "success", run_id: int = 1) -> Path:
+    event_path = tmp / "event.json"
+    event_path.write_text(
+        json.dumps(
+            {
+                "workflow_run": {
+                    "id": run_id,
+                    "name": "agent sandbox issue-10",
+                    "conclusion": conclusion,
+                    "html_url": "https://example.test/run",
+                    "repository": {"full_name": "o/harness-work"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return event_path
+
+
+def base_env(artifact: Path, event_path: Path) -> dict[str, str]:
+    return {
+        "GH_TOKEN": "x" * 12,
+        "CORE_REPO": "o/harness-core",
+        "WORK_REPO": "o/harness-work",
+        "ARTIFACT_DIR": str(artifact),
+        "GITHUB_EVENT_PATH": str(event_path),
+        "HARNESS_BOT_LOGIN": BOT,
+        "INTEGRATIONS_GH_TOKEN": "",
+    }
+
+
+def recording_api(existing: list[dict] | None = None):
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def fake_api(method: str, path: str, token: str, data: dict | None = None):
+        calls.append((method, path, data))
+        if method == "GET" and "/comments?" in path:
+            return existing or []
+        if method == "GET" and path == "/repos/o/harness-core":
+            return {"default_branch": "main"}
+        return None
+
+    return fake_api, calls
+
+
+def comment_bodies(calls: list[tuple[str, str, dict | None]]) -> str:
+    return "\n".join(str(data) for _, _, data in calls if data)
 
 
 class NotifyTest(unittest.TestCase):
@@ -214,6 +266,7 @@ class NotifyTest(unittest.TestCase):
             tmp_path = Path(tmp)
             artifact = tmp_path / "artifact"
             artifact.mkdir()
+            (artifact / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
             (artifact / "meta.json").write_text(
                 json.dumps(
                     {
@@ -288,9 +341,9 @@ class NotifyTest(unittest.TestCase):
                 "GITHUB_EVENT_PATH": str(event_path),
                 "HARNESS_BOT_LOGIN": BOT,
             }
-            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
-                os.environ, env, clear=False
-            ):
+            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.object(
+                notify, "dispatch_publish", return_value=True
+            ), mock.patch.dict(os.environ, env, clear=False):
                 self.assertEqual(notify.main(), 0)
 
             state_patch = next(
@@ -398,6 +451,146 @@ class NotifyTest(unittest.TestCase):
                 # возвращает 1, но больше не падает на импорте.
                 expected = (0, 1) if name == "notify.py" else (0,)
                 self.assertIn(proc.returncode, expected, f"{name}: {proc.stderr[-500:]}")
+
+
+class PublishDispatchTest(unittest.TestCase):
+    """C4/L6: publish dispatch'ится только при реальном успехе и по статусу."""
+
+    def _run(
+        self,
+        tmp: Path,
+        *,
+        meta: bool = True,
+        patch: bool = True,
+        dispatch_ok: bool = True,
+    ) -> tuple[int, str, list[tuple[str, str, dict | None]], mock.Mock]:
+        artifact = tmp / "artifact"
+        artifact.mkdir()
+        if patch:
+            (artifact / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+        if meta:
+            (artifact / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "target": "sandbox",
+                        "issue": 10,
+                        "status": "success",
+                        "route": "mistral",
+                        "model": "m",
+                        "attempts": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+        event_path = write_event(tmp)
+        fake_api, calls = recording_api()
+        stdout = io.StringIO()
+        with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.object(
+            notify, "dispatch_publish", return_value=dispatch_ok
+        ) as dispatch, mock.patch.dict(
+            os.environ, base_env(artifact, event_path), clear=False
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            code = notify.main()
+        return code, stdout.getvalue(), calls, dispatch
+
+    def test_dispatch_failure_is_explicit_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, stdout, calls, dispatch = self._run(Path(tmp), dispatch_ok=False)
+        self.assertEqual(code, 1)
+        dispatch.assert_called_once()
+        self.assertNotIn("dispatched publish", stdout)
+        self.assertIn("publish dispatch FAILED", stdout)
+        bodies = comment_bodies(calls)
+        self.assertIn('"publish": {', bodies)
+        self.assertIn('"state": "failed"', bodies)
+
+    def test_dispatch_success_reports_dispatched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, stdout, _, dispatch = self._run(Path(tmp), dispatch_ok=True)
+        self.assertEqual(code, 0)
+        dispatch.assert_called_once()
+        self.assertIn("dispatched publish", stdout)
+
+    def test_success_without_meta_does_not_dispatch(self) -> None:
+        """L6: conclusion=success, но meta.json нет — publish нечего запускать."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, calls, dispatch = self._run(Path(tmp), meta=False)
+        self.assertEqual(code, 0)  # failure-путь notify остаётся зелёным
+        dispatch.assert_not_called()
+        self.assertIn("meta.json отсутствует", comment_bodies(calls))
+
+    def test_success_without_patch_does_not_dispatch(self) -> None:
+        """L6: meta success, но patch.diff нет — publish не dispatch'ится."""
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, calls, dispatch = self._run(Path(tmp), patch=False)
+        self.assertEqual(code, 0)
+        dispatch.assert_not_called()
+        self.assertIn("patch.diff отсутствует", comment_bodies(calls))
+
+
+class StatePreservationTest(unittest.TestCase):
+    """L7: битый state JSON не затирается пустым состоянием."""
+
+    def test_update_state_keeps_broken_json(self) -> None:
+        existing = [
+            {
+                "id": 10,
+                "user": {"login": BOT},
+                "body": (
+                    "text\n\n" + notify.STATE_MARKER
+                    + "\n```json\n{ broken\n```\n\nold-note\n"
+                ),
+            }
+        ]
+        fake_api, calls = recording_api(existing)
+        with mock.patch.object(notify, "api", side_effect=fake_api), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            notify.update_state("tok", "o/core", 14, {"summary": "готово"})
+
+        patched = [p for m, p, _ in calls if m == "PATCH"]
+        self.assertNotIn("/repos/o/core/issues/comments/10", patched)
+        posted = [d for m, p, d in calls if m == "POST" and p.endswith("/issues/14/comments")]
+        self.assertEqual(len(posted), 1)
+        self.assertIn('"summary": "готово"', posted[0]["body"])
+
+
+class DispatchPublishStatusTest(unittest.TestCase):
+    """C4: helper возвращает реальный статус, а не None-успех api()."""
+
+    def test_http_success_and_error_status(self) -> None:
+        class Response:
+            status = 204
+
+            def read(self, size: int = -1) -> bytes:
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=Response()):
+            self.assertTrue(
+                notify.dispatch_publish(
+                    "o/core", "t", target="sandbox", issue=1, run_id=2, work_repo="o/work"
+                )
+            )
+
+        def raise_error(*args, **kwargs):
+            raise urllib.error.HTTPError(
+                "https://api.github.com", 403, "Forbidden", None, io.BytesIO(b"denied")
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=raise_error), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            self.assertFalse(
+                notify.dispatch_publish(
+                    "o/core", "t", target="sandbox", issue=1, run_id=2, work_repo="o/work"
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -82,6 +82,33 @@ class ValidateChainTest(unittest.TestCase):
             run_chain.validate_chain(chain)
 
 
+class ContainerBaseUrlTest(unittest.TestCase):
+    """Loopback внутри контейнера не указывает на хост: URL переписывается."""
+
+    def test_loopback_rewritten_to_host_gateway(self) -> None:
+        cases = {
+            "http://localhost:3001/v1": "http://host.docker.internal:3001/v1",
+            "http://127.0.0.1:3001/v1": "http://host.docker.internal:3001/v1",
+            "http://0.0.0.0:3001/v1": "http://host.docker.internal:3001/v1",
+            "http://[::1]:3001/v1": "http://host.docker.internal:3001/v1",
+            "http://localhost": "http://host.docker.internal",
+            "https://localhost:8443": "https://host.docker.internal:8443",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(run_chain.container_base_url(raw), expected)
+
+    def test_non_loopback_and_empty_unchanged(self) -> None:
+        for raw in (
+            "http://host.docker.internal:3001/v1",
+            "https://api.example.com/v1",
+            "http://10.0.0.5:3001/v1",
+            "",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(run_chain.container_base_url(raw), raw)
+
+
 class DockerCommandTest(unittest.TestCase):
     def _cmd(self, env: dict[str, str], rt=None):
         rt = rt or route()
@@ -100,13 +127,16 @@ class DockerCommandTest(unittest.TestCase):
         cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1"})
         joined = " ".join(cmd)
         self.assertIn("--provider custom", joined)
-        self.assertIn("--base-url http://localhost:3001/v1", joined)
+        # Loopback из контейнера недостижим: URL переписывается на host-gateway.
+        self.assertIn("--base-url http://host.docker.internal:3001/v1", joined)
+        self.assertIn("--add-host=host.docker.internal:host-gateway", cmd)
         self.assertNotIn("--provider freellmapi", joined)
 
     def test_trailing_slash_normalized(self) -> None:
         cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1/"})
-        self.assertIn("--base-url http://localhost:3001/v1", " ".join(cmd))
-        self.assertNotIn("http://localhost:3001/v1/ ", " ".join(cmd))
+        joined = " ".join(cmd)
+        self.assertIn("--base-url http://host.docker.internal:3001/v1", joined)
+        self.assertNotIn("http://host.docker.internal:3001/v1/ ", joined)
 
     def test_without_base_url_command_unchanged(self) -> None:
         nvidia = {
@@ -210,6 +240,18 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("HERMES_BASE_URL", text)
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
+
+    def test_agent_yml_default_base_url_uses_host_gateway(self) -> None:
+        """localhost:3001 из контейнера недостижим: дефолт — host.docker.internal."""
+        text = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
+        self.assertIn("host.docker.internal:3001", text)
+        self.assertNotIn("|| 'http://localhost:3001/v1'", text)
+
+    def test_egress_script_rewrites_loopback_and_allows_port(self) -> None:
+        """Egress разрешает именно порт роутера на host-gateway."""
+        text = (SCRIPTS / "egress-allowlist.sh").read_text(encoding="utf-8")
+        self.assertIn('bu_host="host.docker.internal"', text)
+        self.assertIn('--dport "$BASE_URL_PORT"', text)
 
 
 if __name__ == "__main__":

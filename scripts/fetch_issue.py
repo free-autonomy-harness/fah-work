@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -91,6 +92,10 @@ def render(template: str, values: dict[str, object]) -> str:
 
 
 STATE_MARKER = "<!-- harness-state v1 -->"
+# Первый ```json-блок после маркера. Комментарий может содержать несколько
+# блоков (state + цитаты/отчёт), поэтому склеивать всё от `{` до `}` нельзя.
+FENCED_JSON_RE = re.compile(r"```json\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+FENCED_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*(.*?)\s*```", re.DOTALL)
 
 
 def load_state(token: str, repo: str, issue: int, bot_login: str = "") -> dict | None:
@@ -113,13 +118,10 @@ def load_state(token: str, repo: str, issue: int, bot_login: str = "") -> dict |
         if STATE_MARKER not in body:
             continue
         payload = body.split(STATE_MARKER, 1)[1].strip()
-        if payload.startswith("```"):
-            parts = payload.split("```")
-            if len(parts) >= 3:
-                payload = parts[1].strip()
-        start, end = payload.find("{"), payload.rfind("}")
-        if start >= 0 and end > start:
-            payload = payload[start : end + 1]
+        # Только ПЕРВЫЙ fenced-блок (json приоритетно): остальное — чужой хвост.
+        match = FENCED_JSON_RE.search(payload) or FENCED_RE.search(payload)
+        if match:
+            payload = match.group(1).strip()
         try:
             data = json.loads(payload)
         except json.JSONDecodeError:
@@ -129,10 +131,26 @@ def load_state(token: str, repo: str, issue: int, bot_login: str = "") -> dict |
     return None
 
 
+def chain_path() -> Path:
+    """Фактическая chain текущего прогона: HERMES_CHAIN_FILE или дефолт.
+
+    HERMES_CHAIN_FILE может быть относительным (workflow задаёт
+    `scripts/model_chain.freellmapi.json`) — тогда он считается от корня репо,
+    а не от случайного cwd.
+    """
+    raw = os.environ.get("HERMES_CHAIN_FILE", "").strip()
+    default = Path(__file__).with_name("model_chain.json")
+    if not raw:
+        return default
+    path = Path(raw)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[1] / path
+    return path
+
+
 def known_models(lang: str = LANG_RU) -> str:
-    """Точные ID моделей, которые реально разрешены в model_chain.json."""
-    path = Path(__file__).with_name("model_chain.json")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    """Точные ID моделей, которые реально разрешены в текущей chain."""
+    data = json.loads(chain_path().read_text(encoding="utf-8"))
     lines = []
     for route in data:
         if lang == LANG_EN:

@@ -872,7 +872,9 @@ class ChainTest(unittest.TestCase):
         import notify
 
         source = Path(notify.__file__).read_text(encoding="utf-8")
-        self.assertIn('meta_status not in ("success", "partial")', source)
+        self.assertIn('meta_status in ("success", "partial")', source)
+        # L6: без meta/патча success-путь publish не dispatch'ит.
+        self.assertIn("or not has_patch", source)
 
     def test_review_rejection_removes_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -896,14 +898,24 @@ class ChainTest(unittest.TestCase):
                 if kwargs["kind"] == "review":
                     return {"status": "completed", "result": "FAIL: deployment missing"}
                 return {"status": "completed", "result": "explore done"}
+
+            def fake_run_route(route, **kwargs):
+                workspace_dir = root / "workspace"
+                workspace_dir.mkdir(parents=True, exist_ok=True)
+                (workspace_dir / "README.md").write_text("work\n", encoding="utf-8")
+                return {"route": "only", "exit": 0, "error": None}
+
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(
                 run_chain, "call_orchestrated_subagent", side_effect=subagent
             ), mock.patch.object(
-                run_chain, "run_route", return_value={"route": "only", "exit": 0, "error": None}
+                run_chain, "run_route", side_effect=fake_run_route
             ), mock.patch.object(run_chain, "make_patch") as patch:
                 def fake_patch(base, workspace, path):
+                    # После gate-reject workspace сброшен: новых правок нет.
+                    if not any(workspace.iterdir()):
+                        raise run_chain.ChainError("empty patch")
                     path.write_text("diff", encoding="utf-8")
                     return path, ["README.md"]
                 patch.side_effect = fake_patch
@@ -1021,6 +1033,220 @@ class ChainTest(unittest.TestCase):
             body = (out / "route-r.log").read_text(encoding="utf-8")
             self.assertNotIn(key, body)
             self.assertIn("***", body)
+
+    def test_remaining_timeout_recomputed_per_attempt(self) -> None:
+        """M2: остаток бюджета считается от deadline, а не заново от fallback."""
+        self.assertEqual(run_chain.remaining_timeout(None, 10, now=0.0), 10)
+        self.assertEqual(run_chain.remaining_timeout(100.0, 10, now=99.0), 1)
+        self.assertEqual(run_chain.remaining_timeout(100.0, 10, now=95.0), 5)
+        self.assertEqual(run_chain.remaining_timeout(100.0, 10, now=100.0), 0)
+        self.assertEqual(run_chain.remaining_timeout(100.0, 10, now=200.0), 0)
+
+    def test_run_route_recomputes_timeout_for_legacy_attempt(self) -> None:
+        """M2: legacy-попытка получает остаток, а не второй полный timeout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            calls: list[int] = []
+            real_monotonic = time.monotonic
+            offset = {"value": 0.0}
+
+            def fake_monotonic() -> float:
+                return real_monotonic() + offset["value"]
+
+            def fake_run(cmd, **kwargs):
+                calls.append(int(kwargs["timeout"]))
+                offset["value"] += 8  # время «прошло» между попытками
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain.time, "monotonic", fake_monotonic), \
+                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                    deadline=time.monotonic() + 10,
+                )
+            self.assertEqual(attempt["exit"], 0)
+            self.assertEqual(len(calls), 2)  # transcript + legacy
+            self.assertLess(calls[1], calls[0])
+            self.assertLessEqual(calls[1], 3)
+
+    def test_route_summary_is_redacted_before_log(self) -> None:
+        """M1: выжимка транскрипта редактируется до записи в лог/meta/handoff."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            secret = "sk-very-secret-123456"
+            stdout = "\n".join([
+                json.dumps({"type": "system", "subtype": "init", "model": "m"}),
+                json.dumps({"type": "tool_result", "name": "terminal",
+                            "output": f"boom {secret}", "is_error": True}),
+                json.dumps({"type": "result", "exit_code": 1, "text": f"answer {secret}"}),
+            ])
+            summary = run_chain.write_route_outputs(
+                out, "r",
+                stdout=stdout,
+                stderr=f"stderr {secret}",
+                events=run_chain.parse_stream_json(stdout),
+                secrets=[secret],
+            )
+            self.assertNotIn(secret, summary)
+            self.assertIn("***", summary)
+            for name in ("route-r.log", "route-r.jsonl", "route-r-answer.md"):
+                self.assertNotIn(secret, (out / name).read_text(encoding="utf-8"), name)
+
+    def test_run_route_transcript_in_attempt_is_redacted(self) -> None:
+        """M1: attempt["transcript"] (meta/handoff) не уносит секрет."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            secret = "sk-very-secret-123456"
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = "\n".join([
+                json.dumps({"type": "system", "subtype": "init", "model": "m"}),
+                json.dumps({"type": "tool_result", "name": "terminal",
+                            "output": f"boom {secret}", "is_error": True}),
+                json.dumps({"type": "result", "exit_code": 1, "text": f"answer {secret}"}),
+            ])
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain.subprocess, "run") as proc:
+                proc.return_value = subprocess.CompletedProcess(
+                    args=[], returncode=1, stdout=stdout, stderr="",
+                )
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertNotIn(secret, attempt["transcript"])
+            self.assertIn("***", attempt["transcript"])
+
+    def test_subagent_monitor_flag(self) -> None:
+        """C1: флаг монитора и обратная совместимость по HERMES_BASE_URL."""
+        with mock.patch.dict(os.environ, {"HERMES_BASE_URL": "http://localhost:3001/v1"}, clear=True):
+            self.assertFalse(run_chain.subagent_monitor_enabled())
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(run_chain.subagent_monitor_enabled())
+        with mock.patch.dict(
+            os.environ,
+            {"HARNESS_SUBAGENT_MONITOR": "1", "HERMES_BASE_URL": "http://localhost:3001/v1"},
+            clear=True,
+        ):
+            self.assertTrue(run_chain.subagent_monitor_enabled())
+        with mock.patch.dict(os.environ, {"HARNESS_SUBAGENT_MONITOR": "off"}, clear=True):
+            self.assertFalse(run_chain.subagent_monitor_enabled())
+
+    def test_monitor_disabled_skips_explore_and_review(self) -> None:
+        """C1: FreeLLMAPI без монитора не ждёт обязательных сабагентов."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base").mkdir()
+            out = root / "out"
+            out.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "freellmapi-auto", "provider": "freellmapi", "model": "auto",
+                "key_env": "FREELLMAPI_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt),
+                "--base", str(root / "base"), "--workspace", str(root / "workspace"),
+                "--out", str(out), "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
+            ]
+            env = {
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+                "FREELLMAPI_KEY": "free-key-123",
+                "HARNESS_SUBAGENT_MONITOR": "0",
+            }
+
+            def fake_patch(base_dir, workspace_dir, path):
+                path.write_text("diff\n", encoding="utf-8")
+                return path, ["README.md"]
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "run_route",
+                return_value={"route": "freellmapi-auto", "exit": 0, "error": None},
+            ) as main_call, mock.patch.object(
+                run_chain, "make_patch", side_effect=fake_patch
+            ), mock.patch.object(
+                run_chain, "call_orchestrated_subagent"
+            ) as subagent:
+                self.assertEqual(run_chain._main(argv), 0)
+            main_call.assert_called_once()
+            subagent.assert_not_called()
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["route"], "freellmapi-auto")
+
+    def test_gate_reject_does_not_poison_next_route_partial(self) -> None:
+        """M3: reject первого патча не блокирует partial следующего маршрута."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt = root / "prompt.txt"
+            prompt.write_text("task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([
+                {"name": "first", "provider": "nvidia", "model": run_chain.NVIDIA_KIMI_K31_PRO,
+                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600},
+                {"name": "second", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600},
+            ]), encoding="utf-8")
+
+            def fake_run_route(route, **kwargs):
+                if route["name"] == "first":
+                    (workspace / "README.md").write_text("rejected work\n", encoding="utf-8")
+                    return {"route": "first", "exit": 0, "error": None}
+                # gate-reject обязан сбросить workspace: второй маршрут видит base.
+                self.assertEqual(
+                    (workspace / "README.md").read_text(encoding="utf-8"), "base\n"
+                )
+                (workspace / "README.md").write_text("second partial\n", encoding="utf-8")
+                return {"route": "second", "exit": 1, "error": "truncated"}
+
+            def fake_patch(base_dir, workspace_dir, path):
+                path.write_text(
+                    (workspace_dir / "README.md").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                return path, ["README.md"]
+
+            def subagent(*args, **kwargs):
+                if kwargs["kind"] == "review":
+                    return {"status": "completed", "result": "FAIL: broken"}
+                return {"status": "completed", "result": "explore done"}
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
+                    mock.patch.object(run_chain, "make_patch", side_effect=fake_patch), \
+                    mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent):
+                self.assertEqual(run_chain._main(argv), 0)
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "partial")
+            self.assertIn("second partial", (out / "patch.diff").read_text(encoding="utf-8"))
 
     def test_partial_disabled_routes(self) -> None:
         # Test that partial disabled routes still work

@@ -160,6 +160,12 @@ class GradedChainTest(unittest.TestCase):
             list(range(complexity.MIN_LEVEL, complexity.MAX_LEVEL + 1)),
         )
 
+    def test_ungraded_route_names(self) -> None:
+        """M5: свободные маршруты (FreeLLMAPI auto) вне лестницы способностей."""
+        self.assertEqual(complexity.ungraded_route_names(full_chain()), [])
+        mixed = full_chain() + [{"name": "freellmapi-auto", "model": "auto"}]
+        self.assertEqual(complexity.ungraded_route_names(mixed), ["freellmapi-auto"])
+
     def test_repository_chain_covers_all_levels(self) -> None:
         graded = complexity.graded_chain(full_chain(), 1)
         self.assertEqual(len(graded), 6)
@@ -247,6 +253,53 @@ class RunChainComplexityTest(unittest.TestCase):
             # Уровень 3 стартует с mistral; к слабым моделям цепочка не идёт.
             self.assertEqual(tried, ["mistral-large-4-nvidia"])
             self.assertEqual(meta["complexity_level"], 3)
+
+    def test_freellmapi_chain_skips_grading_instead_of_failing(self) -> None:
+        """M5: --complexity не должен ломать цепочку без capability-уровней."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base").mkdir()
+            out = root / "out"
+            out.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "freellmapi-auto", "provider": "freellmapi", "model": "auto",
+                "key_env": "FREELLMAPI_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt),
+                "--base", str(root / "base"), "--workspace", str(root / "workspace"),
+                "--out", str(out), "--target", "sandbox", "--issue", "10",
+                "--base-sha", "a" * 40, "--complexity", "3",
+            ]
+            env = {
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+                "FREELLMAPI_KEY": "free-key-123",
+                "HARNESS_SUBAGENT_MONITOR": "0",
+            }
+
+            def fake_patch(base_dir, workspace_dir, path):
+                path.write_text("diff\n", encoding="utf-8")
+                return path, ["README.md"]
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "run_route",
+                return_value={"route": "freellmapi-auto", "exit": 0, "error": None},
+            ), mock.patch.object(
+                run_chain, "make_patch", side_effect=fake_patch
+            ), mock.patch.object(
+                run_chain, "call_orchestrated_subagent"
+            ):
+                code = run_chain._main(argv)
+            self.assertEqual(code, 0)
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertNotIn("complexity_level", meta)
+            self.assertIn("not applied", meta["complexity_skipped"])
+            self.assertIn("freellmapi-auto", meta["complexity_skipped"])
 
     def test_disabled_start_route_falls_to_more_capable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

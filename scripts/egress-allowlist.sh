@@ -89,19 +89,23 @@ if [[ -n "${HERMES_BASE_URL:-}" ]]; then
     if [[ -z "$bu_port" ]]; then
         if [[ "$bu_scheme" == "https" ]]; then bu_port=443; else bu_port=80; fi
     fi
-    if [[ "$bu_host" != "localhost" && "$bu_host" != "127.0.0.1" && "$bu_host" != "::1" && "$bu_host" != "[::1]" ]]; then
-        bu_ips=$(resolve_domain "$bu_host")
-        if [[ -z "$bu_ips" ]]; then
-            log "WARNING: could not resolve HERMES_BASE_URL host $bu_host"
-        else
-            while IFS= read -r ip; do
-                [[ -n "$ip" ]] && BASE_URL_IPS+=("$ip")
-            done <<< "$bu_ips"
-            BASE_URL_PORT="$bu_port"
-            log "Allowing HERMES_BASE_URL $bu_host:$bu_port -> ${BASE_URL_IPS[*]}"
-        fi
+    # Loopback внутри контейнера — это сам контейнер. Роутер на хосте виден
+    # как host.docker.internal (docker_command добавляет host-gateway).
+    case "$bu_host" in
+        localhost|127.0.0.1|0.0.0.0|::1|"[::1]")
+            log "HERMES_BASE_URL host $bu_host is loopback; using host.docker.internal"
+            bu_host="host.docker.internal"
+            ;;
+    esac
+    bu_ips=$(resolve_domain "$bu_host")
+    if [[ -z "$bu_ips" ]]; then
+        log "WARNING: could not resolve HERMES_BASE_URL host $bu_host"
     else
-        log "HERMES_BASE_URL=$HERMES_BASE_URL указывает на loopback; из контейнера хост доступен как host.docker.internal"
+        while IFS= read -r ip; do
+            [[ -n "$ip" ]] && BASE_URL_IPS+=("$ip")
+        done <<< "$bu_ips"
+        BASE_URL_PORT="$bu_port"
+        log "Allowing HERMES_BASE_URL $bu_host:$bu_port -> ${BASE_URL_IPS[*]}"
     fi
 fi
 
