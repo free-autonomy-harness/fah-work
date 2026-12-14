@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
@@ -290,6 +292,45 @@ class SubagentUsageAccountingTest(unittest.TestCase):
             text = self.monitor._call_nvidia("p", "s", 30, model="m/one", usage_cb=seen.append)
         self.assertEqual(text, "ok")
         self.assertEqual(seen, [{"prompt_tokens": 5, "completion_tokens": 6}])
+
+
+class AgentWorkflowSubagentParallelTest(unittest.TestCase):
+    """P3: параллелизм субагентов идёт из input; выключателей в v1 нет."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        workflow = (
+            Path(__file__).resolve().parents[1] / ".github" / "workflows" / "agent.yml"
+        )
+        cls.doc = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        cls.on = cls.doc.get("on", cls.doc.get(True))
+        cls.steps = cls.doc["jobs"]["agent"]["steps"]
+
+    def test_input_defaults_to_current_parallelism(self) -> None:
+        parallel = self.on["workflow_dispatch"]["inputs"]["subagent_max_parallel"]
+        self.assertEqual(parallel["type"], "string")
+        self.assertEqual(parallel["default"], "4")
+
+    def test_run_step_passes_parallelism_through_env(self) -> None:
+        run_step = next(
+            step for step in self.steps
+            if step.get("name") == "Run Hermes model chain"
+        )
+        self.assertEqual(
+            run_step["env"]["HARNESS_SUBAGENT_MAX_PARALLEL"],
+            "${{ inputs.subagent_max_parallel }}",
+        )
+        # Значение input'а не подставляется в bash напрямую.
+        self.assertNotIn("${{ inputs.", run_step["run"])
+
+    def test_no_subagent_off_switches_in_v1(self) -> None:
+        keys = set(self.doc["jobs"]["agent"].get("env") or {})
+        for step in self.steps:
+            keys.update((step.get("env") or {}).keys())
+        self.assertEqual(
+            {key for key in keys if key.startswith("HARNESS_SUBAGENT_")},
+            {"HARNESS_SUBAGENT_MAX_PARALLEL"},
+        )
 
 
 if __name__ == "__main__":

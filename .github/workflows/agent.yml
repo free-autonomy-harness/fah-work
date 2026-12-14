@@ -29,7 +29,7 @@ on:
         type: string
         default: "[]"
       memory_mode:
-        description: "P1.3 A/B: shadow (обычная очередь), baseline, playbook, retrieved"
+        description: "P1.3 A/B: shadow (обычная очередь), baseline, playbook, retrieved, full (playbook + retrieved)"
         required: false
         type: choice
         options:
@@ -37,6 +37,7 @@ on:
           - baseline
           - playbook
           - retrieved
+          - full
         default: shadow
       en_prompt_ru_response:
         description: "P5.5 A/B: English instructions, Russian answer (off = baseline)"
@@ -59,6 +60,11 @@ on:
           - "off"
           - "on"
         default: "off"
+      subagent_max_parallel:
+        description: "P3: сколько субагентов держать параллельно (4 = текущее поведение run_agent.sh)"
+        required: false
+        type: string
+        default: "4"
       llm:
         description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = локальный OpenAI-compatible роутер (HARNESS_FREELLMAPI_BASE_URL, по умолчанию http://localhost:3001/v1; ключ — секрет FREELLMAPI_KEY; цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json). Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
         required: false
@@ -90,6 +96,9 @@ jobs:
     timeout-minutes: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || 360 }}
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
+      # P5.2: одно фактическое значение для Build prompt (features.json)
+      # и Run Hermes model chain: input ручного A/B приоритетнее vars очереди.
+      HARNESS_COMPLEXITY_GRADING: ${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}
     steps:
       - name: Checkout work
         uses: actions/checkout@v4
@@ -179,6 +188,12 @@ jobs:
               # retrieved-прогон в baseline и испортить A/B.
               export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true HARNESS_MEMORY_STRICT=true
               ;;
+            full)
+              # Максимальный arm: статический playbook и retrieved-уроки вместе.
+              # Strict: пропавшая любая секция валит эксперимент, а не
+              # деградирует его до baseline.
+              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=true HARNESS_MEMORY_STRICT=true
+              ;;
             *)
               echo "unknown HARNESS_MEMORY_MODE=$HARNESS_MEMORY_MODE" >&2
               exit 2
@@ -255,12 +270,9 @@ jobs:
           # Пусто = тот же пятиступенчатый chain, что и у основного агента.
           # Переменная нужна только для аварийного single-model override.
           HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || '' }}
-          # P5.2: градация сложности 1–6 → минимально достаточная модель.
-          # По умолчанию off — обычный chain без изменений. Уровень берётся
-          # из out/complexity.json (лейбл `complexity:N` или авто-оценка);
-          # vars.HARNESS_COMPLEXITY_GRADING включает градацию для всей
-          # очереди, input — для ручного A/B-прогона.
-          HARNESS_COMPLEXITY_GRADING: ${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}
+          # P3: параллелизм субагентов (монитор в run_agent.sh). Выключателей
+          # субагентов в v1 нет — только размер пула.
+          HARNESS_SUBAGENT_MAX_PARALLEL: ${{ inputs.subagent_max_parallel }}
           TARGET: ${{ inputs.target }}
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}
@@ -277,6 +289,11 @@ jobs:
         run: |
           echo "key slot: ${HARNESS_KEY_SLOT} (issue ${ISSUE})"
           echo "llm: ${LLM_MODE}"
+          if ! [[ "${HARNESS_SUBAGENT_MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "error: subagent_max_parallel must be a positive integer: '${HARNESS_SUBAGENT_MAX_PARALLEL}'" >&2
+            exit 2
+          fi
+          echo "subagent max parallel: ${HARNESS_SUBAGENT_MAX_PARALLEL}"
           bash work/scripts/run_agent.sh \
             "$PWD/target" \
             "$PWD/workspace" \

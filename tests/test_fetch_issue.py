@@ -151,6 +151,51 @@ class FetchIssueTest(unittest.TestCase):
             self.assertEqual(shadow, "")
             self.assertEqual(shadow_report["lesson_ids"], ["pages-source-only"])
 
+    def test_memory_full_gives_playbook_and_lessons(self) -> None:
+        """full = playbook + retrieved: обе секции, полный и валидный отчёт."""
+        lesson = {
+            "id": "pages-source-only",
+            "target": "sandbox",
+            "task_type": "general",
+            "language": "",
+            "symptom": "Production Loading after Vite deploy",
+            "cause": "Source index published instead of dist",
+            "action": "Verify production HTML and browser before merge",
+            "verify_evidence": "Source fixture failed and built fixture passed",
+            "source_run": "run-1",
+            "source_issue": 10,
+            "created_at": "2026-12-02T00:00:00Z",
+            "status": "published",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "snapshot.json"
+            snapshot.write_text(json.dumps({"version": "v1", "lessons": [lesson]}))
+            env = {
+                "HARNESS_MEMORY_MODE": "full",
+                "HARNESS_MEMORY_ENABLED": "true",
+                "HARNESS_MEMORY_SHADOW": "false",
+                "HARNESS_MEMORY_PLAYBOOK": "true",
+                "HARNESS_MEMORY_STRICT": "true",
+                "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                section, report = fetch_issue.memory_context(
+                    target="sandbox",
+                    issue=11,
+                    title="Vite production Loading",
+                    body="dist",
+                )
+        self.assertIn("## Playbook (общие правила работы)", section)
+        self.assertIn("## Structured memory (reference only)", section)
+        self.assertIn("pages-source-only", section)
+        self.assertTrue(report["enabled"])
+        self.assertFalse(report["shadow"])
+        self.assertTrue(report["playbook"])
+        self.assertEqual(report["lesson_ids"], ["pages-source-only"])
+        self.assertTrue(report["playbook_sha256"])
+        self.assertTrue(report["snapshot_sha256"])
+        self.assertIsNone(report["error"])
+
     def test_render_replaces_all_placeholders(self) -> None:
         text = fetch_issue.render(
             "A={{A}} B={{B}}", {"A": "x", "B": "y"}
@@ -214,9 +259,14 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
     """Сводка прошлого прогона (harness-summary в теле issue) не попадает
     в `## Task` prompt'а: это состояние прогона, а не постановка задачи."""
 
-    def run_main(self, body: str, tmp: Path) -> tuple[int, str, Path]:
+    def run_main(
+        self, body: str, tmp: Path, extra_env: dict[str, str] | None = None
+    ) -> tuple[int, str, Path]:
         template = tmp / "prompt.md"
-        template.write_text("TITLE={{TITLE}}\nBODY={{BODY}}\n", encoding="utf-8")
+        template.write_text(
+            "TITLE={{TITLE}}\nBODY={{BODY}}\nMEMORY={{MEMORY_SECTION}}\n",
+            encoding="utf-8",
+        )
         out_dir = tmp / "out"
         issue = {"number": 7, "title": "Задача", "body": body, "labels": []}
 
@@ -234,6 +284,7 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
             "HARNESS_MEMORY_PLAYBOOK": "false",
             "HARNESS_BOT_LOGIN": "free-autonomy-harness-bot[bot]",
         }
+        env.update(extra_env or {})
         stderr = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
             fetch_issue, "api_get", fake_get
@@ -294,6 +345,83 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
                 )
             self.assertEqual(code, 0)
             self.assertEqual(memory.call_args.kwargs["body"], "Сделай X.")
+
+    def test_main_writes_features_json_with_actual_flags(self) -> None:
+        """features.json фиксирует фактические флаги arm'а, а не подписи inputs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            playbook = root / "playbook.md"
+            playbook.write_text("- Проверяй каждый пункт Done when.\n", encoding="utf-8")
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"version": "v1", "lessons": []}))
+            code, err, out_dir = self.run_main(
+                "Сделай X.",
+                root,
+                {
+                    "HARNESS_MEMORY_MODE": "full",
+                    "HARNESS_MEMORY_ENABLED": "true",
+                    "HARNESS_MEMORY_SHADOW": "false",
+                    "HARNESS_MEMORY_PLAYBOOK": "true",
+                    "HARNESS_MEMORY_STRICT": "true",
+                    "HARNESS_MEMORY_PLAYBOOK_PATH": str(playbook),
+                    "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
+                    "EN_PROMPT_RU_RESPONSE": "0",
+                    "HARNESS_COMPLEXITY_GRADING": "1",
+                },
+            )
+            self.assertEqual(code, 0, err)
+            features = json.loads(
+                (out_dir / "features.json").read_text(encoding="utf-8")
+            )
+        self.assertEqual(
+            features,
+            {
+                "memory_mode": "full",
+                "memory": {
+                    "enabled": True,
+                    "shadow": False,
+                    "playbook": True,
+                    "strict": True,
+                },
+                "en_prompt_ru_response": False,
+                "complexity_grading": True,
+            },
+        )
+
+    def test_main_memory_json_reports_full_arm(self) -> None:
+        """memory.json full-прогона: обе секции загружены, ошибок нет."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            playbook = root / "playbook.md"
+            playbook.write_text("- Проверяй каждый пункт Done when.\n", encoding="utf-8")
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"version": "v1", "lessons": []}))
+            code, err, out_dir = self.run_main(
+                "Сделай X.",
+                root,
+                {
+                    "HARNESS_MEMORY_MODE": "full",
+                    "HARNESS_MEMORY_ENABLED": "true",
+                    "HARNESS_MEMORY_SHADOW": "false",
+                    "HARNESS_MEMORY_PLAYBOOK": "true",
+                    "HARNESS_MEMORY_STRICT": "true",
+                    "HARNESS_MEMORY_PLAYBOOK_PATH": str(playbook),
+                    "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
+                },
+            )
+            self.assertEqual(code, 0, err)
+            report = json.loads(
+                (out_dir / "memory.json").read_text(encoding="utf-8")
+            )
+            prompt = (out_dir / "prompt.txt").read_text(encoding="utf-8")
+        self.assertTrue(report["enabled"])
+        self.assertFalse(report["shadow"])
+        self.assertTrue(report["playbook"])
+        self.assertTrue(report["playbook_sha256"])
+        self.assertTrue(report["snapshot_sha256"])
+        self.assertIsNone(report["error"])
+        self.assertIn("## Playbook (общие правила работы)", prompt)
+        self.assertIn("## Structured memory (reference only)", prompt)
 
     def test_double_run_is_stable(self) -> None:
         """Идемпотентность: два прогона на одном теле дают один prompt."""
