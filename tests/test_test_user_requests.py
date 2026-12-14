@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -693,11 +695,22 @@ class GitHubPaginationTest(unittest.TestCase):
 
 
 class WorkflowContractTest(unittest.TestCase):
-    def test_test_user_serializes_per_repo_without_cancel(self) -> None:
+    def test_test_user_serializes_per_project_issue_without_cancel(self) -> None:
+        # Per parent/project (issue_repo+issue), NOT per repository: runs for
+        # the same parent cannot interleave ledger rebuild and create, while
+        # different projects (console/fain/manual dispatches sharing one
+        # issue_repo) run in parallel instead of one repo-wide slot silently
+        # cancelling the pending run on a third dispatch.  Exact parsed
+        # equality (not a substring check) so a repo-only group cannot creep
+        # back as a prefix of the per-issue group.
         text = (ROOT / ".github/workflows/test-user.yml").read_text(encoding="utf-8")
-        self.assertIn("group: work-test-user-${{ inputs.issue_repo }}", text)
-        self.assertIn("cancel-in-progress: false", text)
-        self.assertNotIn("group: work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}", text)
+        doc = yaml.safe_load(text)
+        concurrency = doc["concurrency"]
+        self.assertEqual(
+            concurrency["group"],
+            "work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}",
+        )
+        self.assertIs(concurrency["cancel-in-progress"], False)
         self.assertIn("out/", text)
         self.assertIn("test-user-ledger.json", text)
 

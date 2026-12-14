@@ -75,6 +75,11 @@ GitHub job 360 мин.
 - Ошибка reconciliation/list запрещает создание нового issue (fail-closed),
   но не роняет review/comment. В `dry_run` GitHub только читается: issue,
   comment и sub-issue не меняются.
+- Concurrency workflow — по паре `issue_repo+issue` (один родитель-проект):
+  задачи создаёт только прогон своего родителя, поэтому одинаковые parent
+  не гоняются между reconcile и create, а разные проекты
+  (console/fain/ручной dispatch) идут параллельно и не отменяют pending
+  друг друга. `cancel-in-progress: false` сохранён (окно PR#9).
 - `out/test-user-ledger.json` (только unresolved, без body/transcript) и
   компактный `out/test-user-dedup.json` попадают в существующий artifact
   workflow. Для duplicate в dedup-файле есть `duplicate_of` (`repo#issue`),

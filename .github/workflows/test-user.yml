@@ -54,10 +54,14 @@ permissions:
   contents: read
 
 concurrency:
-  # Serialize check+create for one issue repository.  The request ledger is
-  # rebuilt from GitHub; cancelling a run between POST and ledger write would
-  # leave a duplicate window.
-  group: work-test-user-${{ inputs.issue_repo }}
+  # Serialize check+create per parent/project issue (issue_repo+issue).
+  # Tasks are created only by runs for their own parent issue, so runs for
+  # the same parent still cannot interleave ledger rebuild and POSTs, while
+  # different projects (console/fain/manual) run in parallel instead of
+  # sharing one repo-wide slot where a third dispatch silently cancels the
+  # pending run.  cancel-in-progress stays false: cancelling a run between
+  # POST create_issue and the ledger write would leave a duplicate window.
+  group: work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}
   cancel-in-progress: false
 
 jobs:
