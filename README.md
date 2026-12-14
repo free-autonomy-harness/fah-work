@@ -47,6 +47,17 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   на `harness-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
   переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
+- **Provider-smoke (`work / provider-smoke`, #232)** — 15 секретов
+  `*_API_KEY_1`, по одному на провайдера: `ANYAPI_API_KEY_1`,
+  `CHEAPLLM_API_KEY_1`, `KIWI_API_KEY_1`, `TOKENREPLY_API_KEY_1`,
+  `TAVILY_API_KEY_1`, `EXA_API_KEY_1`, `COHERE_API_KEY_1`, `GROQ_API_KEY_1`,
+  `MISTRAL_API_KEY_1`, `ZAI_API_KEY_1`, `FIRECRAWL_API_KEY_1`,
+  `OPENCODE_API_KEY_1`, `AGNES_API_KEY_1`, `ROUTEWAY_API_KEY_1`,
+  `BAZAARLINK_API_KEY_1`. Провайдеры (allowlist в
+  `scripts/provider_smoke.py`): anyapi, cheapllm, kiwi, tokenreply, tavily,
+  exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway,
+  bazaarlink. Smoke только проверяет auth (GET models/usage или POST `{}`),
+  без chat/generation; отсутствующий секрет — fail-closed (job падает).
 - **`APP_ID` / `APP_PRIVATE_KEY`** — бот `free-autonomy-harness-bot` (org
   секреты, доступ ко всем репо). Права выдаются только в UI GitHub.
 - Доступ к целевому репо для бота настраивается владельцем (UI GitHub);
@@ -63,7 +74,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 | `scripts/fetch_issue.py` | промпт из issue + state + команды verify |
 | `scripts/notify.py` | dispatch `core/publish`, structured-диагностика |
 | `scripts/smoke_model.py` | smoke одного маршрута (`--preflight`, `--deep`) |
-| `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 15 штук): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
+| `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 15 провайдеров: anyapi, cheapllm, kiwi, tokenreply, tavily, exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway, bazaarlink; секреты `*_API_KEY_1`): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
 | `scripts/egress-allowlist.sh` | iptables-белый список исходящих соединений контейнера |
 | `scripts/subagent_*.py` | субагенты: explore/review, atomic queue, route deadline |
 | `scripts/structured_memory.py`, `memory/playbook.md` | память агента (shadow / playbook / retrieved) |
