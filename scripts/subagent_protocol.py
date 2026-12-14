@@ -13,25 +13,31 @@ from typing import Literal, Optional
 QUEUE_DIR = ".harness-subagents"
 ID_PATTERN = re.compile(r"req-[A-Za-z0-9-]{1,64}")
 
-# --- Роли субагентов (P5.3) -----------------------------------------------
+# --- Роли субагентов (P5.3, стек 2026-12-14) -------------------------------
 # Явный список моделей, которые агент может звать субагентами, с тегами
-# ролей. Валидны ТОЛЬКО эти теги: неизвестный тег — fail-closed (ValueError),
-# модель по нему не подбирается и запрос не уходит провайдеру.
+# ролей. Текущий стек — только пара Savant (читатель) + Muse (кодер),
+# точные ID — из core/AGENTS.md. Валидны ТОЛЬКО эти теги: неизвестный тег —
+# fail-closed (ValueError), модель по нему не подбирается и запрос не
+# уходит провайдеру. Старые теги (docs/simple/code/review) не алиасятся:
+# они неизвестны и отклоняются так же.
 ROLE_MODELS: dict[str, str] = {
-    "docs": "mistralai/mistral-large-4-1t-a52b",
-    "simple": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "code": "minimaxai/minimax-m3.1-flash",
-    "review": "thinkingmachines/inkling-2-small",
+    "coder": "opencode/muse-ember-1.1-free",
+    "reader": "opencode/subq-savant-1.4-free",
+    "reviewer": "opencode/subq-savant-1.4-free",
 }
 # Резервные модели роли: берутся, когда основная модель роли совпала с
 # моделью текущего прогона (сам себя дёргать нельзя) или основная упала.
-# Резерв — тоже модель той же роли (не «любая модель цепочки»), поэтому
-# смысл вызова не меняется.
+# Резерв — тоже модель той же роли (не «любая модель цепочки» и не модель
+# другой роли), поэтому смысл вызова не меняется. В стеке из двух моделей
+# второй одноролевой модели нет, поэтому резервы пусты: вызов роли со
+# своей же моделью (или при падении единственной модели роли) завершается
+# fail-closed (SelfCallError / failed), а не уходит другой роли. Механизм
+# резервов в role_models() сохранён и снова заработает, если у роли
+# появится вторая модель.
 ROLE_FALLBACKS: dict[str, tuple[str, ...]] = {
-    "docs": ("z-ai/glm-5.3-flash",),
-    "simple": ("minimaxai/minimax-m3.1-flash",),
-    "code": ("thinkingmachines/inkling-2-small",),
-    "review": ("z-ai/glm-5.3-flash",),
+    "coder": (),
+    "reader": (),
+    "reviewer": (),
 }
 VALID_ROLES: tuple[str, ...] = tuple(sorted(ROLE_MODELS))
 
@@ -391,7 +397,7 @@ VALID_ROLES = set(ROLES)
 def call_subagent(role, task, context="", timeout=None):
     """Вызвать субагента по роли.
 
-    role — тег роли ("docs"/"simple"/"code"/"review") или "" (legacy: общая
+    role — тег роли ("coder"/"reader"/"reviewer") или "" (legacy: общая
     цепочка моделей). Модель выбирает харнес по тегу; сам текущий агент
     (caller_model) вызываться не может — это запрещено.
     """

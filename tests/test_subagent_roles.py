@@ -37,26 +37,26 @@ from scripts.subagent_protocol import (  # noqa: E402
     write_request,
 )
 
-DOCS_MODEL = "mistralai/mistral-large-4-1t-a52b"
-SIMPLE_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-CODE_MODEL = "minimaxai/minimax-m3.1-flash"
-REVIEW_MODEL = "thinkingmachines/inkling-2-small"
+# Стек 2026-12-14 (core/AGENTS.md): Savant — читатель/ревьюер, Muse — кодер.
+SAVANT_MODEL = "opencode/subq-savant-1.4-free"
+MUSE_MODEL = "opencode/muse-ember-1.1-free"
+CODER_MODEL = MUSE_MODEL
+READER_MODEL = SAVANT_MODEL
+REVIEWER_MODEL = SAVANT_MODEL
 
 ALL_ROLE_MODELS = (
-    DOCS_MODEL,
-    SIMPLE_MODEL,
-    CODE_MODEL,
-    REVIEW_MODEL,
+    CODER_MODEL,
+    READER_MODEL,
+    REVIEWER_MODEL,
 )
 
-# Полная цепочка work/model_chain.json — allow-list для ролевых вызовов.
+# Общая цепочка монитора — allow-list для ролевых вызовов. Роли обязаны
+# найти свои модели в этом списке, иначе роль отклонится fail-closed.
+# Muse первой: тест порядка цепочки проверяет, что reviewer идёт не в
+# первую модель цепочки, а в свою (Savant).
 CHAIN_MODELS = (
-    "moonshotai/kimi-k3.1-pro",
-    "z-ai/glm-5.3-flash",
-    CODE_MODEL,
-    REVIEW_MODEL,
-    DOCS_MODEL,
-    SIMPLE_MODEL,
+    MUSE_MODEL,
+    SAVANT_MODEL,
 )
 
 
@@ -67,15 +67,24 @@ class RoleTagsTest(unittest.TestCase):
         self.assertEqual(
             ROLE_MODELS,
             {
-                "docs": DOCS_MODEL,
-                "simple": SIMPLE_MODEL,
-                "code": CODE_MODEL,
-                "review": REVIEW_MODEL,
+                "coder": CODER_MODEL,
+                "reader": READER_MODEL,
+                "reviewer": REVIEWER_MODEL,
             },
         )
 
-    def test_valid_roles_exactly_four(self) -> None:
-        self.assertEqual(set(VALID_ROLES), {"docs", "simple", "code", "review"})
+    def test_no_legacy_nvidia_defaults(self) -> None:
+        # Дрейф стека-2026-12-14: в дефолтах ролей и резервов не остаётся
+        # строк старой NVIDIA-цепочки.
+        defaults = list(ROLE_MODELS.values()) + [
+            model for fallbacks in ROLE_FALLBACKS.values() for model in fallbacks
+        ]
+        for model in defaults:
+            with self.subTest(model=model):
+                self.assertIn(model, (SAVANT_MODEL, MUSE_MODEL))
+
+    def test_valid_roles_exactly_three(self) -> None:
+        self.assertEqual(set(VALID_ROLES), {"coder", "reader", "reviewer"})
 
     def test_role_models_returns_role_model(self) -> None:
         for tag, model in ROLE_MODELS.items():
@@ -83,13 +92,13 @@ class RoleTagsTest(unittest.TestCase):
                 self.assertEqual(role_models(tag)[0], model)
 
     def test_role_models_without_caller_keeps_primary_first(self) -> None:
-        models = role_models("docs")
-        self.assertEqual(models[0], DOCS_MODEL)
-        for fallback in ROLE_FALLBACKS.get("docs", ()):
+        models = role_models("reader")
+        self.assertEqual(models[0], READER_MODEL)
+        for fallback in ROLE_FALLBACKS.get("reader", ()):
             self.assertIn(fallback, models)
 
     def test_validate_role_accepts_known_and_empty(self) -> None:
-        self.assertEqual(validate_role("docs"), "docs")
+        self.assertEqual(validate_role("reader"), "reader")
         # Пустой тег — legacy-вызов без роли (общая цепочка).
         self.assertEqual(validate_role(""), "")
 
@@ -97,7 +106,13 @@ class RoleTagsTest(unittest.TestCase):
         with self.assertRaises(RoleError):
             validate_role("hacker")
         with self.assertRaises(RoleError):
-            validate_role("DOCS")
+            validate_role("READER")
+        # Старые теги NVIDIA-стека не алиасятся на новые роли: они
+        # неизвестны и отклоняются fail-closed.
+        for legacy_tag in ("docs", "simple", "code", "review"):
+            with self.subTest(tag=legacy_tag):
+                with self.assertRaises(RoleError):
+                    validate_role(legacy_tag)
 
     def test_roles_prompt_lists_all_tags(self) -> None:
         text = roles_prompt()
@@ -117,11 +132,11 @@ class RoleRequestTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_call_subagent_builds_request_with_role(self) -> None:
-        request = call_subagent("docs", "write docs", caller_model=CODE_MODEL)
-        self.assertEqual(request.role, "docs")
-        self.assertEqual(request.caller_model, CODE_MODEL)
+        request = call_subagent("reader", "read the code", caller_model=CODER_MODEL)
+        self.assertEqual(request.role, "reader")
+        self.assertEqual(request.caller_model, CODER_MODEL)
         data = json.loads(request.to_json())
-        self.assertEqual(data["role"], "docs")
+        self.assertEqual(data["role"], "reader")
         validate_request(data)
 
     def test_call_subagent_rejects_unknown_role(self) -> None:
@@ -160,30 +175,35 @@ class RoleRequestTest(unittest.TestCase):
 class SelfCallGuardTest(unittest.TestCase):
     """Агент не может вызвать субагента на своей же модели."""
 
-    def test_self_call_model_is_excluded(self) -> None:
-        models = role_models("docs", caller_model=DOCS_MODEL)
-        self.assertTrue(models)
-        self.assertNotIn(DOCS_MODEL, models)
+    def test_self_call_without_same_role_alternative_fails_closed(self) -> None:
+        # В стеке Savant+Muse у роли нет второй одноролевой модели:
+        # своя же модель — единственный кандидат, вызова быть не должно.
+        with self.assertRaises(SelfCallError):
+            role_models("reader", caller_model=READER_MODEL)
 
-    def test_self_call_picks_another_model_of_role(self) -> None:
-        models = role_models("docs", caller_model=DOCS_MODEL)
-        self.assertEqual(models[0], ROLE_FALLBACKS["docs"][0])
+    def test_self_call_picks_another_model_of_role_when_fallback_exists(self) -> None:
+        # Механизм резервов сохранён: если у роли появится резервная
+        # модель той же роли, self-call переключится на неё.
+        with mock.patch.dict(ROLE_FALLBACKS, {"reader": ("fallback/reader-model",)}):
+            models = role_models("reader", caller_model=READER_MODEL)
+        self.assertEqual(models, ["fallback/reader-model"])
+        self.assertNotIn(READER_MODEL, models)
 
     def test_self_call_excluded_from_fallbacks_too(self) -> None:
         # Роль, у которой и основная, и резервная модель — текущая:
         # вызова быть не должно вовсе.
-        with mock.patch.dict(ROLE_FALLBACKS, {"review": (REVIEW_MODEL,)}):
+        with mock.patch.dict(ROLE_FALLBACKS, {"reviewer": (REVIEWER_MODEL,)}):
             with self.assertRaises(SelfCallError):
-                role_models("review", caller_model=REVIEW_MODEL)
+                role_models("reviewer", caller_model=REVIEWER_MODEL)
 
     def test_self_call_without_any_alternative_fails_closed(self) -> None:
         # Allow-list сузился до одной модели — и это текущая модель агента.
         with self.assertRaises(SelfCallError):
-            role_models("docs", caller_model=DOCS_MODEL, allowed=[DOCS_MODEL])
+            role_models("reader", caller_model=READER_MODEL, allowed=[READER_MODEL])
 
     def test_other_model_allowed(self) -> None:
-        models = role_models("docs", caller_model=CODE_MODEL)
-        self.assertEqual(models[0], DOCS_MODEL)
+        models = role_models("reader", caller_model=CODER_MODEL)
+        self.assertEqual(models[0], READER_MODEL)
 
 
 class MonitorRoleRoutingTest(unittest.TestCase):
@@ -196,7 +216,7 @@ class MonitorRoleRoutingTest(unittest.TestCase):
             workspace=self.workspace,
             api_key="k",
             models=list(CHAIN_MODELS),
-            routes={"route-a": CODE_MODEL},
+            routes={"route-a": CODER_MODEL},
             stats_file=self.workspace / "subagents.json",
         )
 
@@ -207,16 +227,16 @@ class MonitorRoleRoutingTest(unittest.TestCase):
         return SubagentRequest.create("general", "task", **kwargs)
 
     def test_role_request_uses_role_model(self) -> None:
-        request = self._request(role="simple")
+        request = self._request(role="reader")
         models = self.monitor._models_for(request)
-        self.assertEqual(models[0], SIMPLE_MODEL)
+        self.assertEqual(models[0], READER_MODEL)
 
     def test_role_request_does_not_use_shared_chain_order(self) -> None:
-        # Общая цепочка начинается с docs-модели; роль "review" обязана
-        # пойти в свою модель, а не в первую модель цепочки.
-        request = self._request(role="review")
+        # Общая цепочка начинается с модели кодера; роль "reviewer"
+        # обязана пойти в свою модель (Savant), а не в первую цепочки.
+        request = self._request(role="reviewer")
         models = self.monitor._models_for(request)
-        self.assertEqual(models[0], REVIEW_MODEL)
+        self.assertEqual(models[0], REVIEWER_MODEL)
         self.assertNotEqual(models[0], self.monitor.models[0])
 
     def test_without_role_uses_shared_chain(self) -> None:
@@ -224,37 +244,28 @@ class MonitorRoleRoutingTest(unittest.TestCase):
         self.assertEqual(self.monitor._models_for(request), list(self.monitor.models))
 
     def test_self_call_model_is_not_called(self) -> None:
-        request = self._request(role="docs", caller_model=DOCS_MODEL)
-        seen: list[str] = []
-
-        def fake_call(prompt, system, timeout, model="", usage_cb=None):
-            seen.append(model)
-            return "ok"
-
-        with mock.patch.object(self.monitor, "_call_nvidia", side_effect=fake_call):
+        # У роли нет одноролевого резерва: self-call отклоняется до
+        # провайдера, а не переключается на модель другой роли.
+        request = self._request(role="reader", caller_model=READER_MODEL)
+        with mock.patch.object(self.monitor, "_call_nvidia") as call:
             response = self.monitor._execute_subagent(request)
-        self.assertEqual(response.status, "completed")
-        self.assertNotIn(DOCS_MODEL, seen)
-        self.assertEqual(seen[0], ROLE_FALLBACKS["docs"][0])
+        self.assertEqual(response.status, "failed")
+        self.assertIn("self-call", response.error or "")
+        call.assert_not_called()
 
     def test_self_call_detected_by_route_id(self) -> None:
         # route_id маршрута, чья модель совпадает с моделью роли.
-        self.monitor.routes = {"route-docs": DOCS_MODEL}
-        request = self._request(role="docs", route_id="route-docs-1234")
-        seen: list[str] = []
-
-        def fake_call(prompt, system, timeout, model="", usage_cb=None):
-            seen.append(model)
-            return "ok"
-
-        with mock.patch.object(self.monitor, "_call_nvidia", side_effect=fake_call):
+        self.monitor.routes = {"route-reader": READER_MODEL}
+        request = self._request(role="reader", route_id="route-reader-1234")
+        with mock.patch.object(self.monitor, "_call_nvidia") as call:
             response = self.monitor._execute_subagent(request)
-        self.assertEqual(response.status, "completed")
-        self.assertNotIn(DOCS_MODEL, seen)
+        self.assertEqual(response.status, "failed")
+        self.assertIn("self-call", response.error or "")
+        call.assert_not_called()
 
     def test_self_call_without_alternative_fails_closed(self) -> None:
-        self.monitor.allowed_models = [DOCS_MODEL]
-        request = self._request(role="docs", caller_model=DOCS_MODEL)
+        self.monitor.allowed_models = [READER_MODEL]
+        request = self._request(role="reader", caller_model=READER_MODEL)
         with mock.patch.object(self.monitor, "_call_nvidia") as call:
             response = self.monitor._execute_subagent(request)
         self.assertEqual(response.status, "failed")
@@ -273,7 +284,7 @@ class MonitorRoleRoutingTest(unittest.TestCase):
         call.assert_not_called()
 
     def test_role_call_reaches_provider_with_role_model(self) -> None:
-        request = self._request(role="code")
+        request = self._request(role="coder")
         seen: list[str] = []
 
         def fake_call(prompt, system, timeout, model="", usage_cb=None):
@@ -283,15 +294,15 @@ class MonitorRoleRoutingTest(unittest.TestCase):
         with mock.patch.object(self.monitor, "_call_nvidia", side_effect=fake_call):
             response = self.monitor._execute_subagent(request)
         self.assertEqual(response.status, "completed")
-        self.assertEqual(seen, [CODE_MODEL])
+        self.assertEqual(seen, [CODER_MODEL])
 
     def test_stats_record_role(self) -> None:
-        request = self._request(role="docs")
+        request = self._request(role="reader")
         with mock.patch.object(self.monitor, "_call_nvidia", return_value="ok"):
             self.monitor._process_claimed(request)
         stats = json.loads((self.workspace / "subagents.json").read_text(encoding="utf-8"))
-        self.assertEqual(stats.get("by_role", {}).get("docs"), 1)
-        self.assertEqual(stats["requests"][0]["role"], "docs")
+        self.assertEqual(stats.get("by_role", {}).get("reader"), 1)
+        self.assertEqual(stats["requests"][0]["role"], "reader")
 
 
 class MonitorLegacyCompatibilityTest(unittest.TestCase):
