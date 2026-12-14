@@ -494,6 +494,84 @@ class NvidiaPayloadTest(unittest.TestCase):
                 os.environ["LESSON_MODEL"] = previous
 
 
+def _external_memory_dir(root: Path) -> Path:
+    """Копия structured_memory со счётчиком вызовов validate_lesson."""
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    source = (SCRIPTS / "structured_memory.py").read_text(encoding="utf-8")
+    wrapper = source + '''
+
+EXTERNAL_CALLS = []
+_original_validate_lesson = validate_lesson
+
+
+def validate_lesson(data, strict=True):
+    EXTERNAL_CALLS.append(1)
+    _log = Path(__file__).resolve().parent.parent / "external-calls.log"
+    with _log.open("a", encoding="utf-8") as _fh:
+        _fh.write("1\\n")
+    return _original_validate_lesson(data, strict=strict)
+'''
+    (scripts / "structured_memory.py").write_text(wrapper, encoding="utf-8")
+    return scripts
+
+
+class ExternalStructuredMemoryTest(unittest.TestCase):
+    """Repoint на fah-shell: схема валидации может браться из явного каталога."""
+
+    def test_load_default_returns_work_copy(self) -> None:
+        self.assertIs(
+            extractor.load_structured_memory(), extractor.structured_memory
+        )
+
+    def test_load_missing_dir_is_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "no-such-dir"
+            with self.assertRaises(extractor.ExtractError):
+                extractor.load_structured_memory(missing)
+
+    def test_validate_lesson_uses_explicit_memory_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            loaded = extractor.load_structured_memory(_external_memory_dir(Path(tmp)))
+            lesson, error = extractor.validate_lesson(
+                valid_lesson(), run_id=RUN_ID, issue=ISSUE, target=TARGET, memory=loaded
+            )
+            self.assertIsNone(error)
+            self.assertEqual(loaded.EXTERNAL_CALLS, [1])
+            bad, bad_error = extractor.validate_lesson(
+                valid_lesson(action="https://example.invalid/x"),
+                run_id=RUN_ID, issue=ISSUE, target=TARGET, memory=loaded,
+            )
+            self.assertIsNone(bad)
+            self.assertTrue(bad_error)
+
+    def test_extract_lesson_validates_with_external_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            ext_dir = _external_memory_dir(root / "fah-shell")
+            draft = root / "draft.json"
+            stub = NIMStub(json.dumps({"lessons": [valid_lesson()]}))
+            original_post = extractor.post_json
+            extractor.post_json = stub
+            try:
+                extractor.extract_lesson(
+                    run_id=RUN_ID,
+                    artifact_dir=artifact,
+                    out_path=draft,
+                    quarantine_dir=root / "quarantine",
+                    api_key="test-key",
+                    structured_memory_dir=ext_dir,
+                )
+            finally:
+                extractor.post_json = original_post
+            self.assertTrue(draft.exists())
+            calls = (root / "fah-shell" / "external-calls.log").read_text(
+                encoding="utf-8"
+            )
+            self.assertEqual(calls, "1\n")
+
+
 if __name__ == "__main__":
     unittest.main()
 
