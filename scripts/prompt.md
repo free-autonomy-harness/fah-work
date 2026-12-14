@@ -110,7 +110,7 @@ Harness сам запускает обязательный read-only **explore**
   "timeout_seconds": null,
   "route_id": "<HARNESS_ROUTE_ID>",
   "deadline_epoch": "<HARNESS_ROUTE_DEADLINE>",
-  "role": "docs|simple|code|review"
+  "role": "coder|reader|reviewer"
 }
 ```
    Поле `"role"` необязательно: пустое или отсутствующее значение — старая

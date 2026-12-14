@@ -126,7 +126,7 @@ specific model instead of the shared chain. Only these tags are valid:
   "timeout_seconds": null,
   "route_id": "<HARNESS_ROUTE_ID>",
   "deadline_epoch": "<HARNESS_ROUTE_DEADLINE>",
-  "role": "docs|simple|code|review"
+  "role": "coder|reader|reviewer"
 }
 ```
    The `"role"` field is optional: an empty or missing value means the shared
