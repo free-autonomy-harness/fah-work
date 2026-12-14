@@ -109,10 +109,12 @@ def legacy_issue(
     state: str = "open",
     completed: bool = False,
     body: str = "legacy body",
+    extra_labels: list[str] | None = None,
 ) -> dict:
     labels = [f"target:{alias}"] if alias else []
     if completed:
         labels.append("harness:done")
+    labels.extend(extra_labels or [])
     return {
         "id": 8000 + number,
         "number": number,
@@ -565,6 +567,162 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             parent_repo="o/core",
         )
         self.assertEqual([record.issue for record in view.unresolved], [22])
+
+    def test_legacy_parent_umbrella_without_parent_marker_is_not_a_request(self) -> None:
+        # Real shape: harness-core#25 carries target:fain and no parent
+        # marker, so legacy scope used to adopt the umbrella itself as an
+        # unresolved request and let its title/details suppress real tasks.
+        parent = legacy_issue(
+            25,
+            "[fain] Проект fain: создать репозиторий и ключи",
+            alias="fain",
+            body="## Что сделать\n\nСоздать репозиторий и настроить ключи\n\n## Done when\n\n- [ ] done",
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                parent, alias="fain", parent_issue=25, parent_repo="o/core", repo="o/core"
+            )
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                parent, alias="fain", parent_issue=25, parent_repo="o/core"
+            )
+        )
+        view = tur.reconcile_request_ledger(
+            [parent], repo="o/core", alias="fain", parent_issue=25, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual(view.comparable, [])
+        candidate = tur.request_identity(
+            {
+                "title": "[fain] Проект fain: создать репозиторий и ключи",
+                "details": "Создать репозиторий и настроить ключи",
+            },
+            alias="fain",
+            title="[fain] Проект fain: создать репозиторий и ключи",
+        )
+        self.assertIsNone(tur.find_duplicate_request(candidate, view.comparable))
+
+    def test_legacy_harness_project_umbrella_is_not_a_request(self) -> None:
+        umbrella = legacy_issue(
+            26,
+            "[fain] Проект fain: создать репозиторий и ключи",
+            alias="fain",
+            body="## Что сделать\n\nСоздать репозиторий и настроить ключи",
+            extra_labels=["harness:project"],
+        )
+        closed_umbrella = legacy_issue(
+            27,
+            "[fain] Закрытый проектный зонтик",
+            alias="fain",
+            state="closed",
+            completed=True,
+            extra_labels=["harness:project"],
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                umbrella, alias="fain", parent_issue=25, parent_repo="o/core", repo="o/core"
+            )
+        )
+        capitalized = legacy_issue(28, "[fain] Umbrella", alias="fain")
+        capitalized["labels"] = [{"name": "target:fain"}, {"name": "Harness:Project"}]
+        self.assertFalse(
+            tur.legacy_in_scope(
+                capitalized, alias="fain", parent_issue=25, parent_repo="o/core", repo="o/core"
+            )
+        )
+        view = tur.reconcile_request_ledger(
+            [umbrella, closed_umbrella],
+            repo="o/core",
+            alias="fain",
+            parent_issue=25,
+            parent_repo="o/core",
+        )
+        # A project card is not a request, not even a completed witness.
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual(view.comparable, [])
+        candidate = tur.request_identity(
+            {
+                "title": "[fain] Проект fain: создать репозиторий и ключи",
+                "details": "Создать репозиторий и настроить ключи",
+            },
+            alias="fain",
+            title="[fain] Проект fain: создать репозиторий и ключи",
+        )
+        self.assertIsNone(tur.find_duplicate_request(candidate, view.comparable))
+
+    def test_parent_exclusion_preserves_child_and_completed_64_witness(self) -> None:
+        parent = legacy_issue(
+            25,
+            "[fain] Проект fain: создать репозиторий и ключи",
+            alias="fain",
+            body="## Что сделать\n\nСоздать репозиторий и настроить ключи",
+        )
+        child = legacy_issue(
+            70,
+            "[fain] Настоящий дочерний запрос",
+            alias="fain",
+            body="Родитель: o/core#25\n\n## Что сделать\n\nchild details",
+        )
+        witness_64 = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            alias="fain",
+            state="closed",
+            completed=True,
+        )
+        view = tur.reconcile_request_ledger(
+            [parent, child, witness_64],
+            repo="o/core",
+            alias="fain",
+            parent_issue=25,
+            parent_repo="o/core",
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [70])
+        self.assertEqual([record.issue for record in view.comparable], [70, 64])
+        self.assertTrue(view.comparable[1].completed)
+
+        # Regression #64/#236: the completed witness still matches by key.
+        candidate_236 = tur.request_identity(
+            {
+                "key": "fain.create_repository",
+                "title": "Реализовать кнопку «Создать репозиторий» на карточке ишью",
+                "details": "Добавить действие на карточке issue",
+            },
+            alias="fain",
+            title="[fain] Реализовать кнопку «Создать репозиторий» на карточке ишью",
+        )
+        duplicate = tur.find_duplicate_request(candidate_236, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 64)
+        self.assertEqual(duplicate[1], "legacy_key")
+
+        # A candidate shaped like the umbrella resolves to #64 by key,
+        # never to the excluded parent #25 by title/details.
+        parent_candidate = tur.request_identity(
+            {
+                "title": "[fain] Проект fain: создать репозиторий и ключи",
+                "details": "Создать репозиторий и настроить ключи",
+            },
+            alias="fain",
+            title="[fain] Проект fain: создать репозиторий и ключи",
+        )
+        duplicate = tur.find_duplicate_request(parent_candidate, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 64)
+        self.assertEqual(duplicate[1], "legacy_key")
+
+    def test_legacy_same_number_in_other_repo_is_not_the_parent(self) -> None:
+        issue = legacy_issue(25, "[fain] Реальный запрос в другом репо", alias="fain")
+        self.assertTrue(
+            tur.legacy_in_scope(
+                issue, alias="fain", parent_issue=25, parent_repo="o/other", repo="o/core"
+            )
+        )
+        view = tur.reconcile_request_ledger(
+            [issue], repo="o/core", alias="fain", parent_issue=25, parent_repo="o/other"
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [25])
 
     def test_explicit_canonical_key_is_not_rewritten_by_title_semantics(self) -> None:
         identity = tur.request_identity(
