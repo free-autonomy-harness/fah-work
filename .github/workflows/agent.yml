@@ -298,8 +298,11 @@ jobs:
       # Сканируем только патч агента относительно base, а не весь workspace:
       # целостный скан падал на предсуществующих тест-фикстурах
       # (generic-api-key и т.п.), которые агент не трогал. Логика — в
-      # scripts/gitleaks_scan.py; JSON-отчёт всегда лежит в out/gitleaks.json
-      # и уезжает артефактом harness-output (шаг ниже — if: always()).
+      # scripts/gitleaks_scan.py репозитория; в рантайме репозиторий лежит
+      # в work/ (Checkout work выше: path: work), поэтому вызов — именно
+      # work/scripts/gitleaks_scan.py, как у остальных шагов. JSON-отчёт
+      # всегда лежит в out/gitleaks.json и уезжает артефактом
+      # harness-output (шаг ниже — if: always()).
       - name: Gitleaks scan agent patch
         if: always()
         run: |

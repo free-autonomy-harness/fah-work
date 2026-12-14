@@ -141,7 +141,16 @@ class WorkflowWiringTest(unittest.TestCase):
     def test_scan_step_runs_helper_on_patch_not_workspace(self) -> None:
         scan = self.step("Gitleaks scan agent patch")
         run = scan["run"]
-        self.assertIn("gitleaks_scan.py", run)
+        # Точный путь: Checkout work кладёт репозиторий в work/, поэтому
+        # в рантайме скрипт виден как work/scripts/gitleaks_scan.py
+        # (в репозитории файл — scripts/gitleaks_scan.py, как у остальных
+        # шагов: fetch_issue, run_agent и т.д.).
+        self.assertEqual(self.step("Checkout work")["with"]["path"], "work")
+        self.assertTrue(HELPER.is_file())
+        self.assertEqual(
+            HELPER.relative_to(ROOT), Path("scripts/gitleaks_scan.py"))
+        self.assertIn("python3 work/scripts/gitleaks_scan.py", run)
+        self.assertNotIn("python3 scripts/gitleaks_scan.py", run)
         self.assertIn("--out-dir out", run)
         self.assertIn("--workspace workspace", run)
         # Старого полного скана workspace быть не должно.
