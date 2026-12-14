@@ -1,0 +1,179 @@
+name: work / provider-smoke
+
+# Auth-only smoke внешних freellmapi-провайдеров (issue #232).
+# Проверяется ТОЛЬКО что секрет принимается провайдером:
+#   - безопасные GET (models/usage) или POST с ПУСТЫМ телом {};
+#   - без chat/generation и платных операций, один вызов на провайдера
+#     (z.ai: максимум два — domestic open.bigmodel.cn, затем global api.z.ai
+#     только при domestic 401/403);
+#   - отсутствующий секрет — fail-closed (job падает, не skip).
+# URL/методы зашиты в scripts/provider_smoke.py (allowlist), из input
+# выбирается только имя провайдера.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: >-
+          matrix — отдельная job на провайдера (fail-fast off);
+          all — один прогон по выбранному набору.
+        type: choice
+        options:
+          - matrix
+          - all
+        default: matrix
+      providers:
+        description: "CSV-подмножество из allowlist (пусто = все пятнадцать)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      list: ${{ steps.plan.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - id: plan
+        env:
+          PROVIDERS: ${{ inputs.providers }}
+        run: |
+          set -euo pipefail
+          # Literal allowlist, exact match по строке (не regex) — как в
+          # check-models.yml; плюс charset-гард: только [a-z0-9_].
+          ALL='["anyapi","cheapllm","kiwi","tokenreply","tavily","exa","cohere","groq","mistral","zai","firecrawl","opencode","agnes","routeway","bazaarlink"]'
+          if [ -z "${PROVIDERS//[[:space:]]/}" ]; then
+            echo "matrix=$ALL" >> "$GITHUB_OUTPUT"
+            echo "list=anyapi,cheapllm,kiwi,tokenreply,tavily,exa,cohere,groq,mistral,zai,firecrawl,opencode,agnes,routeway,bazaarlink" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          items=""
+          list=""
+          seen=""
+          IFS=',' read -r -a parts <<< "$PROVIDERS"
+          for raw in "${parts[@]}"; do
+            # Обрезаем только края: внутренние пробелы отвергнет charset-гард.
+            name="${raw#"${raw%%[![:space:]]*}"}"
+            name="${name%"${name##*[![:space:]]}"}"
+            [ -z "$name" ] && continue
+            case "$name" in
+              *[!a-z0-9_]*) echo "invalid provider name: $name" >&2; exit 1;;
+            esac
+            case "$seen" in *"|$name|"*) continue;; esac
+            case "$ALL" in
+              *"\"$name\""*) ;;
+              *) echo "unknown provider: $name" >&2; exit 1;;
+            esac
+            seen="$seen|$name|"
+            items="$items,\"$name\""
+            list="${list:+$list,}$name"
+          done
+          if [ -z "$items" ]; then
+            echo "no valid providers in input: $PROVIDERS" >&2
+            exit 1
+          fi
+          echo "matrix=[${items#,}]" >> "$GITHUB_OUTPUT"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  smoke-matrix:
+    if: inputs.mode == 'matrix'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Auth smoke (${{ matrix.provider }})
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
+          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
+          KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
+          TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
+          TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}
+          EXA_API_KEY_1: ${{ secrets.EXA_API_KEY_1 }}
+          COHERE_API_KEY_1: ${{ secrets.COHERE_API_KEY_1 }}
+          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
+          MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
+          ZAI_API_KEY_1: ${{ secrets.ZAI_API_KEY_1 }}
+          FIRECRAWL_API_KEY_1: ${{ secrets.FIRECRAWL_API_KEY_1 }}
+          OPENCODE_API_KEY_1: ${{ secrets.OPENCODE_API_KEY_1 }}
+          AGNES_API_KEY_1: ${{ secrets.AGNES_API_KEY_1 }}
+          ROUTEWAY_API_KEY_1: ${{ secrets.ROUTEWAY_API_KEY_1 }}
+          BAZAARLINK_API_KEY_1: ${{ secrets.BAZAARLINK_API_KEY_1 }}
+        run: |
+          set +e
+          python3 scripts/provider_smoke.py --provider "$PROVIDER" --json-out "result-$PROVIDER.json"
+          rc=$?
+          set -e
+          cat "result-$PROVIDER.json"
+          exit $rc
+      - name: Upload sanitized result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-smoke-${{ matrix.provider }}
+          path: result-${{ matrix.provider }}.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  smoke-all:
+    if: inputs.mode == 'all'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Auth smoke (all)
+        env:
+          PROVIDERS: ${{ needs.plan.outputs.list }}
+          ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
+          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
+          KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
+          TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
+          TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}
+          EXA_API_KEY_1: ${{ secrets.EXA_API_KEY_1 }}
+          COHERE_API_KEY_1: ${{ secrets.COHERE_API_KEY_1 }}
+          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
+          MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
+          ZAI_API_KEY_1: ${{ secrets.ZAI_API_KEY_1 }}
+          FIRECRAWL_API_KEY_1: ${{ secrets.FIRECRAWL_API_KEY_1 }}
+          OPENCODE_API_KEY_1: ${{ secrets.OPENCODE_API_KEY_1 }}
+          AGNES_API_KEY_1: ${{ secrets.AGNES_API_KEY_1 }}
+          ROUTEWAY_API_KEY_1: ${{ secrets.ROUTEWAY_API_KEY_1 }}
+          BAZAARLINK_API_KEY_1: ${{ secrets.BAZAARLINK_API_KEY_1 }}
+        run: |
+          set +e
+          python3 scripts/provider_smoke.py --provider "$PROVIDERS" --json-out result-all.json
+          rc=$?
+          set -e
+          cat result-all.json
+          exit $rc
+      - name: Upload sanitized result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-smoke-all
+          path: result-all.json
+          if-no-files-found: warn
+          retention-days: 7
