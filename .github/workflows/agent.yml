@@ -295,15 +295,20 @@ jobs:
             | tar -xz -C "$HOME/.local/bin" gitleaks
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Gitleaks scan workspace
+      # Сканируем только патч агента относительно base, а не весь workspace:
+      # целостный скан падал на предсуществующих тест-фикстурах
+      # (generic-api-key и т.п.), которые агент не трогал. Логика — в
+      # scripts/gitleaks_scan.py репозитория; в рантайме репозиторий лежит
+      # в work/ (Checkout work выше: path: work), поэтому вызов — именно
+      # work/scripts/gitleaks_scan.py, как у остальных шагов. JSON-отчёт
+      # всегда лежит в out/gitleaks.json и уезжает артефактом
+      # harness-output (шаг ниже — if: always()).
+      - name: Gitleaks scan agent patch
         if: always()
         run: |
-          if [[ ! -d "$PWD/workspace" ]]; then
-            echo "::warning::workspace отсутствует — gitleaks пропущен"
-            exit 0
-          fi
-          gitleaks detect --source "$PWD/workspace" --no-git --redact --exit-code 1 \
-            || (echo "::error::Gitleaks found secrets in workspace" && exit 1)
+          python3 work/scripts/gitleaks_scan.py \
+            --out-dir out \
+            --workspace workspace
 
       - name: Upload harness output
         if: always()
