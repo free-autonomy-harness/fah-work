@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -181,7 +182,7 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             tur.RequestIdentity(
                 key="console.two",
                 title="different title",
-                title_sha256=tur.fingerprint("different title"),
+                title_sha256=tur._ledger_fingerprint("different title"),
                 details_sha256=identity.details_sha256,
             )
         )
@@ -713,6 +714,487 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIs(concurrency["cancel-in-progress"], False)
         self.assertIn("out/", text)
         self.assertIn("test-user-ledger.json", text)
+
+
+class SemanticDedupTest(unittest.TestCase):
+    """U1-U21: pure semantic ledger (phase 0) plus config/log helpers."""
+
+    def _witness(
+        self,
+        title: str,
+        details: str = "",
+        body: str = "",
+        *,
+        issue: int = 1,
+        closure: str = tur.CLOSURE_COMPLETED,
+        state: str = "closed",
+        alias: str = "",
+        repo: str = "o/core",
+    ) -> tur.Witness:
+        return tur.Witness(
+            fingerprint=tur.fingerprint(title, details, body, alias=alias),
+            repo=repo,
+            issue=issue,
+            state=state,
+            closure=closure,
+        )
+
+    # U1: RU/EN normalization, ё→е and NFKC fold to the same tokens.
+    def test_U01_normalize_ru_en_yo_and_nfkc(self) -> None:
+        self.assertEqual(
+            tur.normalize_text("Ёлка ＴＥＳＴ"), tur.normalize_text("елка test")
+        )
+        self.assertEqual(
+            tur.normalize_text("Добавить кнопку на страницу"),
+            tur.normalize_text("Add button to the page"),
+        )
+        self.assertEqual(
+            tur.normalize_text("Add button to the page"), "create button page"
+        )
+
+    # U2: HTML comments, URLs, issue refs are noise; stop words are dropped.
+    def test_U02_noise_and_stop_words(self) -> None:
+        text = (
+            'Fix <!-- harness-test-user-request v1 {"key": "x"} --> '
+            "https://github.com/o/r/issues/12 issue #12 and o/r#9"
+        )
+        self.assertEqual(tur.normalize_text(text), "fix issue")
+        self.assertEqual(tur.normalize_text("the button and the page"), "button page")
+
+    # U3: content_tokens are sets; the light stemmer folds RU/EN forms.
+    def test_U03_content_tokens_and_stemmer(self) -> None:
+        self.assertEqual(
+            tur.content_tokens("Создать репозиторий через OAuth"),
+            frozenset({"create", "repo", "oauth"}),
+        )
+        self.assertEqual(tur.content_tokens("тесты"), tur.content_tokens("тест"))
+        self.assertEqual(tur.content_tokens("testing"), tur.content_tokens("test"))
+        self.assertEqual(tur.content_tokens("buttons"), tur.content_tokens("button"))
+
+    # U4: area markers are recognized identically in Russian and English.
+    def test_U04_areas_ru_en(self) -> None:
+        cases = (
+            ("Вход через OAuth", "Login with OAuth", ("oauth-login",)),
+            (
+                "Обновить requirements.txt",
+                "Update the dependency lockfile",
+                ("deps-lockfile",),
+            ),
+            (
+                "Настройки конфигурации",
+                "Settings configuration",
+                ("settings-ui",),
+            ),
+            ("Сборка и деплой", "Build and deploy", ("build-deploy",)),
+            ("API сервер", "API backend server", ("api-backend",)),
+            ("Кнопка на странице", "Button on the page", ("ui-layout",)),
+            ("Прогнать тесты в CI", "Run tests in CI", ("tests-ci",)),
+            (
+                "Обновить README документацию",
+                "Update README documentation",
+                ("docs",),
+            ),
+        )
+        for ru, en, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertEqual(tur.extract_areas(ru), expected)
+                self.assertEqual(tur.extract_areas(en), expected)
+
+    # U5: file paths are extracted, normalized, sorted; URLs are ignored.
+    def test_U05_extract_files(self) -> None:
+        text = (
+            "Править `scripts/test_user.py` и tests/test_x.py; "
+            "см. https://example.com/remote/url.py"
+        )
+        self.assertEqual(
+            tur.extract_files(text),
+            (
+                "scripts/test_user.py",
+                "test_user.py",
+                "test_x.py",
+                "tests/test_x.py",
+            ),
+        )
+
+    # U6: dependency names come from requirements, JSON and TOML lines.
+    def test_U06_extract_deps(self) -> None:
+        text = 'requests==2.31.0\n"lodash": "^4.17.21"\nflask = "3.0.1"\nrequests>=2.0'
+        self.assertEqual(tur.extract_deps(text), ("flask", "lodash", "requests"))
+
+    # U7: dotted versions only; issue refs and phase names are not versions.
+    def test_U07_extract_versions(self) -> None:
+        text = "Обновить до v1.2.3, старое 2.0, issue #123, P6.2"
+        self.assertEqual(tur.extract_versions(text), ("1.2.3", "2.0"))
+
+    # U8: fingerprint is RU/EN equivalent on the semantic parts, normalizes
+    # parent and never mutates its input.
+    def test_U08_fingerprint_equivalence_and_parent(self) -> None:
+        parent = ["o/core", 48]
+        ru = tur.fingerprint(
+            "Добавить кнопку на страницу",
+            "кнопка на странице настроек",
+            alias="console",
+            parent=parent,
+        )
+        en = tur.fingerprint(
+            "Add button to the page",
+            "button on the settings page",
+            alias="console",
+            parent="o/core#48",
+        )
+        self.assertEqual(parent, ["o/core", 48])
+        self.assertEqual(ru.title, en.title)
+        self.assertEqual(ru.title_tokens, en.title_tokens)
+        self.assertEqual(ru.details_tokens, en.details_tokens)
+        self.assertEqual(ru.areas, en.areas)
+        self.assertEqual(ru.alias, en.alias)
+        self.assertEqual(ru.parent, en.parent)
+        self.assertEqual(ru.parent, "o/core#48")
+        self.assertEqual(ru.parent_issue, 48)
+        self.assertEqual(ru.parent_repo, "o/core")
+
+    # U9: determinism and bounded work on a very large body.
+    def test_U09_determinism_and_large_body(self) -> None:
+        body = "scripts/big.py " + ("word " * 50_000) + ("tail " * 50_000)
+        first = tur.fingerprint("Big body", "", body)
+        second = tur.fingerprint("Big body", "", body)
+        self.assertEqual(first, second)
+        self.assertIn("scripts/big.py", first.files)
+        self.assertLessEqual(len(first.body_tokens), tur.MAX_TOKENS)
+        self.assertLessEqual(len(first.tokens), tur.MAX_TOKENS)
+        witness = self._witness("Big body", "", body)
+        self.assertEqual(
+            tur.decide(first, [witness]), tur.decide(first, [witness])
+        )
+
+    # U10: every strong completion marker classifies as completed.
+    def test_U10_closure_completed_markers(self) -> None:
+        cases = (
+            {"state": "closed", "labels": [{"name": "harness:done"}]},
+            {"state": "closed", "labels": ["harness:done"]},
+            {"state": "closed", "body": "## Harness: готово"},
+            {
+                "state": "closed",
+                "pull_request": {"merged_at": "2026-12-01T00:00:00Z"},
+            },
+            {"state": "closed", "body": "merge ok"},
+            {"state": "closed", "body": "Merged PR #12"},
+            {"state": "closed", "body": "PR #12 merged"},
+        )
+        for index, case in enumerate(cases):
+            with self.subTest(case=index):
+                self.assertEqual(
+                    tur.classify_closure(case), tur.CLOSURE_COMPLETED
+                )
+
+    # U11: not_planned is recognized, but completed has precedence.
+    def test_U11_closure_not_planned_and_precedence(self) -> None:
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "state_reason": "not_planned"}
+            ),
+            tur.CLOSURE_NOT_PLANNED,
+        )
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "labels": ["wontfix"]}),
+            tur.CLOSURE_NOT_PLANNED,
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {
+                    "state": "closed",
+                    "state_reason": "not_planned",
+                    "labels": ["harness:done"],
+                }
+            ),
+            tur.CLOSURE_COMPLETED,
+        )
+
+    # U12: bare state_reason=completed is weak; duplicates inherit the
+    # canonical issue class.
+    def test_U12_closure_weak_and_duplicate_canonical(self) -> None:
+        classify = tur.classify_closure
+        self.assertEqual(
+            classify({"state": "closed", "state_reason": "completed"}),
+            tur.CLOSURE_WEAK_COMPLETED,
+        )
+        self.assertEqual(
+            classify(
+                {
+                    "state": "closed",
+                    "state_reason": "completed",
+                    "body": "not planned",
+                }
+            ),
+            tur.CLOSURE_NOT_PLANNED,
+        )
+        duplicate = {"number": 20, "state": "closed", "body": "Duplicate of #5"}
+        self.assertEqual(tur.duplicate_canonical(duplicate), 5)
+        self.assertEqual(classify(duplicate), tur.CLOSURE_UNKNOWN)
+        self.assertEqual(
+            classify(
+                duplicate,
+                canonical={
+                    "number": 5,
+                    "state": "closed",
+                    "labels": ["harness:done"],
+                },
+            ),
+            tur.CLOSURE_COMPLETED,
+        )
+        self.assertEqual(
+            classify(
+                duplicate,
+                canonical={
+                    "number": 5,
+                    "state": "closed",
+                    "state_reason": "not_planned",
+                },
+            ),
+            tur.CLOSURE_NOT_PLANNED,
+        )
+        self.assertEqual(
+            classify(
+                duplicate,
+                canonical={
+                    "number": 5,
+                    "state": "closed",
+                    "state_reason": "completed",
+                },
+            ),
+            tur.CLOSURE_WEAK_COMPLETED,
+        )
+
+    # U13: open and unexplained closed issues are unknown.
+    def test_U13_closure_unknown(self) -> None:
+        self.assertEqual(
+            tur.classify_closure({"state": "open", "body": "Harness: готово"}),
+            tur.CLOSURE_UNKNOWN,
+        )
+        self.assertEqual(
+            tur.classify_closure({"state": "closed"}), tur.CLOSURE_UNKNOWN
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "state_reason": "reopened"}
+            ),
+            tur.CLOSURE_UNKNOWN,
+        )
+
+    # U14: with areas the areas/title weights are .40/.25.
+    def test_U14_score_weights_with_areas(self) -> None:
+        base = tur.fingerprint("alpha")
+        candidate = replace(base, areas=("oauth-login",))
+        witness = replace(candidate, title_tokens=frozenset({"beta"}))
+        result = tur.score(candidate, witness)
+        self.assertTrue(result.area_weighted)
+        self.assertEqual(result.components, 2)
+        self.assertEqual(result.areas, 1.0)
+        self.assertEqual(result.title, 0.0)
+        self.assertEqual(result.total, round(0.40 / 0.65, 6))
+
+    # U15: without areas the weights start .45/.25; missing signals are
+    # dropped and the rest renormalized.
+    def test_U15_score_weights_without_areas_and_renormalization(self) -> None:
+        candidate = tur.fingerprint("alpha beta", "gamma")
+        witness = replace(candidate, details_tokens=frozenset({"delta"}))
+        result = tur.score(candidate, witness)
+        self.assertFalse(result.area_weighted)
+        self.assertEqual(result.total, round(0.45 / 0.70, 6))
+        empty = tur.fingerprint("")
+        self.assertEqual(tur.score(empty, empty).total, 0.0)
+        self.assertEqual(tur.score(empty, empty).components, 0)
+        only_files = replace(empty, files=("scripts/a.py",))
+        self.assertEqual(tur.score(only_files, only_files).total, 1.0)
+        self.assertEqual(tur.score(only_files, only_files).components, 1)
+
+    # U16: another project or disjoint areas vetoes an otherwise exact match.
+    def test_U16_veto_project_and_areas(self) -> None:
+        candidate = tur.fingerprint("Update the thing", alias="console")
+        witness = self._witness("Update the thing", alias="fain")
+        decision = tur.decide(candidate, [witness])
+        self.assertEqual(decision.action, "create")
+        self.assertEqual(decision.reason, "veto")
+        self.assertEqual(decision.veto, "project")
+        candidate = tur.fingerprint("Update the thing", "OAuth login")
+        witness = self._witness("Update the thing", "README documentation")
+        self.assertEqual(tur.decide(candidate, [witness]).veto, "areas")
+
+    # U17: disjoint files or dependencies veto too.
+    def test_U17_veto_files_and_deps(self) -> None:
+        candidate = tur.fingerprint("Update the thing", "Править scripts/a.py")
+        witness = self._witness("Update the thing", "Править scripts/b.py")
+        self.assertEqual(tur.decide(candidate, [witness]).veto, "files")
+        candidate = tur.fingerprint("Update the thing", "requests==2.0")
+        witness = self._witness("Update the thing", "flask==3.0")
+        self.assertEqual(tur.decide(candidate, [witness]).veto, "deps")
+
+    # U18: a newer requested version and a regression against completed work
+    # both veto.
+    def test_U18_veto_version_and_regression(self) -> None:
+        candidate = tur.fingerprint("Update the thing", "upgrade to 2.0.0")
+        witness = self._witness("Update the thing", "release 1.0.0")
+        self.assertEqual(tur.decide(candidate, [witness]).veto, "version")
+        candidate = tur.fingerprint("Кнопка не работает после релиза")
+        witness = self._witness("Update the thing")
+        decision = tur.decide(candidate, [witness])
+        self.assertEqual(decision.veto, "regression")
+        self.assertEqual(decision.action, "create")
+
+    # U19: per-closure thresholds from 0.78 and the >= boundary.
+    def test_U19_thresholds_and_boundary(self) -> None:
+        candidate = tur.fingerprint("alpha beta")
+        open_witness = self._witness(
+            "alpha beta gamma",
+            issue=1,
+            closure=tur.CLOSURE_UNKNOWN,
+            state="open",
+        )
+        self.assertEqual(
+            tur.score(candidate, open_witness).total, round(2 / 3, 6)
+        )
+        config = tur.DedupConfig(threshold=0.70)
+        self.assertTrue(tur.decide(candidate, [open_witness], config).suppressed)
+        for closure in (
+            tur.CLOSURE_COMPLETED,
+            tur.CLOSURE_WEAK_COMPLETED,
+            tur.CLOSURE_UNKNOWN,
+        ):
+            witness = replace(open_witness, state="closed", closure=closure)
+            self.assertEqual(
+                tur.decide(candidate, [witness], config).action,
+                "create",
+                closure,
+            )
+        not_planned = replace(
+            open_witness, state="closed", closure=tur.CLOSURE_NOT_PLANNED
+        )
+        self.assertEqual(
+            tur.decide(candidate, [not_planned], config).action, "create"
+        )
+        low = tur.DedupConfig(threshold=0.40)
+        for closure in (
+            tur.CLOSURE_COMPLETED,
+            tur.CLOSURE_WEAK_COMPLETED,
+            tur.CLOSURE_UNKNOWN,
+        ):
+            witness = replace(open_witness, state="closed", closure=closure)
+            self.assertTrue(
+                tur.decide(candidate, [witness], low).suppressed, closure
+            )
+        boundary = tur.DedupConfig(threshold=0.726667)
+        self.assertTrue(
+            tur.decide(candidate, [open_witness], boundary).suppressed
+        )
+        above = tur.DedupConfig(threshold=0.7267)
+        self.assertEqual(
+            tur.decide(candidate, [open_witness], above).action, "create"
+        )
+
+    # U20: two closed classes within the margin are ambiguous → create.
+    def test_U20_margin_between_closed_classes(self) -> None:
+        candidate = tur.fingerprint("alpha beta gamma")
+        completed = self._witness("alpha beta", issue=1)
+        ambiguous = self._witness(
+            "alpha beta gamma epsilon zeta",
+            issue=2,
+            closure=tur.CLOSURE_UNKNOWN,
+        )
+        config = tur.DedupConfig(threshold=0.40)
+        decision = tur.decide(candidate, [completed, ambiguous], config)
+        self.assertEqual(decision.action, "create")
+        self.assertEqual(decision.reason, "margin")
+        self.assertLess(decision.margin, tur.DEDUP_MARGIN)
+        clear = self._witness(
+            "alpha beta gamma delta",
+            issue=3,
+            closure=tur.CLOSURE_UNKNOWN,
+        )
+        decision = tur.decide(candidate, [completed, clear], config)
+        self.assertEqual(decision.action, "suppress")
+        self.assertGreaterEqual(decision.margin, tur.DEDUP_MARGIN)
+
+    # U21: exact title bypasses the threshold but not veto/not_planned; the
+    # parent issue and the issue itself are vetoed, another parent is not.
+    def test_U21_exact_title_not_planned_parent_and_self(self) -> None:
+        candidate = tur.fingerprint("alpha beta", "one")
+        witness = self._witness("alpha beta", "two")
+        config = tur.DedupConfig(threshold=1.0)
+        decision = tur.decide(candidate, [witness], config)
+        self.assertTrue(decision.suppressed)
+        self.assertEqual(decision.reason, "exact-title")
+        self.assertTrue(decision.exact_title)
+        self.assertEqual(decision.threshold, 1.0)
+        self.assertLess(decision.score, decision.threshold)
+        other = self._witness("alpha beta gamma", "two")
+        self.assertEqual(tur.decide(candidate, [other], config).action, "create")
+        not_planned = replace(witness, closure=tur.CLOSURE_NOT_PLANNED)
+        self.assertEqual(
+            tur.decide(candidate, [not_planned], config).action, "create"
+        )
+        parented = tur.fingerprint("alpha beta", "one", parent=("o/core", 7))
+        parent_witness = self._witness("alpha beta", "two", issue=7)
+        self.assertEqual(
+            tur.decide(parented, [parent_witness], config).veto, "parent"
+        )
+        self.assertEqual(
+            tur.decide(parented, [parent_witness], config, issue=7).veto,
+            "self",
+        )
+        elsewhere = tur.fingerprint("alpha beta", "one", parent=("other/repo", 7))
+        self.assertTrue(
+            tur.decide(elsewhere, [parent_witness], config).suppressed
+        )
+
+    # U22: DedupConfig.from_env parses valid values, warns on garbage and
+    # never mutates its mapping.
+    def test_U22_dedup_config_from_env(self) -> None:
+        warnings: list[str] = []
+        config = tur.DedupConfig.from_env({}, warn=warnings.append)
+        self.assertEqual(
+            (config.mode, config.threshold, config.lookback_days),
+            ("shadow", 0.78, 90),
+        )
+        self.assertEqual(warnings, [])
+        env = {
+            tur.ENV_DEDUP_MODE: "enforce",
+            tur.ENV_DEDUP_THRESHOLD: "0.9",
+            tur.ENV_DEDUP_LOOKBACK_DAYS: "30",
+        }
+        snapshot = dict(env)
+        config = tur.DedupConfig.from_env(env, warn=warnings.append)
+        self.assertEqual(
+            (config.mode, config.threshold, config.lookback_days),
+            ("enforce", 0.9, 30),
+        )
+        self.assertEqual(env, snapshot)
+        self.assertEqual(warnings, [])
+        bad = {
+            tur.ENV_DEDUP_MODE: "bogus",
+            tur.ENV_DEDUP_THRESHOLD: "nan",
+            tur.ENV_DEDUP_LOOKBACK_DAYS: "0",
+        }
+        config = tur.DedupConfig.from_env(bad, warn=warnings.append)
+        self.assertEqual(
+            (config.mode, config.threshold, config.lookback_days),
+            ("shadow", 0.78, 90),
+        )
+        self.assertEqual(len(warnings), 3)
+
+    # U23: the decision log is compact, deterministic and leaks no details.
+    def test_U23_render_decision_log(self) -> None:
+        candidate = tur.fingerprint("alpha beta", "very secret details")
+        witness = self._witness("alpha beta", "other")
+        suppressed = tur.decide(candidate, [witness])
+        created = tur.decide(candidate, [])
+        text = tur.render_decision_log([suppressed, created])
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("action=suppress", lines[0])
+        self.assertIn("action=create", lines[1])
+        self.assertNotIn("secret", text)
+        self.assertEqual(tur.render_decision_log(suppressed), lines[0])
+        self.assertEqual(text, tur.render_decision_log([suppressed, created]))
 
 
 if __name__ == "__main__":
