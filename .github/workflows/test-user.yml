@@ -11,10 +11,10 @@ on:
         required: true
         type: string
       issue_repo:
-        description: "owner/harness-core (где живёт ишью проекта)"
+        description: "owner/fah-core (где живёт ишью проекта)"
         required: true
         type: string
-        default: free-autonomy-harness/harness-core
+        default: free-autonomy-harness/fah-core
       issue:
         description: "Номер изначального ишью проекта"
         required: true

@@ -31,7 +31,7 @@ jobs:
       - name: Resolve core repo
         id: core
         env:
-          CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/harness-core', github.repository_owner) }}
+          CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/fah-core', github.repository_owner) }}
         run: echo "name=${CORE_REPO#*/}" >> "$GITHUB_OUTPUT"
 
       - name: Core dispatch token
@@ -47,7 +47,7 @@ jobs:
           permission-contents: read
 
       # P4.2: отдельный токен для harness-event в fah-connection.
-      # Core-токен имеет scope только на harness-core — dispatch во внешний
+      # Core-токен имеет scope только на fah-core — dispatch во внешний
       # репо отвечал бы 403, поэтому событие шлётся отдельным токеном.
       - name: Resolve integrations repo (P4.2)
         id: integrations
@@ -86,7 +86,7 @@ jobs:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
           INTEGRATIONS_GH_TOKEN: ${{ steps.integrations-token.outputs.token }}
           INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
-          CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/harness-core', github.repository_owner) }}
+          CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/fah-core', github.repository_owner) }}
           WORK_REPO: ${{ github.repository }}
           ARTIFACT_DIR: artifact
         run: python scripts/notify.py

@@ -1,6 +1,6 @@
 # fah-work — воркер агентов FAH
 
-**Что это.** `fah-work` (на GitHub пока `harness-work`) — воркер автономного
+**Что это.** `fah-work` — воркер автономного
 конвейера FAH. Он получает задачу из `fah-core`, запускает модель (цепочка
 маршрутов NVIDIA с fallback) в Docker, и отдаёт готовый патч артефактом.
 Код пишет только воркер; `fah-core` выбирает задачу и делает PR/merge, а
@@ -35,16 +35,16 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 ## Живые ссылки
 
-- Очередь задач (issues): https://github.com/free-autonomy-harness/harness-core/issues?q=label%3Aharness%3Atask
+- Очередь задач (issues): https://github.com/free-autonomy-harness/fah-core/issues?q=label%3Aharness%3Atask
 - Проект fain: https://free-autonomy-harness.github.io/fain/
 - Хроника: https://free-autonomy-harness.github.io/fah-chronicle/
-- Консоль владельца: https://free-autonomy-harness.github.io/harness-console/
+- Консоль владельца: https://free-autonomy-harness.github.io/fah-console/
 - Организация: https://github.com/free-autonomy-harness
 
 ## Секреты и права, которые реально нужны
 
 - **`NVIDIA_API_KEY`** — ключ моделей для цепочки агентов (org secret, visibility
-  на `harness-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
+  на `fah-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
   переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
 - **Provider-smoke (`work / provider-smoke`, #232)** — 15 секретов
@@ -84,8 +84,9 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 ## Устаревшее (не использовать)
 
-- Старые имена `harness-*` заменяются на `fah-*` (CV156); на GitHub пока
-  `harness-work` — переименование вне активных прогонов.
+- Старые имена `harness-core` / `harness-work` / `harness-console` заменены на
+  `fah-core` / `fah-work` / `fah-console` (CV156); в живых конфигах, коде и
+  документах их быть не должно.
 - Ручной merge не норма: kernel PR сливает автономный контур AI-review +
   trusted merger; `harness:needs-approval` — только fallback.
 - Gemini заменён на одну `NVIDIA_API_KEY` (CV148).

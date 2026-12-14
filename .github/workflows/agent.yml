@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       issue_repo:
-        description: owner/harness-core (issues live there)
+        description: owner/fah-core (issues live there)
         required: true
         type: string
       target_repo:

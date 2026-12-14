@@ -14,7 +14,7 @@
 `upsert_state` сохраняет «хвост»).
 
 Использование:
-    python scripts/attach_cost.py --issue-repo o/harness-core --issue 14 \
+    python scripts/attach_cost.py --issue-repo o/fah-core --issue 14 \
         --run-id 47289402248 --artifact-dir artifact
 """
 from __future__ import annotations

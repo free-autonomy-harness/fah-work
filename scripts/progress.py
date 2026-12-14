@@ -95,7 +95,7 @@ def render(progress: dict[str, Any]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/harness-core")
+    parser.add_argument("--repo", required=True, help="owner/fah-core")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--stage", required=True, choices=STAGES)
     parser.add_argument("--state", required=True, choices=["pending", "running", "done", "failed", "skipped"])
