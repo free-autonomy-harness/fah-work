@@ -257,6 +257,7 @@ def legacy_in_scope(
     alias: str,
     parent_issue: int,
     parent_repo: str,
+    repo: str = "",
 ) -> bool:
     """Legacy issue scope: target label plus an optional parent constraint.
 
@@ -264,10 +265,26 @@ def legacy_in_scope(
     optional for old console tasks such as #64, but when present it must name
     the current parent exactly.  Without an alias there is no target label to
     scope by, so only an exact parent match is safe.
+
+    The parent umbrella itself and ``harness:project`` project cards are
+    never requests: they may carry ``target:<alias>`` and no parent marker,
+    so without this exclusion their title/details would suppress real tasks.
     """
     labels = {label.lower() for label in issue_labels(issue)}
+    if "harness:project" in labels:
+        return False
+    try:
+        number = int(issue.get("number") or 0)
+        parent_number = int(parent_issue or 0)
+    except (TypeError, ValueError):
+        number = parent_number = 0
+    if parent_number and number == parent_number:
+        # ``repo`` is the repo the issues were listed from; when both repos
+        # are known, a same-numbered issue in another repo is not the parent.
+        if not repo or not parent_repo or repo.lower() == parent_repo.lower():
+            return False
     parent = issue_parent(str(issue.get("body") or ""))
-    parent_matches = parent == (parent_repo, int(parent_issue))
+    parent_matches = parent == (parent_repo, parent_number)
     if alias:
         if f"target:{alias}".lower() not in labels:
             return False
@@ -366,6 +383,7 @@ def reconcile_request_ledger(
                 alias=alias,
                 parent_issue=parent_issue,
                 parent_repo=parent_repo,
+                repo=repo,
             ):
                 continue
         else:
