@@ -66,7 +66,7 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
-DEFAULT_WORK_REPO = "free-autonomy-harness/harness-work"
+DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
 GITHUB_API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 

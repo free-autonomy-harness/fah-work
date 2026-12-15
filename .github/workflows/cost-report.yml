@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       issue_repo:
-        description: "owner/name репо с issue (например free-autonomy-harness/harness-core)"
+        description: "owner/name репо с issue (например free-autonomy-harness/fah-core)"
         required: true
         type: string
       issue:

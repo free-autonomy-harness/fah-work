@@ -369,7 +369,7 @@ def memory_context(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="owner/harness-core")
+    parser.add_argument("--repo", required=True, help="owner/fah-core")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--target", required=True)
     parser.add_argument("--base-sha", required=True)

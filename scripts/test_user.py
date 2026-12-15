@@ -1029,7 +1029,7 @@ def requirements_source(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live-url", required=True)
-    parser.add_argument("--issue-repo", required=True, help="owner/harness-core")
+    parser.add_argument("--issue-repo", required=True, help="owner/fah-core")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--dry-run", action="store_true",
