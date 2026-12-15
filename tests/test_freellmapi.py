@@ -12,7 +12,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import shlex
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -21,6 +24,7 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ROOT = Path(__file__).resolve().parents[1]
+EGRESS_SCRIPT = SCRIPTS / "egress-allowlist.sh"
 sys.path.insert(0, str(SCRIPTS))
 
 import preflight_once  # noqa: E402
@@ -290,6 +294,200 @@ class SubagentEndpointTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class EgressAllowlistTest(unittest.TestCase):
+    """egress-allowlist.sh: разбор HERMES_BASE_URL и эмиссия правил.
+
+    Скрипт нельзя тестировать целиком без root/netfilter (apt, stage2-hook,
+    настоящие iptables, exec main-wrapper), поэтому тесты source-ят его
+    (source-guard в начале скрипта), подменяют resolve_domain стабом DNS
+    и ставят фейковые iptables/ip6tables в PATH, записывающие свои
+    аргументы в лог. Прод-поведение при запуске entrypoint не меняется.
+
+    Контракт, закреплённый тестами:
+    - https без порта -> allow resolved host:443, http без порта -> :80;
+    - http://host:3001/v1 -> allow resolved host:3001 (путь /v1 не ломает
+      извлечение host:port);
+    - loopback-хосты (localhost/127.0.0.1/[::1]) не резолвятся в IP:
+      внутри контейнера это lo, и allow идёт общим правилом `-o lo`;
+      хост-роутер при этом доступен как host.docker.internal:3001;
+    - политика OUTPUT — DROP (и для ip6tables): любой другой хост не
+      разрешён; нерезолвящийся base URL не добавляет ни одного правила;
+    - DNS (udp+tcp/53) разрешён без адресного ограничения — это явный
+      контракт скрипта («needed for resolution inside container»).
+    """
+
+    # IP из стаба DNS для «чужих» имён: ни одно правило не должно его содержать.
+    EVIL_IP = "198.51.100.99"
+    BASE_IP = "203.0.113.10"
+    HOST_GATEWAY_IP = "192.0.2.1"
+
+    def _run_bash(self, body: str, *, base_url: str | None = None):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = Path(tmp) / "bin"
+            stub_dir.mkdir()
+            log_path = Path(tmp) / "iptables.log"
+            for name in ("iptables", "ip6tables"):
+                stub = stub_dir / name
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '{name} %s\\n' \"$*\" >> \"$EGRESS_STUB_LOG\"\n",
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+            env["EGRESS_STUB_LOG"] = str(log_path)
+            if base_url is None:
+                env.pop("HERMES_BASE_URL", None)
+            else:
+                env["HERMES_BASE_URL"] = base_url
+            proc = subprocess.run(
+                ["bash", "-c", body], env=env, text=True, capture_output=True, check=False
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rules = log_path.read_text(encoding="utf-8").splitlines() if log_path.exists() else []
+            return proc.stdout, rules
+
+    def _parse_base_url(self, url: str) -> tuple[str, str]:
+        body = (
+            f"source {shlex.quote(str(EGRESS_SCRIPT))}\n"
+            f"egress_parse_base_url {shlex.quote(url)}\n"
+        )
+        stdout, _ = self._run_bash(body)
+        host, port = stdout.strip().split()
+        return host, port
+
+    def _collect_and_apply(self, url: str, allowed_ips: list[str]):
+        for ip in allowed_ips:
+            self.assertRegex(ip, r"^[0-9.]+$")
+        body = (
+            f"source {shlex.quote(str(EGRESS_SCRIPT))}\n"
+            # Стаб DNS: base-домены резолвятся в BASE_IP, host-gateway — в свой IP,
+            # всё остальное (включая loopback-имена, если collect их вдруг
+            # резолвит) — в EVIL_IP, чтобы тест заметил лишнее правило.
+            "resolve_domain() {\n"
+            '    case "$1" in\n'
+            "        unresolvable.example.test) ;;\n"
+            f"        *.example.test) printf '%s\\n' '{self.BASE_IP}' ;;\n"
+            f"        host.docker.internal) printf '%s\\n' '{self.HOST_GATEWAY_IP}' ;;\n"
+            f"        *) printf '%s\\n' '{self.EVIL_IP}' ;;\n"
+            "    esac\n"
+            "}\n"
+            "egress_collect_base_url\n"
+            "printf 'BASE_URL_PORT=%s\\n' \"${BASE_URL_PORT:-}\"\n"
+            "printf 'BASE_URL_IPS=%s\\n' \"${BASE_URL_IPS[*]:-}\"\n"
+            f"ALLOWED_IPS=({' '.join(allowed_ips)})\n"
+            "egress_apply_iptables\n"
+        )
+        stdout, rules = self._run_bash(body, base_url=url)
+        info = dict(line.split("=", 1) for line in stdout.strip().splitlines() if "=" in line)
+        return info, rules
+
+    @staticmethod
+    def _accept_destinations(rules: list[str]) -> set[str]:
+        dests = set()
+        for rule in rules:
+            tokens = rule.split()
+            if "-d" in tokens and "ACCEPT" in tokens:
+                dests.add(tokens[tokens.index("-d") + 1])
+        return dests
+
+    def test_parse_host_port_defaults_and_v1_path(self) -> None:
+        cases = {
+            # https без порта -> 443, путь /v1 не протекает в host:port.
+            "https://api.example.test/v1": ("api.example.test", "443"),
+            "https://api.example.test": ("api.example.test", "443"),
+            "https://api.example.test:8443/v1": ("api.example.test", "8443"),
+            # http без порта -> 80, кастомный порт сохраняется.
+            "http://api.example.test": ("api.example.test", "80"),
+            "http://api.example.test:3001/v1": ("api.example.test", "3001"),
+            "http://localhost:3001/v1": ("localhost", "3001"),
+            "http://127.0.0.1:3001/v1": ("127.0.0.1", "3001"),
+            # Bracketed IPv6: хост — целиком [::1], а не «[» до первого двоеточия.
+            "http://[::1]:3001/v1": ("[::1]", "3001"),
+            "http://[2001:db8::5]/v1": ("[2001:db8::5]", "80"),
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(self._parse_base_url(url), expected)
+
+    def test_https_base_url_allows_resolved_host_on_443(self) -> None:
+        info, rules = self._collect_and_apply("https://freellmapi.example.test/v1", [])
+        self.assertEqual(info["BASE_URL_PORT"], "443")
+        self.assertEqual(info["BASE_URL_IPS"], self.BASE_IP)
+        self.assertIn(
+            f"iptables -A OUTPUT -d {self.BASE_IP} -p tcp --dport 443 -j ACCEPT",
+            rules,
+        )
+
+    def test_http_custom_port_allows_resolved_host_on_custom_port(self) -> None:
+        for url, ip in (
+            ("http://freellmapi.example.test:3001/v1", self.BASE_IP),
+            ("http://host.docker.internal:3001/v1", self.HOST_GATEWAY_IP),
+        ):
+            with self.subTest(url=url):
+                info, rules = self._collect_and_apply(url, [])
+                self.assertEqual(info["BASE_URL_PORT"], "3001")
+                self.assertEqual(info["BASE_URL_IPS"], ip)
+                self.assertIn(
+                    f"iptables -A OUTPUT -d {ip} -p tcp --dport 3001 -j ACCEPT",
+                    rules,
+                )
+                self.assertNotIn(
+                    f"iptables -A OUTPUT -d {ip} -p tcp --dport 443 -j ACCEPT",
+                    rules,
+                )
+
+    def test_localhost_custom_port_uses_loopback_allow_not_resolution(self) -> None:
+        for url in (
+            "http://localhost:3001/v1",
+            "http://127.0.0.1:3001/v1",
+            "http://[::1]:3001/v1",
+        ):
+            with self.subTest(url=url):
+                info, rules = self._collect_and_apply(url, [])
+                # Loopback внутри контейнера — это lo: IP-правило не строится,
+                # порт покрывается общим `-o lo -j ACCEPT` ниже.
+                self.assertEqual(info["BASE_URL_PORT"], "")
+                self.assertEqual(info["BASE_URL_IPS"], "")
+                self.assertIn("iptables -A OUTPUT -o lo -j ACCEPT", rules)
+                self.assertNotIn(self.EVIL_IP, "\n".join(rules))
+                self.assertEqual(self._accept_destinations(rules), set())
+
+    def test_other_host_not_allowed_and_default_policy_drop(self) -> None:
+        info, rules = self._collect_and_apply(
+            "https://freellmapi.example.test/v1", [self.BASE_IP]
+        )
+        self.assertEqual(info["BASE_URL_IPS"], self.BASE_IP)
+        self.assertIn("iptables -P OUTPUT DROP", rules)
+        self.assertIn("ip6tables -P OUTPUT DROP", rules)
+        self.assertTrue(any("[EGRESS-DROP]" in rule for rule in rules))
+        # Ни одного ACCEPT на адрес, которого нет в allowlist (EVIL_IP стаба DNS).
+        self.assertNotIn(self.EVIL_IP, "\n".join(rules))
+        self.assertEqual(self._accept_destinations(rules), {self.BASE_IP})
+
+    def test_unresolvable_or_missing_base_url_fails_closed(self) -> None:
+        for url in ("https://unresolvable.example.test/v1", ""):
+            with self.subTest(url=url):
+                info, rules = self._collect_and_apply(url, [])
+                self.assertEqual(info["BASE_URL_PORT"], "")
+                self.assertEqual(info["BASE_URL_IPS"], "")
+                self.assertIn("iptables -P OUTPUT DROP", rules)
+                self.assertEqual(self._accept_destinations(rules), set())
+
+    def test_dns_and_loopback_are_the_documented_contract(self) -> None:
+        _, rules = self._collect_and_apply("https://freellmapi.example.test/v1", [])
+        # DNS разрешён именно так, как записано в скрипте (udp+tcp/53 без
+        # привязки к адресу резолвера): без него контейнер не резолвит имена.
+        self.assertIn("iptables -A OUTPUT -p udp --dport 53 -j ACCEPT", rules)
+        self.assertIn("iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT", rules)
+        self.assertIn("iptables -A OUTPUT -o lo -j ACCEPT", rules)
+        self.assertIn(
+            "iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+            rules,
+        )
 
 
 class AgentWorkflowTest(unittest.TestCase):
