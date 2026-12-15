@@ -2,8 +2,9 @@
 """P1.1: харнес сам извлекает урок из артефакта верифицированного прогона.
 
 Вход: id прогона `work / agent` (или уже скачанный каталог артефакта).
-Выход: `draft.json` в формате `{"lessons": [...]}` — тот же формат, который
-принимает доверенный публикатор `fah-shell/scripts/publish_lessons.py publish`.
+Выход: `draft.json` в формате `{"lessons": [...]}` — черновик для доверенной
+публикации в fah-shell / memory-publish (publish-путь fah-shell повторно
+валидирует его своей копией схемы); этот скрипт сам ничего не публикует.
 
 Принципы (fail-closed):
 - факты берутся ТОЛЬКО из артефакта прогона (meta.json, `route-*-answer.md`,
@@ -13,7 +14,8 @@
 - каждый урок проверяется `structured_memory.validate_lesson` (strict=True);
   по умолчанию схема — work-копия рядом, `--structured-memory-dir` берёт
   `structured_memory.py` из явного каталога (workflow `lessons-extract`
-  передаёт `fah-shell/scripts` — parity с work-копией); невалидный урок
+  использует work-копию; fah-shell / memory-publish при публикации
+  валидирует черновик своей копией схемы); невалидный урок
   уходит в карантин `memory/quarantine/<id>.json` и НЕ попадает в draft
   (значит — и в снапшот);
 - секреты и URL в тексте урока запрещены схемой (FORBIDDEN/STRICT_FORBIDDEN).
@@ -577,8 +579,9 @@ def validate_lesson(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Проверить урок по схеме structured_memory. Возвращает (lesson, error).
 
-    `memory` — модуль схемы (по умолчанию work-копия); workflow передаёт
-    копию из fah-shell/scripts (parity — см. load_structured_memory).
+    `memory` — модуль схемы (по умолчанию work-копия; workflow
+    `lessons-extract` использует её, публикатор в fah-shell при
+    публикации валидирует черновик своей копией — см. load_structured_memory).
     """
     validator = memory if memory is not None else structured_memory
     candidate = _coerce_ints(raw) if isinstance(raw, dict) else raw
@@ -788,8 +791,8 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="каталог с structured_memory.py для валидации (по умолчанию — "
-        "scripts/ этого репозитория; workflow lessons-extract передаёт "
-        "fah-shell/scripts)",
+        "scripts/ этого репозитория; workflow lessons-extract использует "
+        "work-копию, публикация — fah-shell / memory-publish)",
     )
     parser.add_argument("--timeout", type=int, default=300)
     args = parser.parse_args(argv)

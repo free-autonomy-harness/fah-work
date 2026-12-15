@@ -1,16 +1,22 @@
 name: work / lessons-extract
 # P1.1: харнес сам извлекает урок из артефакта успешного прогона `work / agent`
-# и публикует его в снапшот памяти fah-work.
+# и пишет черновик урока (`draft.json`) и факты прогона (`facts.json`).
+#
+# Публикация — НЕ здесь (вариант B): готовый черновик публикует доверенный
+# workflow fah-shell / memory-publish (вход — work_repo; черновик живёт в
+# fah-shell/memory/draft.json, снапшот пишется в целевой репозиторий).
+# Этот workflow только извлекает draft/facts и загружает artifact
+# `lessons-extract-<run_id>` (draft.json, facts.json, карантин) для
+# fah-shell / memory-publish; авто-публикации из fah-work нет.
 #
 # Доверенные границы:
 # * запускается только вручную (workflow_dispatch) — агент его не зовёт;
 # * факты берутся ТОЛЬКО из артефакта прогона (meta.json, route-*-answer.md,
 #   verify-результаты), модель их формулирует, но не выдумывает;
-# * невалидный ответ модели/урок → карантин, в снапшот не попадает
+# * невалидный ответ модели/урок → карантин, в draft не попадает
 #   (fail-closed);
-# * публикация идёт через доверенный публикатор fah-shell
-#   (`publish_lessons.py`), PR открывается в fah-work и НЕ мержается
-#   автоматически.
+# * workflow только читает (contents/actions: read): веток и PR не
+#   создаёт и никуда не пишет — публикация целиком в fah-shell.
 #
 # Входы (run_id и т.п.) идут только через env — CV103: пользовательский
 # input нельзя интерполировать в run-блок (GitHub подставит его до bash).
@@ -46,31 +52,6 @@ jobs:
           path: work
           persist-credentials: false
 
-      # Публикатор и схема живут в fah-shell; extractor — в work. Рядом: два
-      # checkout'а, один путь публикации (work/memory) — валидация схемы и в
-      # extractor, и в публикаторе идёт по structured_memory из fah-shell
-      # (parity с work-копией): extractor получает её через
-      # --structured-memory-dir, публикатор — через --work-scripts.
-      # Чекаут fah-shell — отдельным узким App-токеном (contents: read только
-      # на fah-shell): `repositories:` ждёт ИМЯ без owner (CV107).
-      - name: Fah-shell read token
-        id: fah-shell-read
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: fah-shell
-          permission-contents: read
-
-      - name: Checkout fah-shell
-        uses: actions/checkout@v4
-        with:
-          repository: free-autonomy-harness/fah-shell
-          token: ${{ steps.fah-shell-read.outputs.token }}
-          path: fah-shell
-          persist-credentials: false
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -94,18 +75,10 @@ jobs:
           repositories: ${{ steps.work.outputs.name }}
           permission-actions: read
 
-      # Ветка + PR со снапшотом (contents/pull-requests: write).
-      - name: Work write token
-        id: work-write
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ steps.work.outputs.name }}
-          permission-contents: write
-          permission-pull-requests: write
-
+      # Только извлечение черновика: валидация схемы идёт по work-копии
+      # structured_memory (scripts/ этого репозитория, дефолт extractor'а);
+      # публикатор в fah-shell повторно валидирует черновик своей копией
+      # схемы на publish-пути. Никакой публикации здесь нет.
       - name: Extract lesson from verified run
         env:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
@@ -118,67 +91,13 @@ jobs:
             echo "run_id is required" >&2; exit 1
           fi
           # Fail-closed: пустой/мусорный ответ модели или невалидный урок →
-          # ненулевой exit → шаг падает → PR не открывается.
+          # ненулевой exit → шаг падает, draft не создаётся.
           python3 work/scripts/extract_lesson.py \
             --run-id "$RUN_ID" \
             --work-repo "$WORK_REPO" \
             --out draft.json \
             --quarantine memory/quarantine \
-            --facts-out facts.json \
-            --structured-memory-dir fah-shell/scripts
-
-      - name: Publish snapshot and EXPERIENCE.md
-        run: |
-          # Публикатор — доверенный процесс fah-shell: валидация схемы
-          # (structured_memory из fah-shell/scripts), карантин, дедуп по id,
-          # versioned snapshot, регенерация EXPERIENCE.md.
-          python3 fah-shell/scripts/publish_lessons.py publish \
-            --draft draft.json \
-            --snapshot work/memory/published.json \
-            --quarantine memory/quarantine/publish \
-            --work-scripts fah-shell/scripts \
-            --report report.json
-
-      - name: Open PR with new snapshot
-        env:
-          GH_TOKEN: ${{ steps.work-write.outputs.token }}
-          WORK_REPO: ${{ github.repository }}
-        run: |
-          ADDED=$(python3 -c "import json;r=json.load(open('report.json'));print(len(r['added']))")
-          # EXPERIENCE.md регенерируется всегда; PR открываем, если в memory/
-          # есть изменения (иначе — noop, урок уже был в снапшоте).
-          CHANGED=$(cd work && git status --porcelain -- memory/ | wc -l | tr -d ' ')
-          if [ "$ADDED" = "0" ] && [ "$CHANGED" = "0" ]; then
-            echo "nothing to publish (noop or quarantined only)"; exit 0
-          fi
-          BRANCH="harness/lessons-$(date -u +%Y%m%d-%H%M%S)"
-          cd work
-          git config user.name "free-autonomy-harness-bot[bot]"
-          git config user.email "free-autonomy-harness-bot[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          git add memory/published.json
-          git add memory/EXPERIENCE.md
-          git commit -m "memory: publish lessons snapshot + EXPERIENCE.md ($(date -u +%Y-%m-%d))" --no-verify
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${WORK_REPO}.git" "$BRANCH"
-          cd ..
-          VERSION=$(python3 -c "import json;print(json.load(open('report.json'))['version_after'])")
-          QUARANTINED=$(python3 -c "import json;print(len(json.load(open('report.json'))['quarantined']))")
-          WITH_CONTRAST=$(python3 -c "import json;print(json.load(open('report.json'))['lessons_with_contrast'])")
-          TOTAL=$(python3 -c "import json;d=json.load(open('work/memory/published.json'));print(len(d['lessons']))" 2>/dev/null || echo 0)
-          {
-            echo "Автоматическое извлечение урока из прогона work/agent (work / lessons-extract)."
-            echo ""
-            echo "- Добавлено уроков: ${ADDED}; в карантине: ${QUARANTINED}."
-            echo "- Snapshot version: ${VERSION}; уроков с контрастом (evidence_contrast): ${WITH_CONTRAST} из ${TOTAL}."
-            echo "- Факты прогона: только артефакт (meta.json, route-*-answer.md, verify); модель формулирует текст."
-            echo "- Валидация схемы: structured_memory.validate_lesson из fah-shell (URL/секреты/CoT — в карантин)."
-            echo "- PR не мержатся автоматически: оператор смотрит дифф перед merge."
-          } > pr-body.md
-          gh pr create --repo "$WORK_REPO" \
-            --base main --head "$BRANCH" \
-            --title "memory: publish lessons snapshot ${VERSION}" \
-            --body-file pr-body.md \
-            || echo "PR creation failed; branch $BRANCH pushed for manual review"
+            --facts-out facts.json
 
       - name: Upload lesson artifacts
         if: always()
@@ -188,7 +107,6 @@ jobs:
           path: |
             draft.json
             facts.json
-            report.json
             memory/quarantine/
           if-no-files-found: ignore
           retention-days: 30
