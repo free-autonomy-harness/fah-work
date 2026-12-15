@@ -207,6 +207,19 @@ class NotifyWorkflowTest(unittest.TestCase):
         ids = [s.get("id") for s in self.steps]
         self.assertLess(ids.index("integrations"), ids.index("integrations-token"))
 
+    def test_core_repo_fallback_in_both_env_and_no_legacy_core_ref(self) -> None:
+        expected = (
+            "${{ vars.HARNESS_CORE_REPO || "
+            "format('{0}/fah-core', github.repository_owner) }}"
+        )
+        values = [
+            step["env"]["CORE_REPO"]
+            for step in self.steps
+            if isinstance(step.get("env"), dict) and "CORE_REPO" in step["env"]
+        ]
+        self.assertEqual(values, [expected, expected])
+        self.assertNotIn("harness-core", WORKFLOW.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

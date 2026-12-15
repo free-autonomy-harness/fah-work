@@ -4,9 +4,11 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -292,6 +294,115 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             self.assertTrue(summary["queued"][0]["create_blocked"])
             self.assertFalse(summary["ledger"]["reconciled"])
             self.assertTrue(any(call[0] == "get_comments" for call in gh.calls))
+
+    def test_empty_issue_list_is_valid_reconciled_ledger(self) -> None:
+        view = tur.reconcile_request_ledger(
+            [], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual(view.comparable, [])
+        payload = view.ledger_payload()
+        self.assertTrue(payload["reconciled"])
+        self.assertEqual(payload["requests"], [])
+
+    def test_empty_issue_list_still_allows_create(self) -> None:
+        gh = LedgerFakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, summary = self._run_main(gh, Path(tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 1)
+        self.assertFalse(summary["queued"][0]["create_blocked"])
+        self.assertTrue(summary["ledger"]["reconciled"])
+
+    def test_invalid_json_marker_falls_back_to_legacy_identity(self) -> None:
+        issue = legacy_issue(30, "[console] Legacy invalid marker")
+        issue["body"] = f"{tur.REQUEST_MARKER} {{not valid json}} -->"
+        self.assertIsNone(tur.parse_request_marker(issue["body"]))
+        identity, legacy = tur.identity_from_issue(issue, alias="console")
+        self.assertTrue(legacy)
+        self.assertEqual(
+            identity.title,
+            tur.normalize_title(issue["title"], alias="console"),
+        )
+        self.assertEqual(identity.title_sha256, tur.fingerprint(identity.title))
+
+    def test_missing_required_marker_fields_are_ignored(self) -> None:
+        bodies = (
+            (
+                "key_only",
+                f'{tur.REQUEST_MARKER} {{"key": "console.only"}} -->',
+            ),
+            (
+                "list_payload",
+                f'{tur.REQUEST_MARKER} ["console.list"] -->',
+            ),
+            (
+                "empty_key",
+                f'{tur.REQUEST_MARKER} {{"key": "", "title": "x", '
+                '"title_sha256": "sha256:a", "details_sha256": "sha256:b"}} -->',
+            ),
+        )
+        for name, body in bodies:
+            with self.subTest(case=name):
+                self.assertIsNone(tur.parse_request_marker(body))
+        # Ignored markers fall back to the legacy identity, not a crash.
+        issue = legacy_issue(31, "[console] Missing fields")
+        issue["body"] = bodies[2][1]
+        _, legacy = tur.identity_from_issue(issue, alias="console")
+        self.assertTrue(legacy)
+
+    def test_corrupt_local_ledger_file_is_rebuilt(self) -> None:
+        gh = LedgerFakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / tur.LEDGER_FILENAME).write_text(
+                "{ not json !!!", encoding="utf-8"
+            )
+            rc, summary = self._run_main(gh, out)
+            rebuilt = json.loads(
+                (out / tur.LEDGER_FILENAME).read_text(encoding="utf-8")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 1)
+        self.assertTrue(summary["ledger"]["reconciled"])
+        self.assertEqual([item["issue"] for item in rebuilt["requests"]], [101])
+
+    def test_http_error_from_get_issues_fails_closed(self) -> None:
+        gh = LedgerFakeGH()
+        error = urllib.error.HTTPError(
+            "https://api.github.com/repos/o/core/issues?state=all",
+            503,
+            "Service Unavailable",
+            hdrs=None,
+            fp=io.BytesIO(b"{}"),
+        )
+
+        def failing(repo: str, *, state: str = "all") -> list[dict]:
+            raise error
+
+        gh.get_issues = failing  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            ledger = json.loads(
+                (out / tur.LEDGER_FILENAME).read_text(encoding="utf-8")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertTrue(summary["queued"][0]["create_blocked"])
+        self.assertFalse(summary["ledger"]["reconciled"])
+        self.assertFalse(ledger["reconciled"])
+        self.assertIn("HTTPError", ledger["error"])
+
+    def test_create_issue_follows_get_issues_listing(self) -> None:
+        gh = LedgerFakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _ = self._run_main(gh, Path(tmp))
+        self.assertEqual(rc, 0)
+        kinds = [call[0] for call in gh.calls]
+        self.assertIn("get_issues", kinds)
+        self.assertIn("create_issue", kinds)
+        self.assertLess(kinds.index("get_issues"), kinds.index("create_issue"))
 
     def test_created_issue_carries_marker_before_local_ledger_append(self) -> None:
         gh = LedgerFakeGH()
@@ -871,6 +982,26 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIs(concurrency["cancel-in-progress"], False)
         self.assertIn("out/", text)
         self.assertIn("test-user-ledger.json", text)
+
+    def test_test_user_issue_repo_default_is_fah_core(self) -> None:
+        text = (ROOT / ".github/workflows/test-user.yml").read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        # PyYAML parses the unquoted `on:` key as boolean True (YAML 1.1).
+        triggers = doc[True] if True in doc else doc["on"]
+        default = triggers["workflow_dispatch"]["inputs"]["issue_repo"]["default"]
+        self.assertEqual(default, "free-autonomy-harness/fah-core")
+        self.assertNotIn("harness-core", text)
+
+    def test_all_workflows_have_no_legacy_harness_repo_names(self) -> None:
+        pattern = re.compile(r"harness-(?:core|work|console)")
+        files = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        self.assertTrue(files)
+        offenders = [
+            path.name
+            for path in files
+            if pattern.search(path.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":
