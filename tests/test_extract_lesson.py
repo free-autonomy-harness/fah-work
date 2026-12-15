@@ -368,6 +368,11 @@ class QuarantineTest(unittest.TestCase):
 
 
 class ExtractionFlowTest(unittest.TestCase):
+    def test_default_work_repo_is_fah_work(self) -> None:
+        self.assertEqual(
+            extractor.DEFAULT_WORK_REPO, "free-autonomy-harness/fah-work"
+        )
+
     def test_run_id_path_downloads_artifact_and_writes_draft(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
