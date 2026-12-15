@@ -3,8 +3,8 @@
 
 GitHub is the source of truth.  The ledger is a rebuilt materialized view:
 every run lists GitHub issues, keeps only unresolved requests, and may use a
-completed request as a duplicate witness.  No request state is committed to
-this repository.
+resolved (closed) request as a duplicate witness.  No request state is
+committed to this repository.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -21,6 +21,10 @@ REQUEST_MARKER = "<!-- harness-test-user-request v1"
 LEDGER_VERSION = 1
 LEDGER_FILENAME = "test-user-ledger.json"
 DEDUP_FILENAME = "test-user-dedup.json"
+# Explicit retry opt-out: a closed request carrying this label is not a
+# duplicate witness, so a fresh request with the same key may be created.
+# Reopening the closed issue is the other explicit retry route.
+RETRY_LABEL = "harness:retry"
 
 _CREATE_TERMS = {
     "add", "create", "creation", "implement", "добавить", "добавим",
@@ -320,9 +324,13 @@ class RequestRecord:
     parent: int
     identity: RequestIdentity
     state: str
+    # A closed request (done or rejected) is resolved: it witnesses a duplicate
+    # but is never re-linked or re-created as a live task.
     completed: bool
     legacy: bool
     source: dict[str, Any]
+    # For a collapsed open duplicate: the canonical issue number it repeats.
+    duplicate_of: int = 0
 
     def ledger_entry(self) -> dict[str, Any]:
         return {
@@ -340,6 +348,8 @@ class LedgerView:
     repo: str
     unresolved: list[RequestRecord]
     comparable: list[RequestRecord]
+    # Open issues with the same key as a smaller-numbered canonical issue.
+    duplicates: list[RequestRecord] = field(default_factory=list)
 
     def ledger_payload(self) -> dict[str, Any]:
         return {
@@ -364,11 +374,16 @@ def reconcile_request_ledger(
 ) -> LedgerView:
     """Rebuild the ledger from GitHub issues fetched with ``state=all``.
 
-    Open requests are unresolved.  Closed requests with ``harness:done`` are
-    completed duplicate witnesses but never grow the unresolved ledger.
+    Every closed request is a resolved duplicate witness, whatever its
+    ``state_reason``: an owner may reject a request (``not_planned``) and a
+    later run must not silently recreate it.  Retry is explicit only: reopen
+    the closed issue, or put ``harness:retry`` on it to opt out of the witness.
+
+    Open requests are unresolved, but several open issues with one canonical
+    key collapse into one deterministic canonical issue (the smallest number);
+    the rest are reported as ``duplicate_of`` and never grow the ledger.
     """
-    unresolved: list[RequestRecord] = []
-    comparable: list[RequestRecord] = []
+    records: list[RequestRecord] = []
     for issue in issues or []:
         if not isinstance(issue, dict) or issue.get("pull_request"):
             continue
@@ -394,25 +409,55 @@ def reconcile_request_ledger(
         parent = issue_parent(body)
         parent_number = parent[1] if parent and parent[0] == parent_repo else 0
         state = str(issue.get("state") or "").strip().lower()
-        completed = state == "closed" and "harness:done" in issue_labels(issue)
+        labels = {label.lower() for label in issue_labels(issue)}
+        if state == "closed" and RETRY_LABEL.lower() in labels:
+            # Explicit retry opt-out: not a witness, so the same key may be
+            # requested again (the label is removed by the operator).
+            continue
         record = RequestRecord(
             repo=repo,
             issue=number,
             parent=parent_number,
             identity=identity,
             state=state,
-            completed=completed,
+            completed=state == "closed",
             legacy=legacy,
             source=issue,
         )
-        if state == "open":
-            unresolved.append(record)
-            comparable.append(record)
-        elif completed:
-            # Completed requests are usable as duplicate witnesses, but do not
+        if state in {"open", "closed"}:
+            records.append(record)
+
+    # Deterministic canonical issue per key: the smallest issue number, not
+    # the first item in GitHub's (newest first) listing.
+    canonical_by_key: dict[str, int] = {}
+    for record in records:
+        if record.state != "open" or not record.identity.key:
+            continue
+        current = canonical_by_key.get(record.identity.key)
+        if current is None or record.issue < current:
+            canonical_by_key[record.identity.key] = record.issue
+
+    unresolved: list[RequestRecord] = []
+    comparable: list[RequestRecord] = []
+    duplicates: list[RequestRecord] = []
+    for record in records:
+        if record.state == "closed":
+            # Resolved requests are usable as duplicate witnesses, but do not
             # grow the unresolved materialized view.
             comparable.append(record)
-    return LedgerView(repo=repo, unresolved=unresolved, comparable=comparable)
+            continue
+        canonical = canonical_by_key.get(record.identity.key, record.issue)
+        if record.issue != canonical:
+            duplicates.append(replace(record, duplicate_of=canonical))
+            continue
+        unresolved.append(record)
+        comparable.append(record)
+    return LedgerView(
+        repo=repo,
+        unresolved=unresolved,
+        comparable=comparable,
+        duplicates=duplicates,
+    )
 
 
 def find_duplicate_request(

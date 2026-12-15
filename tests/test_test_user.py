@@ -966,8 +966,13 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(summary["queued"][0]["number"], 101)
 
-    def test_closed_without_done_is_not_a_completed_duplicate(self) -> None:
-        """Закрытая без harness:done задача не подтверждает выполненный дубль."""
+    def test_closed_without_done_is_a_completed_duplicate(self) -> None:
+        """Любая закрытая задача — resolved witness, даже без harness:done.
+
+        Владелец может отклонить запрос (state_reason=not_planned); повторный
+        прогон не должен молча пересоздавать тот же запрос. Retry — явный:
+        reopen issue или label harness:retry.
+        """
         gh = FakeGH()
         existing = self._existing_issue(
             77,
@@ -975,12 +980,15 @@ class TaskDedupTest(unittest.TestCase):
             "Родитель: o/core#13\n\n## Что сделать\n...",
         )
         existing["state"] = "closed"
+        existing["state_reason"] = "not_planned"
         gh.open_issues = [existing]
         rc, summary = self._run_main(gh)
         self.assertEqual(rc, 0)
-        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
-        self.assertEqual(len(create_calls), 1)
-        self.assertEqual(summary["queued"][0]["number"], 101)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        self.assertEqual(summary["queued"][0]["number"], 77)
+        self.assertTrue(summary["queued"][0]["completed"])
+        self.assertTrue(summary["queued"][0]["duplicate"])
+        self.assertEqual([c for c in gh.calls if c[0] == "add_sub_issue"], [])
 
     def test_closed_done_issue_blocks_duplicate(self) -> None:
         """Closed+harness:done — completed witness: новый issue не создаётся."""
