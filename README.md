@@ -67,7 +67,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 | Путь | Назначение |
 |---|---|
-| `scripts/run_agent.sh`, `scripts/run_chain.py` | Docker + цепочка моделей + fallback |
+| `scripts/run_agent.sh`, `scripts/run_chain.py` | Docker + цепочка моделей + fallback; watchdog простоя маршрута (`HARNESS_ROUTE_IDLE_SECONDS`, default 1200 с, 0 = off) считает прогрессом и mtime файлов, и вывод контейнера |
 | `scripts/model_chain.json` | единый список моделей для агента и субагентов |
 | `scripts/preflight_once.py` | короткий preflight NVIDIA перед каждым маршрутом |
 | `scripts/make_patch.sh` | патч из workspace без `.git` |
