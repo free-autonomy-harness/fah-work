@@ -249,6 +249,138 @@ jobs:
           echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
           echo "slot $SLOT of $SLOTS for issue ${ISSUE}"
 
+      # FreeLLMAPI-роутер поднимается только для llm=freellmapi и только
+      # когда внешний HARNESS_FREELLMAPI_BASE_URL пуст/loopback: внешний
+      # не-loopback URL приоритетнее (шаг пропускается, Hermes ходит туда).
+      # Unified-ключ получается headless login -> GET /api/settings/api-key
+      # (путь по коду upstream, не документирован — риск стабильности);
+      # ключ/секреты в лог не печатаются (add-mask, без set -x).
+      - name: Start FreeLLMAPI router
+        id: router
+        if: inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL == '' || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://localhost') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'https://localhost') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://127.0.0.1') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'https://127.0.0.1') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://[::1]') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'https://[::1]'))
+        timeout-minutes: 15
+        env:
+          ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
+          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
+          KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
+          TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
+          TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}
+          EXA_API_KEY_1: ${{ secrets.EXA_API_KEY_1 }}
+          COHERE_API_KEY_1: ${{ secrets.COHERE_API_KEY_1 }}
+          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
+          MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
+          ZAI_API_KEY_1: ${{ secrets.ZAI_API_KEY_1 }}
+          FIRECRAWL_API_KEY_1: ${{ secrets.FIRECRAWL_API_KEY_1 }}
+          OPENCODE_API_KEY_1: ${{ secrets.OPENCODE_API_KEY_1 }}
+          AGNES_API_KEY_1: ${{ secrets.AGNES_API_KEY_1 }}
+          ROUTEWAY_API_KEY_1: ${{ secrets.ROUTEWAY_API_KEY_1 }}
+          BAZAARLINK_API_KEY_1: ${{ secrets.BAZAARLINK_API_KEY_1 }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          GW=$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+          if [ -z "${GW}" ]; then
+            GW=$(ip route default | awk '{print $3; exit}')
+          fi
+          if [ -z "${GW}" ]; then
+            echo "FreeLLMAPI router: could not determine docker bridge gateway" >&2
+            exit 1
+          fi
+          DIR="$RUNNER_TEMP/freellmapi"
+          mkdir -p "$DIR"
+          ADMIN_PASSWORD=$(openssl rand -hex 24)
+          ENCRYPTION_KEY=$(openssl rand -hex 32)
+          export FREELLMAPI_ADMIN_PASSWORD="$ADMIN_PASSWORD"
+          export FREELLMAPI_CONFIG_OUT="$DIR/config.json"
+          python3 - <<'PY'
+          import json
+          import os
+          mapping = [
+              ("ANYAPI_API_KEY_1", "anyapi"),
+              ("CHEAPLLM_API_KEY_1", "cheapllm"),
+              ("KIWI_API_KEY_1", "llmkiwi"),
+              ("TOKENREPLY_API_KEY_1", "tokenreply"),
+              ("TAVILY_API_KEY_1", "tavily"),
+              ("EXA_API_KEY_1", "exa"),
+              ("COHERE_API_KEY_1", "cohere"),
+              ("GROQ_API_KEY_1", "groq"),
+              ("MISTRAL_API_KEY_1", "mistral"),
+              ("ZAI_API_KEY_1", "zhipu"),
+              ("FIRECRAWL_API_KEY_1", "firecrawl"),
+              ("OPENCODE_API_KEY_1", "opencode"),
+              ("AGNES_API_KEY_1", "agnes"),
+              ("ROUTEWAY_API_KEY_1", "routeway"),
+              ("BAZAARLINK_API_KEY_1", "bazaarlink"),
+              ("NVIDIA_API_KEY_1", "nvidia"),
+          ]
+          keys = []
+          for env_name, platform in mapping:
+              value = os.environ.get(env_name, "")
+              if value:
+                  keys.append({"platform": platform, "key": value, "label": "ci"})
+          config = {
+              "admin": {"email": "ci@freellmapi.local", "password": os.environ["FREELLMAPI_ADMIN_PASSWORD"]},
+              "keys": keys,
+              "routing": {"strategy": "balanced"},
+          }
+          with open(os.environ["FREELLMAPI_CONFIG_OUT"], "w", encoding="utf-8") as fh:
+              json.dump(config, fh)
+          PY
+          chmod 600 "$DIR/config.json"
+          {
+            printf 'ENCRYPTION_KEY=%s\n' "$ENCRYPTION_KEY"
+            printf 'FREEAPI_CONFIG_PATH=/run/freellmapi.config.json\n'
+            printf 'NODE_ENV=production\n'
+            printf 'PORT=3001\n'
+          } > "$DIR/router.env"
+          chmod 600 "$DIR/router.env"
+          IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72"
+          docker pull "$IMAGE"
+          docker run -d --name freellmapi-runner -p "${GW}:3001:3001" --env-file "$DIR/router.env" -v "$DIR/config.json:/run/freellmapi.config.json:ro" -v freellmapi-data:/app/server/data "$IMAGE"
+          healthy=0
+          for _ in $(seq 1 90); do
+            if curl -fsS --max-time 5 "http://$GW:3001/api/ping" >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            container_status=$(docker inspect --format '{{.State.Status}}' freellmapi-runner 2>/dev/null || true)
+            if [ "$container_status" = "exited" ] || [ "$container_status" = "dead" ]; then
+              echo "FreeLLMAPI router container exited during startup" >&2
+              docker logs --tail 100 freellmapi-runner >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$healthy" != "1" ]; then
+            echo "FreeLLMAPI router did not become healthy within 180s" >&2
+            docker logs --tail 100 freellmapi-runner >&2 || true
+            exit 1
+          fi
+          if ! TOKEN=$(curl -fsS --max-time 10 -X POST "http://$GW:3001/api/auth/login" -H 'Content-Type: application/json' -d "{\"email\":\"ci@freellmapi.local\",\"password\":\"$ADMIN_PASSWORD\"}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("accessToken") or d.get("access_token") or "")'); then
+            echo "FreeLLMAPI router login failed" >&2
+            docker logs --tail 50 freellmapi-runner >&2 || true
+            exit 1
+          fi
+          if [ -z "$TOKEN" ]; then
+            echo "FreeLLMAPI router login returned no token" >&2
+            docker logs --tail 50 freellmapi-runner >&2 || true
+            exit 1
+          fi
+          if ! UNIFIED=$(curl -fsS --max-time 10 "http://$GW:3001/api/settings/api-key" -H "Authorization: Bearer $TOKEN" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("apiKey") or (d.get("settings") or {}).get("apiKey") or d.get("api_key") or "")'); then
+            echo "FreeLLMAPI router unified key request failed" >&2
+            docker logs --tail 50 freellmapi-runner >&2 || true
+            exit 1
+          fi
+          if [ -z "$UNIFIED" ]; then
+            echo "FreeLLMAPI router returned an empty unified key" >&2
+            docker logs --tail 50 freellmapi-runner >&2 || true
+            exit 1
+          fi
+          echo "::add-mask::$UNIFIED"
+          echo "base_url=http://$GW:3001/v1" >> "$GITHUB_OUTPUT"
+          echo "unified_key=$UNIFIED" >> "$GITHUB_OUTPUT"
+
       - name: Run Hermes model chain
         env:
           # P5.1: прогон видит только свой ключ. Слот считается в шаге
@@ -282,8 +414,8 @@ jobs:
           EN_PROMPT_RU_RESPONSE: ${{ inputs.en_prompt_ru_response == 'on' && '1' || '0' }}
           # FreeLLMAPI opt-in (issue с маркером `llm: freellmapi` в теле):
           # без маркера все значения пустые и поведение прежнее.
-          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}
-          FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && secrets.FREELLMAPI_KEY || '' }}
+          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}
+          FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}
           HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
           LLM_MODE: ${{ inputs.llm || 'default' }}
         run: |
@@ -303,6 +435,16 @@ jobs:
             "$ISSUE" \
             "$BASE_SHA" \
             "$VERIFY_JSON"
+
+      - name: Stop FreeLLMAPI router
+        if: always() && inputs.llm == 'freellmapi'
+        run: |
+          mkdir -p out
+          docker logs freellmapi-runner > out/freellmapi.log 2>&1 || true
+          tail -c 204800 out/freellmapi.log > out/freellmapi.log.tmp || true
+          mv out/freellmapi.log.tmp out/freellmapi.log || true
+          docker rm -f freellmapi-runner || true
+          docker volume rm -f freellmapi-data || true
 
       - name: Install gitleaks
         if: always()

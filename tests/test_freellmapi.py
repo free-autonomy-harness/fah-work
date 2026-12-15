@@ -22,6 +22,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ROOT = Path(__file__).resolve().parents[1]
 EGRESS_SCRIPT = SCRIPTS / "egress-allowlist.sh"
@@ -497,6 +499,156 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("HERMES_BASE_URL", text)
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
+
+
+class AgentRouterWorkflowTest(unittest.TestCase):
+    """Start/stop шаги FreeLLMAPI-роутера в work / agent (llm=freellmapi)."""
+
+    PROVIDER_ENV = [
+        "ANYAPI_API_KEY_1", "CHEAPLLM_API_KEY_1", "KIWI_API_KEY_1",
+        "TOKENREPLY_API_KEY_1", "TAVILY_API_KEY_1", "EXA_API_KEY_1",
+        "COHERE_API_KEY_1", "GROQ_API_KEY_1", "MISTRAL_API_KEY_1",
+        "ZAI_API_KEY_1", "FIRECRAWL_API_KEY_1", "OPENCODE_API_KEY_1",
+        "AGNES_API_KEY_1", "ROUTEWAY_API_KEY_1", "BAZAARLINK_API_KEY_1",
+        "NVIDIA_API_KEY_1",
+    ]
+    PLATFORM_MAPPING = [
+        ("ANYAPI_API_KEY_1", "anyapi"),
+        ("CHEAPLLM_API_KEY_1", "cheapllm"),
+        ("KIWI_API_KEY_1", "llmkiwi"),
+        ("TOKENREPLY_API_KEY_1", "tokenreply"),
+        ("TAVILY_API_KEY_1", "tavily"),
+        ("EXA_API_KEY_1", "exa"),
+        ("COHERE_API_KEY_1", "cohere"),
+        ("GROQ_API_KEY_1", "groq"),
+        ("MISTRAL_API_KEY_1", "mistral"),
+        ("ZAI_API_KEY_1", "zhipu"),
+        ("FIRECRAWL_API_KEY_1", "firecrawl"),
+        ("OPENCODE_API_KEY_1", "opencode"),
+        ("AGNES_API_KEY_1", "agnes"),
+        ("ROUTEWAY_API_KEY_1", "routeway"),
+        ("BAZAARLINK_API_KEY_1", "bazaarlink"),
+        ("NVIDIA_API_KEY_1", "nvidia"),
+    ]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = yaml.safe_load((ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8"))
+        cls.steps = cls.doc["jobs"]["agent"]["steps"]
+        cls.names = [s.get("name") for s in cls.steps]
+
+    def _step(self, name: str) -> dict:
+        return next(s for s in self.steps if s.get("name") == name)
+
+    def test_router_steps_are_in_place(self) -> None:
+        self.assertLess(self.names.index("Resolve key slot"), self.names.index("Start FreeLLMAPI router"))
+        self.assertLess(self.names.index("Start FreeLLMAPI router"), self.names.index("Run Hermes model chain"))
+        self.assertLess(self.names.index("Run Hermes model chain"), self.names.index("Stop FreeLLMAPI router"))
+        self.assertLess(self.names.index("Stop FreeLLMAPI router"), self.names.index("Install gitleaks"))
+        self.assertLess(self.names.index("Stop FreeLLMAPI router"), self.names.index("Upload harness output"))
+
+    def test_start_step_condition_and_timeout(self) -> None:
+        start = self._step("Start FreeLLMAPI router")
+        self.assertEqual(start.get("id"), "router")
+        self.assertEqual(start.get("timeout-minutes"), 15)
+        cond = start.get("if", "")
+        self.assertIn("inputs.llm == 'freellmapi'", cond)
+        # Пустой или loopback внешний URL — поднимаем локальный роутер;
+        # внешний не-loopback приоритетнее, шаг пропускается.
+        self.assertIn("vars.HARNESS_FREELLMAPI_BASE_URL == ''", cond)
+        self.assertIn("startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://localhost')", cond)
+        self.assertIn("startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://127.0.0.1')", cond)
+
+    def test_stop_step_condition(self) -> None:
+        stop = self._step("Stop FreeLLMAPI router")
+        self.assertEqual(stop.get("if"), "always() && inputs.llm == 'freellmapi'")
+
+    def test_start_step_env_has_all_provider_secrets(self) -> None:
+        start = self._step("Start FreeLLMAPI router")
+        self.assertEqual(list(start["env"].keys()), self.PROVIDER_ENV)
+        for env_name in self.PROVIDER_ENV:
+            self.assertEqual(start["env"][env_name], "${{ secrets.%s }}" % env_name)
+
+    def test_start_script_contract(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        self.assertIn("set -euo pipefail", script)
+        self.assertNotIn("set -x", script)
+        self.assertIn("docker network inspect bridge", script)
+        self.assertIn("ip route default | awk '{print $3; exit}'", script)
+        self.assertIn('DIR="$RUNNER_TEMP/freellmapi"', script)
+        self.assertIn("umask 077", script)
+        self.assertIn("openssl rand -hex 24", script)
+        self.assertIn("openssl rand -hex 32", script)
+        self.assertIn("ci@freellmapi.local", script)
+        self.assertIn('"strategy": "balanced"', script)
+        self.assertIn("if value:", script)
+        for env_name, platform in self.PLATFORM_MAPPING:
+            self.assertIn('("%s", "%s")' % (env_name, platform), script)
+        self.assertIn("chmod 600", script)
+        self.assertIn("FREEAPI_CONFIG_PATH=/run/freellmapi.config.json", script)
+        self.assertIn("NODE_ENV=production", script)
+        self.assertIn("ghcr.io/tashfeenahmed/freellmapi:v0.16.72", script)
+        self.assertNotIn("ghcr.io/tashfeenahmed/freellmapi:latest", script)
+        self.assertIn("--name freellmapi-runner", script)
+        self.assertIn('-p "${GW}:3001:3001"', script)
+        self.assertIn("-v freellmapi-data:/app/server/data", script)
+        self.assertIn("http://$GW:3001/api/ping", script)
+        self.assertIn("http://$GW:3001/api/auth/login", script)
+        self.assertIn("http://$GW:3001/api/settings/api-key", script)
+        self.assertIn('echo "::add-mask::$UNIFIED"', script)
+        self.assertIn('echo "base_url=http://$GW:3001/v1" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('echo "unified_key=$UNIFIED" >> "$GITHUB_OUTPUT"', script)
+
+    def test_stop_script_contract(self) -> None:
+        script = self._step("Stop FreeLLMAPI router")["run"]
+        self.assertIn("docker logs freellmapi-runner > out/freellmapi.log", script)
+        self.assertIn("tail -c 204800 out/freellmapi.log", script)
+        self.assertIn("docker rm -f freellmapi-runner || true", script)
+        self.assertIn("docker volume rm -f freellmapi-data || true", script)
+
+    def test_hermes_env_prefers_router_outputs(self) -> None:
+        env = self._step("Run Hermes model chain")["env"]
+        self.assertEqual(
+            env["HERMES_BASE_URL"],
+            "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}",
+        )
+        self.assertEqual(
+            env["FREELLMAPI_KEY"],
+            "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}",
+        )
+
+    def test_config_generation_filters_empty_and_maps_platforms(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        code = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = str(Path(tmp) / "config.json")
+            env = dict(os.environ)
+            for env_name in self.PROVIDER_ENV:
+                env[env_name] = ""
+            env.update({
+                "FREELLMAPI_ADMIN_PASSWORD": "dummy-admin-password",
+                "FREELLMAPI_CONFIG_OUT": out,
+                "ANYAPI_API_KEY_1": "dummy-anyapi",
+                "KIWI_API_KEY_1": "dummy-kiwi",
+                "ZAI_API_KEY_1": "dummy-zai",
+                "NVIDIA_API_KEY_1": "dummy-nvidia",
+            })
+            result = subprocess.run(
+                [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(Path(out).read_text(encoding="utf-8"))
+        self.assertEqual(config["admin"], {"email": "ci@freellmapi.local", "password": "dummy-admin-password"})
+        self.assertEqual(config["routing"], {"strategy": "balanced"})
+        self.assertEqual(
+            [(k["platform"], k["key"], k["label"]) for k in config["keys"]],
+            [
+                ("anyapi", "dummy-anyapi", "ci"),
+                ("llmkiwi", "dummy-kiwi", "ci"),
+                ("zhipu", "dummy-zai", "ci"),
+                ("nvidia", "dummy-nvidia", "ci"),
+            ],
+        )
 
 
 if __name__ == "__main__":
