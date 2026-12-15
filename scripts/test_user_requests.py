@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import unicodedata
 import warnings
@@ -63,14 +62,19 @@ _DETAILS_RE = re.compile(
 )
 
 
-def normalize_text(value: str) -> str:
+def normalize_text(value: str, *, limit: int | None = None) -> str:
     """Lower-case, punctuation-insensitive text used for stable fingerprints.
 
-    RU/EN friendly: ``ё`` folds to ``е``, case and punctuation are dropped, and
-    the input is clipped to :data:`MAX_TEXT_CHARS` so a hostile body cannot
-    make the regex work unbounded.
+    RU/EN friendly: ``ё`` folds to ``е``, case and punctuation are dropped.
+    Without ``limit`` the whole input is normalized: identity hashes must see
+    a difference past :data:`MAX_TEXT_CHARS`.  Semantic helpers pass
+    ``limit=MAX_TEXT_CHARS`` so a hostile body cannot make their regex work
+    unbounded.
     """
-    text = unicodedata.normalize("NFKC", str(value or "")[:MAX_TEXT_CHARS])
+    text = str(value or "")
+    if limit is not None:
+        text = text[:limit]
+    text = unicodedata.normalize("NFKC", text)
     text = text.lower().replace("ё", "е")
     text = re.sub(r"[^0-9a-zа-я]+", " ", text, flags=re.IGNORECASE)
     return " ".join(text.split())
@@ -99,10 +103,13 @@ def fingerprint(
     """Stable fingerprint of a request.
 
     Called with a single argument it keeps the legacy ledger contract: a
-    compact ``sha256:...`` string of the normalized text (used by
-    ``test_user.py``).  Called with the full request shape
+    compact ``sha256:...`` string of the full normalized text.  The ledger
+    identity fields (``RequestIdentity.title_sha256`` and
+    ``details_sha256``) are built from it, so it never clips the input.
+    Called with the full request shape
     ``fingerprint(title, details, body, alias, parent)`` it returns a
-    :class:`Fingerprint` dataclass for semantic matching.
+    :class:`Fingerprint` dataclass for semantic matching, whose excerpts
+    are bounded by :data:`MAX_TEXT_CHARS`.
     """
     if (
         details is _NOT_PROVIDED
@@ -1181,11 +1188,15 @@ def _clip(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
     return text[:limit]
 
 
-def content_tokens(value: str) -> tuple[str, ...]:
-    """Meaningful unique tokens in first-seen order (RU/EN stopwords dropped)."""
+def content_tokens(value: str, *, limit: int = MAX_TEXT_CHARS) -> tuple[str, ...]:
+    """Meaningful unique tokens in first-seen order (RU/EN stopwords dropped).
+
+    The input is bounded to ``limit`` characters; identity hashing does not
+    use this helper.
+    """
     tokens: list[str] = []
     seen: set[str] = set()
-    for token in normalize_text(value).split():
+    for token in normalize_text(value, limit=limit).split():
         if token in _STOPWORDS or token in seen:
             continue
         if len(token) == 1 and not token.isdigit():
@@ -1222,9 +1233,9 @@ AREA_TERMS: dict[str, tuple[str, ...]] = {
 }
 
 
-def extract_areas(value: str) -> tuple[str, ...]:
+def extract_areas(value: str, *, limit: int = MAX_TEXT_CHARS) -> tuple[str, ...]:
     """Canonical RU/EN areas mentioned in the text, sorted and bounded."""
-    padded = f" {normalize_text(value)} "
+    padded = f" {normalize_text(value, limit=limit)} "
     found: list[str] = []
     for area, terms in AREA_TERMS.items():
         for term in terms:
@@ -1245,10 +1256,10 @@ _FILE_RE = re.compile(
 )
 
 
-def extract_files(value: str) -> tuple[str, ...]:
+def extract_files(value: str, *, limit: int = MAX_TEXT_CHARS) -> tuple[str, ...]:
     """Repository-relative file paths mentioned in the text (sorted, unique)."""
     found: set[str] = set()
-    for match in _FILE_RE.finditer(_clip(value)):
+    for match in _FILE_RE.finditer(_clip(value, limit)):
         path = match.group(1).replace("\\", "/")
         while path.startswith("./"):
             path = path[2:]
@@ -1279,16 +1290,16 @@ def _normalize_dep(name: str) -> str:
     return text.strip("-")
 
 
-def extract_deps(value: str) -> tuple[str, ...]:
+def extract_deps(value: str, *, limit: int = MAX_TEXT_CHARS) -> tuple[str, ...]:
     """Dependency names from install/pin/import forms and a known vocabulary."""
-    text = _clip(value)
+    text = _clip(value, limit)
     found: set[str] = set()
     for pattern in (_DEP_INSTALL_RE, _DEP_PIN_RE, _DEP_IMPORT_RE):
         for match in pattern.finditer(text):
             name = _normalize_dep(match.group(1))
             if name:
                 found.add(name)
-    for token in normalize_text(text).split():
+    for token in normalize_text(text, limit=limit).split():
         if token in _KNOWN_DEPS:
             found.add(token)
     return tuple(sorted(found)[:MAX_DEPS])
@@ -1317,13 +1328,13 @@ _KNOWN_VERSION_COMPONENTS = frozenset(
 )
 
 
-def extract_versions(value: str) -> tuple[tuple[str, str], ...]:
+def extract_versions(value: str, *, limit: int = MAX_TEXT_CHARS) -> tuple[tuple[str, str], ...]:
     """``(component, version)`` pairs; component is empty for a bare version.
 
     A name is kept only for an explicit pin (``name==1.2``) or a known
     runtime/dependency; «релиз 2.1» therefore yields ``("", "2.1")``.
     """
-    text = _clip(value)
+    text = _clip(value, limit)
     found: set[tuple[str, str]] = set()
     for match in _VERSION_TOKEN_RE.finditer(text):
         version = match.group(1)
@@ -1355,10 +1366,12 @@ def _request_fingerprint(
     body: str,
     alias: str,
     parent: int | None,
+    *,
+    limit: int = MAX_TEXT_CHARS,
 ) -> Fingerprint:
-    title_text = _clip(title)
-    details_text = _clip(details)
-    body_text = _clip(body)
+    title_text = _clip(title, limit)
+    details_text = _clip(details, limit)
+    body_text = _clip(body, limit)
     combined = "\n".join(
         part for part in (title_text, details_text, body_text) if part
     )
@@ -1372,12 +1385,12 @@ def _request_fingerprint(
         title=normalize_title(title_text, alias=alias),
         project=normalize_text(alias),
         parent=parent_number,
-        tokens=content_tokens(combined),
-        title_tokens=content_tokens(title_text),
-        areas=extract_areas(combined),
-        files=extract_files(combined),
-        deps=extract_deps(combined),
-        versions=extract_versions(combined),
+        tokens=content_tokens(combined, limit=limit),
+        title_tokens=content_tokens(title_text, limit=limit),
+        areas=extract_areas(combined, limit=limit),
+        files=extract_files(combined, limit=limit),
+        deps=extract_deps(combined, limit=limit),
+        versions=extract_versions(combined, limit=limit),
     )
 
 
@@ -1390,11 +1403,26 @@ def _jaccard(left: Iterable[Any], right: Iterable[Any]) -> float | None:
     return len(a & b) / len(a | b)
 
 
+def _group_versions(
+    values: tuple[tuple[str, str], ...],
+) -> dict[str, set[str]]:
+    grouped: dict[str, set[str]] = {}
+    for name, version in values:
+        grouped.setdefault(name, set()).add(version)
+    return grouped
+
+
 def _version_similarity(
     left: tuple[tuple[str, str], ...],
     right: tuple[tuple[str, str], ...],
 ) -> float | None:
-    lmap, rmap = dict(left), dict(right)
+    """Share of common component names whose version sets are equal.
+
+    Versions are grouped by name first: a flat ``dict`` would keep only the
+    last version of each component, so ``py 3.12 py 3.11`` against
+    ``py 3.12`` would wrongly score 1.0.
+    """
+    lmap, rmap = _group_versions(left), _group_versions(right)
     common = set(lmap) & set(rmap)
     if not common:
         return None
@@ -1587,6 +1615,10 @@ def _label_names(issue: dict[str, Any]) -> set[str]:
         labels = issue.get("labels") or []
     except Exception:  # noqa: BLE001
         return names
+    # GitHub normally sends a list, but a single label may arrive as a plain
+    # string or dict: iterate it as one item, never as characters/keys.
+    if isinstance(labels, (str, dict)):
+        labels = [labels]
     for item in labels:
         try:
             raw = item.get("name") if isinstance(item, dict) else item
@@ -1766,7 +1798,17 @@ class DedupConfig:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> DedupConfig:
-        source = os.environ if environ is None else environ
+        """Read the knobs from an explicit mapping, never from global state.
+
+        ``environ`` is required: ``None`` is rejected instead of falling back
+        to ``os.environ``, because the semantic section promises not to touch
+        the process environment.
+        """
+        if environ is None:
+            raise TypeError(
+                "environ must be an explicit Mapping; from_env never reads os.environ"
+            )
+        source = environ
         raw_mode = str(source.get("HARNESS_TEST_USER_DEDUP", "") or "").strip().lower()
         mode = raw_mode or DEFAULT_DEDUP_MODE
         if mode not in DEDUP_MODES:
@@ -1836,6 +1878,11 @@ def decide(
     closed witnesses of different classes are within ``margin`` (ambiguous →
     ``create``).  An exact title bypasses the threshold but never a veto.
     ``applied`` is true only in ``enforce`` mode.
+
+    The witness policy (which known requests may suppress a candidate) is
+    owned by #29/v2.  This function is deliberately not wired into the
+    ledger: do not connect it to ``test_user.py`` as is, and do not change
+    its policy without agreement on that issue.
     """
     if not isinstance(candidate, Fingerprint):
         raise TypeError("candidate must be a Fingerprint")

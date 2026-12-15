@@ -611,6 +611,41 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         )
         self.assertIsNone(tur.find_duplicate_request(candidate, view.comparable))
 
+    def test_identity_details_hash_covers_text_beyond_max_text_chars(self) -> None:
+        # Identity hashes must see the whole text: semantic helpers clip to
+        # MAX_TEXT_CHARS, but a tail difference past that limit still has to
+        # produce different fingerprints and never a duplicate.
+        prefix = "x" * tur.MAX_TEXT_CHARS
+        first = tur.request_identity(
+            {"key": "console.first", "title": "First", "details": prefix + "AAAA"},
+            alias="console",
+            title="[console] First",
+        )
+        second = tur.request_identity(
+            {"key": "console.second", "title": "Second", "details": prefix + "BBBB"},
+            alias="console",
+            title="[console] Second",
+        )
+        self.assertNotEqual(first.details_sha256, second.details_sha256)
+        self.assertNotEqual(
+            tur.fingerprint(prefix + "AAAA"),
+            tur.fingerprint(prefix + "BBBB"),
+        )
+        record = tur.RequestRecord(
+            repo="o/core",
+            issue=1,
+            parent=0,
+            identity=first,
+            state="open",
+            completed=False,
+            legacy=False,
+            source={},
+        )
+        self.assertIsNone(tur.find_duplicate_request(second, [record]))
+        # The semantic fingerprint still bounds its own excerpts.
+        semantic = _semantic_fp("huge", prefix + "AAAA")
+        self.assertLessEqual(len(semantic.tokens), tur.MAX_TOKENS)
+
     def test_real_64_vs_236_legacy_titles_match(self) -> None:
         issue_64 = legacy_issue(
             64,
@@ -2195,7 +2230,7 @@ class SemanticLedgerPhase0Test(unittest.TestCase):
         self.assertIn(("", "2.1"), tur.extract_versions("релиз v2.1"))
         self.assertEqual(
             tur.extract_versions("python 3.12"),
-            tur.extract_versions("python 3.12"),
+            (("python", "3.12"),),
         )
 
     def test_u07_fingerprint_fields(self) -> None:
@@ -2257,6 +2292,25 @@ class SemanticLedgerPhase0Test(unittest.TestCase):
         self.assertEqual(tur.score(_semantic_fp("bug", "python 3.13"), witness).veto, "version")
         self.assertEqual(tur.score(_semantic_fp("bug", "python 3.11"), witness).veto, "")
         self.assertEqual(tur.score(_semantic_fp("bug", "python 3.12"), witness).veto, "")
+
+    def test_version_similarity_groups_versions_by_component_name(self) -> None:
+        # A flat name -> version dict keeps only the last version, so the
+        # 3.11 mention disappears and this pair would wrongly score 1.0.
+        match = tur.score(
+            _semantic_fp("bug", "py 3.12 py 3.11"),
+            _semantic_witness(1, "bug", "py 3.12"),
+        )
+        self.assertEqual(dict(match.components).get("versions"), 0.0)
+        different = tur.score(
+            _semantic_fp("bug", "py 3.12"),
+            _semantic_witness(2, "bug", "py 3.11"),
+        )
+        self.assertEqual(dict(different.components).get("versions"), 0.0)
+        same = tur.score(
+            _semantic_fp("bug", "py 3.12"),
+            _semantic_witness(3, "bug", "py 3.12"),
+        )
+        self.assertEqual(dict(same.components).get("versions"), 1.0)
 
     def test_u11_veto_regression_against_completed(self) -> None:
         candidate = _semantic_fp("снова не работает логин", "регресс")
@@ -2337,6 +2391,22 @@ class SemanticLedgerPhase0Test(unittest.TestCase):
                 }
             ).kind,
             "completed",
+        )
+
+    def test_labels_given_as_a_string_or_dict_are_not_iterated(self) -> None:
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "labels": "harness:done"}).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "labels": {"name": "Harness:Done"}}
+            ).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "labels": "wontfix"}).kind,
+            "not_planned",
         )
 
     def test_u15_closure_weak_completed_unknown_open(self) -> None:
@@ -2495,6 +2565,8 @@ class SemanticLedgerPhase0Test(unittest.TestCase):
         self.assertEqual(bad_lookback.lookback_days, 365)
         off = tur.DedupConfig.from_env({"HARNESS_TEST_USER_DEDUP": "off"})
         self.assertEqual(off.mode, "off")
+        with self.assertRaises(TypeError):
+            tur.DedupConfig.from_env(None)  # type: ignore[arg-type]
 
     def test_u21_determinism_no_mutation_and_limits(self) -> None:
         issue = {
@@ -2530,7 +2602,12 @@ class SemanticLedgerPhase0Test(unittest.TestCase):
         self.assertLessEqual(len(fp_huge.tokens), tur.MAX_TOKENS)
         self.assertLessEqual(len(fp_huge.files), tur.MAX_FILES)
         self.assertIn("scripts/x.py", fp_huge.files)
-        self.assertLessEqual(len(tur.normalize_text(huge)), tur.MAX_TEXT_CHARS)
+        self.assertLessEqual(
+            len(tur.normalize_text(huge, limit=tur.MAX_TEXT_CHARS)),
+            tur.MAX_TEXT_CHARS,
+        )
+        # Without an explicit limit the identity contract keeps the full text.
+        self.assertGreater(len(tur.normalize_text(huge)), tur.MAX_TEXT_CHARS)
 
         log = tur.render_decision_log(candidate, first, limit=3)
         self.assertEqual(log, tur.render_decision_log(candidate, first, limit=3))
