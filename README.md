@@ -76,7 +76,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 | `scripts/smoke_model.py` | smoke одного маршрута (`--preflight`, `--deep`) |
 | `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 15 провайдеров: anyapi, cheapllm, kiwi, tokenreply, tavily, exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway, bazaarlink; секреты `*_API_KEY_1`): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
 | `scripts/egress-allowlist.sh` | iptables-белый список исходящих соединений контейнера |
-| `scripts/subagent_*.py` | субагенты: explore/review, atomic queue, route deadline |
+| `scripts/subagent_*.py` | субагенты: explore/review, atomic queue, route deadline; router endpoint через `HERMES_BASE_URL` (роль coding — только NVIDIA, fail-closed) |
 | `scripts/structured_memory.py`, `memory/playbook.md` | память агента (shadow / playbook / retrieved) |
 | `.github/workflows/agent.yml` | `work / agent` |
 | `.github/workflows/test-user.yml` | тестирующий юзер (vision-ревью живого сайта) |

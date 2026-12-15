@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -13,8 +15,10 @@ from unittest import mock
 import yaml
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+WORK_ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 
+from scripts import subagent_monitor  # noqa: E402
 from scripts.subagent_monitor import SubagentMonitor, load_chain_models  # noqa: E402
 from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,
@@ -292,6 +296,124 @@ class SubagentUsageAccountingTest(unittest.TestCase):
             text = self.monitor._call_nvidia("p", "s", 30, model="m/one", usage_cb=seen.append)
         self.assertEqual(text, "ok")
         self.assertEqual(seen, [{"prompt_tokens": 5, "completion_tokens": 6}])
+
+
+class SubagentMonitorEndpointEnvTest(unittest.TestCase):
+    """Монитор: router env добавляется только при base_url, иначе env прежний."""
+
+    def _monitor_env(self, base_url: str = "") -> dict[str, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            monitor = SubagentMonitor(
+                workspace=Path(tmp), api_key="key-123", models=["m"], base_url=base_url,
+            )
+            proc = mock.Mock(returncode=0, stdout=json.dumps({"ok": True, "content": "x"}), stderr="")
+            with mock.patch("subagent_monitor.subprocess.run", return_value=proc) as run:
+                monitor._call_nvidia("p", "s", 30, model="m")
+        return run.call_args.kwargs["env"]
+
+    def test_legacy_env_is_exact(self) -> None:
+        env = self._monitor_env()
+        self.assertEqual(
+            set(env),
+            {"PATH", "HOME", "NVIDIA_API_KEY", "NVIDIA_SUBAGENT_HTTP_TIMEOUT"},
+        )
+        self.assertEqual(env["NVIDIA_API_KEY"], "key-123")
+        self.assertNotIn("HERMES_BASE_URL", env)
+        self.assertNotIn("FREELLMAPI_KEY", env)
+
+    def test_router_env_adds_base_url_and_freellmapi_key(self) -> None:
+        env = self._monitor_env("http://127.0.0.1:3001/v1")
+        self.assertEqual(env["HERMES_BASE_URL"], "http://127.0.0.1:3001/v1")
+        self.assertEqual(env["FREELLMAPI_KEY"], "key-123")
+        self.assertEqual(env["NVIDIA_API_KEY"], "key-123")
+        self.assertEqual(env["NVIDIA_SUBAGENT_HTTP_TIMEOUT"], "25")
+
+    def test_cli_base_url_defaults_to_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"HERMES_BASE_URL": "http://127.0.0.1:3001/v1"}, clear=False), \
+                mock.patch("scripts.subagent_monitor.SubagentMonitor") as cls:
+            code = subagent_monitor.main([
+                "--workspace", tmp, "--api-key", "k",
+                "--chain", str(SCRIPTS / "model_chain.json"),
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(cls.call_args.kwargs["base_url"], "http://127.0.0.1:3001/v1")
+
+    def test_cli_base_url_flag_overrides_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"HERMES_BASE_URL": "http://127.0.0.1:3001/v1"}, clear=False), \
+                mock.patch("scripts.subagent_monitor.SubagentMonitor") as cls:
+            code = subagent_monitor.main([
+                "--workspace", tmp, "--api-key", "k",
+                "--chain", str(SCRIPTS / "model_chain.json"),
+                "--base-url", "http://127.0.0.1:4000/v1",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(cls.call_args.kwargs["base_url"], "http://127.0.0.1:4000/v1")
+
+
+class RunAgentShTest(unittest.TestCase):
+    """run_agent.sh: router-ветка монитора и fail-fast для относительного chain."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.script = SCRIPTS / "run_agent.sh"
+        cls.source = cls.script.read_text(encoding="utf-8")
+
+    def test_source_has_router_monitor_branch(self) -> None:
+        self.assertIn("HERMES_SUBAGENT_BASE_URL", self.source)
+        self.assertIn("--base-url", self.source)
+        self.assertIn("FREELLMAPI_KEY", self.source)
+        self.assertIn("host.docker.internal", self.source)
+        self.assertIn("127.0.0.1", self.source)
+        # --chain остаётся HERMES_CHAIN_FILE.
+        self.assertIn('--chain "${HERMES_CHAIN_FILE}"', self.source)
+
+    def _run_with_stub(self, tmp: Path, chain_value: str) -> tuple[subprocess.CompletedProcess, str]:
+        stub = tmp / "bin" / "python3"
+        stub.parent.mkdir(parents=True)
+        log = tmp / "python.log"
+        stub.write_text(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >> \"$PYTHON_STUB_LOG\"\nexit 0\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        prompt = tmp / "prompt.txt"
+        prompt.write_text("task", encoding="utf-8")
+        cwd = tmp / "cwd"
+        cwd.mkdir()
+        env = dict(os.environ)
+        env.update({
+            "PATH": f"{stub.parent}:{env.get('PATH', '/usr/bin:/bin')}",
+            "PYTHON_STUB_LOG": str(log),
+            "HERMES_CHAIN_FILE": chain_value,
+            "HERMES_BASE_URL": "",
+            "HERMES_SUBAGENT_BASE_URL": "",
+            "FREELLMAPI_KEY": "",
+            # Без ключа монитор не стартует: проверяем только резолв chain
+            # и вызов run_chain, без гонки cleanup'а фонового процесса.
+            "NVIDIA_API_KEY": "",
+        })
+        proc = subprocess.run(
+            ["bash", str(self.script), str(tmp), str(tmp / "ws"), str(tmp / "out"),
+             str(prompt), "target", "1", "sha"],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+        )
+        return proc, log.read_text(encoding="utf-8") if log.exists() else ""
+
+    def test_relative_chain_resolved_from_repo_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log = self._run_with_stub(Path(tmp), "scripts/model_chain.json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(str(WORK_ROOT / "scripts" / "model_chain.json"), log)
+            self.assertIn("not in CWD", proc.stdout)
+
+    def test_missing_relative_chain_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log = self._run_with_stub(Path(tmp), "scripts/does-not-exist.json")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("chain file not found", proc.stderr)
+            self.assertEqual(log, "")
 
 
 class AgentWorkflowSubagentParallelTest(unittest.TestCase):

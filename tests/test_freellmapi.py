@@ -25,6 +25,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import preflight_once  # noqa: E402
 import run_chain  # noqa: E402
+import subagent_once  # noqa: E402
 
 
 def route(**overrides):
@@ -198,6 +199,94 @@ class PreflightEndpointTest(unittest.TestCase):
             self.assertEqual(seen["auth"], "Bearer free-key-123")
             self.assertEqual(seen["body"]["model"], "auto")
             self.assertEqual(json.loads(stdout.getvalue())["ok"], True)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class SubagentEndpointTest(unittest.TestCase):
+    """subagent_once: тот же router-контракт, что у preflight_once."""
+
+    def test_resolve_endpoint_defaults_to_nvidia(self) -> None:
+        with mock.patch.dict(os.environ, {"HERMES_BASE_URL": ""}, clear=False):
+            url, keys = subagent_once.resolve_endpoint()
+        self.assertEqual(url, "https://integrate.api.nvidia.com/v1/chat/completions")
+        self.assertEqual(keys, ["NVIDIA_API_KEY"])
+
+    def test_resolve_endpoint_uses_base_url_with_key_priority(self) -> None:
+        with mock.patch.dict(os.environ, {"HERMES_BASE_URL": "http://localhost:3001/v1/"}, clear=False):
+            url, keys = subagent_once.resolve_endpoint()
+        self.assertEqual(url, "http://localhost:3001/v1/chat/completions")
+        self.assertEqual(keys, ["FREELLMAPI_KEY", "NVIDIA_API_KEY"])
+
+    def test_resolve_endpoint_rejects_garbage(self) -> None:
+        for bad in ("localhost:3001", "ftp://x/v1", "http://"):
+            with mock.patch.dict(os.environ, {"HERMES_BASE_URL": bad}, clear=False):
+                with self.assertRaises(RuntimeError, msg=bad):
+                    subagent_once.resolve_endpoint()
+
+    def test_missing_key_is_json_error_not_keyerror(self) -> None:
+        stdin = io.StringIO(json.dumps({"model": "auto", "messages": []}))
+        stdout = io.StringIO()
+        env = {"HERMES_BASE_URL": "", "NVIDIA_API_KEY": ""}
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("sys.stdin", stdin), \
+                mock.patch("sys.stdout", stdout):
+            code = subagent_once.main()
+        self.assertEqual(code, 1)
+        data = json.loads(stdout.getvalue())
+        self.assertFalse(data["ok"])
+        self.assertIn("missing API key", data["error"])
+        self.assertIn("NVIDIA_API_KEY", data["error"])
+
+    def test_subagent_against_local_router(self) -> None:
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                seen["path"] = self.path
+                seen["auth"] = self.headers.get("Authorization")
+                seen["body"] = json.loads(body)
+                payload = {
+                    "choices": [{"message": {"content": "router answer"}}],
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+                }
+                data = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):  # noqa: A002
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}/v1"
+            env = {
+                "HERMES_BASE_URL": base,
+                "FREELLMAPI_KEY": "free-key-123",
+                "NVIDIA_API_KEY": "",
+                "NVIDIA_SUBAGENT_HTTP_TIMEOUT": "10",
+            }
+            stdin = io.StringIO(json.dumps({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}))
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch("sys.stdin", stdin), \
+                    mock.patch("sys.stdout", stdout):
+                code = subagent_once.main()
+            self.assertEqual(code, 0, stdout.getvalue())
+            self.assertEqual(seen["path"], "/v1/chat/completions")
+            self.assertEqual(seen["auth"], "Bearer free-key-123")
+            self.assertEqual(seen["body"]["model"], "auto")
+            data = json.loads(stdout.getvalue())
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["content"], "router answer")
+            self.assertEqual(data["usage"], {"prompt_tokens": 7, "completion_tokens": 3})
         finally:
             server.shutdown()
             server.server_close()
