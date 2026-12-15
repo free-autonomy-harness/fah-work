@@ -279,18 +279,29 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          GW=$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null || true)
+          # N7: контейнер и volume привязаны к прогону (run id + attempt), чтобы
+          # не подхватить остатки предыдущего запуска на том же runner.
+          RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          CONTAINER="freellmapi-runner-${RUN_ID}"
+          VOLUME="freellmapi-data-${RUN_ID}"
+          # F2/N6: gateway берём из ПЕРВОГО IPAM.Config (не склеиваем все);
+          # fallback на default route не должен ронять шаг под pipefail.
+          GW=$(docker network inspect bridge --format '{{if .IPAM.Config}}{{(index .IPAM.Config 0).Gateway}}{{end}}' 2>/dev/null || true)
           if [ -z "${GW}" ]; then
-            GW=$(ip route default | awk '{print $3; exit}')
+            GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}' || true)
           fi
           if [ -z "${GW}" ]; then
             echo "FreeLLMAPI router: could not determine docker bridge gateway" >&2
             exit 1
           fi
           DIR="$RUNNER_TEMP/freellmapi"
+          # docker CLI читает --env-file сам, от имени runner, поэтому env-файл
+          # лежит вне $DIR: сам $DIR принадлежит uid 1000 контейнера.
+          ENV_FILE="$RUNNER_TEMP/freellmapi.env"
           mkdir -p "$DIR"
           ADMIN_PASSWORD=$(openssl rand -hex 24)
           ENCRYPTION_KEY=$(openssl rand -hex 32)
+          export ENCRYPTION_KEY
           export FREELLMAPI_ADMIN_PASSWORD="$ADMIN_PASSWORD"
           export FREELLMAPI_CONFIG_OUT="$DIR/config.json"
           python3 - <<'PY'
@@ -319,6 +330,14 @@ jobs:
               value = os.environ.get(env_name, "")
               if value:
                   keys.append({"platform": platform, "key": value, "label": "ci"})
+          # F3: search-only провайдеры (tavily/exa/firecrawl) не умеют чат, поэтому
+          # без chat-capable ключа роутер бесполезен. Падаем до docker run.
+          search_only = {"tavily", "exa", "firecrawl"}
+          if not any(item["platform"] not in search_only for item in keys):
+              raise SystemExit(
+                  "FreeLLMAPI router: no chat-capable provider keys in *_API_KEY_1 "
+                  "(search-only tavily/exa/firecrawl do not count); refusing to start"
+              )
           config = {
               "admin": {"email": "ci@freellmapi.local", "password": os.environ["FREELLMAPI_ADMIN_PASSWORD"]},
               "keys": keys,
@@ -327,54 +346,116 @@ jobs:
           with open(os.environ["FREELLMAPI_CONFIG_OUT"], "w", encoding="utf-8") as fh:
               json.dump(config, fh)
           PY
+          chmod 700 "$DIR"
           chmod 600 "$DIR/config.json"
+          # F1: контейнер стартует root-entrypoint'ом и дропается в node
+          # (uid/gid 1000), поэтому каталог и config принадлежат ему.
+          # Родителю нужен только traverse (o+x), без чтения.
+          sudo chown 1000:1000 "$DIR" "$DIR/config.json"
+          chmod o+x "$RUNNER_TEMP"
           {
             printf 'ENCRYPTION_KEY=%s\n' "$ENCRYPTION_KEY"
             printf 'FREEAPI_CONFIG_PATH=/run/freellmapi.config.json\n'
             printf 'NODE_ENV=production\n'
             printf 'PORT=3001\n'
-          } > "$DIR/router.env"
-          chmod 600 "$DIR/router.env"
-          IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72"
+          } > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          redact() {
+            # N4: единый пайплайн Start/Stop. В stderr и артефакт не должны
+            # уходить секреты роутера: значения *_API_KEY(_N), ENCRYPTION_KEY и
+            # admin-пароль (env или файлы роутера), длинные первыми.
+            python3 -c '
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+
+          def read(path):
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as fh:
+                      return fh.read()
+              except OSError:
+                  # $DIR принадлежит uid 1000 и закрыт 700: читаем через sudo.
+                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
+                  return proc.stdout if proc.returncode == 0 else ""
+
+
+          values = set()
+          for name, value in os.environ.items():
+              if not value:
+                  continue
+              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD"):
+                  values.add(value)
+          base, env_file = sys.argv[1], sys.argv[2]
+          try:
+              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
+          except ValueError:
+              config = {}
+          admin = (config.get("admin") or {}).get("password")
+          if admin:
+              values.add(str(admin))
+          for item in config.get("keys") or []:
+              if isinstance(item, dict) and item.get("key"):
+                  values.add(str(item["key"]))
+          for line in read(env_file).splitlines():
+              if line.startswith("ENCRYPTION_KEY="):
+                  values.add(line.split("=", 1)[1])
+          data = sys.stdin.buffer.read()
+          for secret in sorted(values, key=len, reverse=True):
+              data = data.replace(secret.encode(), b"[REDACTED]")
+          sys.stdout.buffer.write(data)
+          ' "$DIR" "$ENV_FILE"
+          }
+          IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72@sha256:98bfe870c08b266a4494206738f872ea2662b3efd5331a42c8ebf56835e27c1c"
           docker pull "$IMAGE"
-          docker run -d --name freellmapi-runner -p "${GW}:3001:3001" --env-file "$DIR/router.env" -v "$DIR/config.json:/run/freellmapi.config.json:ro" -v freellmapi-data:/app/server/data "$IMAGE"
+          docker run -d --name "$CONTAINER" -p "${GW}:3001:3001" --env-file "$ENV_FILE" -v "$DIR/config.json:/run/freellmapi.config.json:ro" -v "$VOLUME:/app/server/data" "$IMAGE"
           healthy=0
           for _ in $(seq 1 90); do
             if curl -fsS --max-time 5 "http://$GW:3001/api/ping" >/dev/null 2>&1; then
               healthy=1
               break
             fi
-            container_status=$(docker inspect --format '{{.State.Status}}' freellmapi-runner 2>/dev/null || true)
+            container_status=$(docker inspect --format '{{.State.Status}}' "$CONTAINER" 2>/dev/null || true)
             if [ "$container_status" = "exited" ] || [ "$container_status" = "dead" ]; then
               echo "FreeLLMAPI router container exited during startup" >&2
-              docker logs --tail 100 freellmapi-runner >&2 || true
+              docker logs --tail 100 "$CONTAINER" 2>&1 | redact >&2 || true
               exit 1
             fi
             sleep 2
           done
           if [ "$healthy" != "1" ]; then
             echo "FreeLLMAPI router did not become healthy within 180s" >&2
-            docker logs --tail 100 freellmapi-runner >&2 || true
+            docker logs --tail 100 "$CONTAINER" 2>&1 | redact >&2 || true
             exit 1
           fi
-          if ! TOKEN=$(curl -fsS --max-time 10 -X POST "http://$GW:3001/api/auth/login" -H 'Content-Type: application/json' -d "{\"email\":\"ci@freellmapi.local\",\"password\":\"$ADMIN_PASSWORD\"}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("token") or d.get("accessToken") or d.get("access_token") or "")'); then
+          # N10: строгая схема ответа login {token: nonempty string}; alias-поля
+          # (accessToken/access_token) не принимаются.
+          if ! TOKEN=$(curl -fsS --max-time 10 -X POST "http://$GW:3001/api/auth/login" -H 'Content-Type: application/json' -d "{\"email\":\"ci@freellmapi.local\",\"password\":\"$ADMIN_PASSWORD\"}" | python3 -c '
+          import json, sys
+          payload = json.load(sys.stdin)
+          token = payload.get("token")
+          if not isinstance(token, str) or not token:
+              sys.exit("login response: token must be a non-empty string")
+          print(token)
+          '); then
             echo "FreeLLMAPI router login failed" >&2
-            docker logs --tail 50 freellmapi-runner >&2 || true
+            docker logs --tail 50 "$CONTAINER" 2>&1 | redact >&2 || true
             exit 1
           fi
-          if [ -z "$TOKEN" ]; then
-            echo "FreeLLMAPI router login returned no token" >&2
-            docker logs --tail 50 freellmapi-runner >&2 || true
-            exit 1
-          fi
-          if ! UNIFIED=$(curl -fsS --max-time 10 "http://$GW:3001/api/settings/api-key" -H "Authorization: Bearer $TOKEN" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("apiKey") or (d.get("settings") or {}).get("apiKey") or d.get("api_key") or "")'); then
+          # N10: строгая схема api-key {apiKey: ^freellmapi-[0-9a-f]{48}$}; без
+          # alias-полей (settings.apiKey/api_key).
+          if ! UNIFIED=$(curl -fsS --max-time 10 "http://$GW:3001/api/settings/api-key" -H "Authorization: Bearer $TOKEN" | python3 -c '
+          import json, re, sys
+          payload = json.load(sys.stdin)
+          key = payload.get("apiKey")
+          if not isinstance(key, str) or not re.fullmatch(r"freellmapi-[0-9a-f]{48}", key):
+              sys.exit("api-key response: apiKey must match freellmapi-[0-9a-f]{48}")
+          print(key)
+          '); then
             echo "FreeLLMAPI router unified key request failed" >&2
-            docker logs --tail 50 freellmapi-runner >&2 || true
-            exit 1
-          fi
-          if [ -z "$UNIFIED" ]; then
-            echo "FreeLLMAPI router returned an empty unified key" >&2
-            docker logs --tail 50 freellmapi-runner >&2 || true
+            docker logs --tail 50 "$CONTAINER" 2>&1 | redact >&2 || true
             exit 1
           fi
           echo "::add-mask::$UNIFIED"
@@ -438,13 +519,70 @@ jobs:
 
       - name: Stop FreeLLMAPI router
         if: always() && inputs.llm == 'freellmapi'
+        timeout-minutes: 5
         run: |
+          set -uo pipefail
+          # N7: те же run-scoped имена, что в Start (run id + attempt).
+          RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          CONTAINER="freellmapi-runner-${RUN_ID}"
+          VOLUME="freellmapi-data-${RUN_ID}"
+          DIR="$RUNNER_TEMP/freellmapi"
+          ENV_FILE="$RUNNER_TEMP/freellmapi.env"
+          redact() {
+            # N4: единый пайплайн Start/Stop. В stderr и артефакт не должны
+            # уходить секреты роутера: значения *_API_KEY(_N), ENCRYPTION_KEY и
+            # admin-пароль (env или файлы роутера), длинные первыми.
+            python3 -c '
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+
+          def read(path):
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as fh:
+                      return fh.read()
+              except OSError:
+                  # $DIR принадлежит uid 1000 и закрыт 700: читаем через sudo.
+                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
+                  return proc.stdout if proc.returncode == 0 else ""
+
+
+          values = set()
+          for name, value in os.environ.items():
+              if not value:
+                  continue
+              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD"):
+                  values.add(value)
+          base, env_file = sys.argv[1], sys.argv[2]
+          try:
+              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
+          except ValueError:
+              config = {}
+          admin = (config.get("admin") or {}).get("password")
+          if admin:
+              values.add(str(admin))
+          for item in config.get("keys") or []:
+              if isinstance(item, dict) and item.get("key"):
+                  values.add(str(item["key"]))
+          for line in read(env_file).splitlines():
+              if line.startswith("ENCRYPTION_KEY="):
+                  values.add(line.split("=", 1)[1])
+          data = sys.stdin.buffer.read()
+          for secret in sorted(values, key=len, reverse=True):
+              data = data.replace(secret.encode(), b"[REDACTED]")
+          sys.stdout.buffer.write(data)
+          ' "$DIR" "$ENV_FILE"
+          }
           mkdir -p out
-          docker logs freellmapi-runner > out/freellmapi.log 2>&1 || true
+          # N4: артефакт пишется только через redaction-пайплайн.
+          docker logs "$CONTAINER" 2>&1 | redact > out/freellmapi.log || true
           tail -c 204800 out/freellmapi.log > out/freellmapi.log.tmp || true
           mv out/freellmapi.log.tmp out/freellmapi.log || true
-          docker rm -f freellmapi-runner || true
-          docker volume rm -f freellmapi-data || true
+          docker rm -f "$CONTAINER" || true
+          docker volume rm -f "$VOLUME" || true
 
       - name: Install gitleaks
         if: always()
