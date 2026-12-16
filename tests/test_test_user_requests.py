@@ -2169,8 +2169,8 @@ def _semantic_witness(
     body: str = "",
     alias: str = "",
     closure: str = "open",
-) -> tur.Witness:
-    return tur.Witness(
+) -> tur.SemanticWitness:
+    return tur.SemanticWitness(
         _semantic_fp(title, details, body, alias),
         closure=closure,
         number=number,

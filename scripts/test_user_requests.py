@@ -1060,7 +1060,7 @@ class Fingerprint:
 
 
 @dataclass(frozen=True)
-class Witness:
+class SemanticWitness:
     """A known request the candidate may duplicate."""
 
     fingerprint: Fingerprint
@@ -1457,11 +1457,11 @@ def _has_regression_markers(fingerprint_value: Fingerprint) -> bool:
     return False
 
 
-def _witness_number(witness: Witness) -> int | None:
+def _witness_number(witness: SemanticWitness) -> int | None:
     return witness.number if witness.number is not None else witness.fingerprint.number
 
 
-def score(candidate: Fingerprint, witness: Witness) -> MatchScore:
+def score(candidate: Fingerprint, witness: SemanticWitness) -> MatchScore:
     """Weighted similarity of a candidate against one witness.
 
     Hard gates set ``veto`` (project/parent/self, disjoint areas/files/deps,
@@ -1470,8 +1470,8 @@ def score(candidate: Fingerprint, witness: Witness) -> MatchScore:
     """
     if not isinstance(candidate, Fingerprint):
         raise TypeError("candidate must be a Fingerprint")
-    if not isinstance(witness, Witness):
-        raise TypeError("witness must be a Witness")
+    if not isinstance(witness, SemanticWitness):
+        raise TypeError("witness must be a SemanticWitness")
     other = witness.fingerprint
     witness_number = _witness_number(witness)
 
@@ -1860,7 +1860,7 @@ def threshold_for(closure: str, base: float = BASE_THRESHOLD) -> float:
 
 # --- decision --------------------------------------------------------------
 
-def _decision_key(item: tuple[float, Witness, float, bool, bool]) -> tuple[Any, ...]:
+def _decision_key(item: tuple[float, SemanticWitness, float, bool, bool]) -> tuple[Any, ...]:
     total, witness, _threshold, _exact, _qualifies = item
     number = _witness_number(witness)
     return (-total, number if number is not None else 10**9, witness.closure)
@@ -1868,7 +1868,7 @@ def _decision_key(item: tuple[float, Witness, float, bool, bool]) -> tuple[Any, 
 
 def decide(
     candidate: Fingerprint,
-    witnesses: Iterable[Witness],
+    witnesses: Iterable[SemanticWitness],
     config: DedupConfig | None = None,
 ) -> MatchDecision:
     """Deterministic dedup decision for a candidate against known witnesses.
@@ -1891,9 +1891,9 @@ def decide(
     if not isinstance(config, DedupConfig):
         raise TypeError("config must be a DedupConfig")
 
-    witness_list = [item for item in witnesses or [] if isinstance(item, Witness)]
-    scored: list[tuple[float, Witness, float, bool, bool]] = []
-    vetoed: list[tuple[Witness, MatchScore]] = []
+    witness_list = [item for item in witnesses or [] if isinstance(item, SemanticWitness)]
+    scored: list[tuple[float, SemanticWitness, float, bool, bool]] = []
+    vetoed: list[tuple[SemanticWitness, MatchScore]] = []
     for witness in witness_list:
         match = score(candidate, witness)
         if match.veto:
@@ -1919,7 +1919,7 @@ def decide(
 
     def build(
         action: str,
-        item: tuple[float, Witness, float, bool, bool] | None,
+        item: tuple[float, SemanticWitness, float, bool, bool] | None,
         reasons: tuple[str, ...],
     ) -> MatchDecision:
         number = _witness_number(item[1]) if item else None
