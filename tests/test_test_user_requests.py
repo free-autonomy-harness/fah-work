@@ -867,6 +867,155 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         self.assertLess(len(marker), 400)
         self.assertNotIn("Do it", marker)
 
+    def test_closed_not_planned_request_is_a_completed_witness(self) -> None:
+        rejected = marked_issue(
+            244, "[console] Rejected", "old details",
+            key="console.create_repository", state="closed",
+        )
+        rejected["state_reason"] = "not_planned"
+        view = tur.reconcile_request_ledger(
+            [rejected], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [244])
+        self.assertTrue(view.comparable[0].completed)
+        self.assertEqual(view.duplicates, [])
+
+    def test_closed_not_planned_same_key_blocks_create(self) -> None:
+        rejected = marked_issue(
+            244, "[console] Rejected", "old details",
+            key="console.create_repository", state="closed",
+        )
+        rejected["state_reason"] = "not_planned"
+        gh = LedgerFakeGH([rejected])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, summary = self._run_main(gh, Path(tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertTrue(summary["queued"][0]["duplicate"])
+        self.assertEqual(summary["queued"][0]["duplicate_reason"], "key")
+        self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#244")
+        self.assertTrue(summary["queued"][0]["completed"])
+
+    def test_closed_witness_with_other_key_does_not_block(self) -> None:
+        closed_other = marked_issue(
+            245, "[console] Other", "other details",
+            key="console.other_request", state="closed",
+        )
+        gh = LedgerFakeGH([closed_other])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, summary = self._run_main(gh, Path(tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 1)
+        self.assertFalse(summary["queued"][0]["duplicate"])
+
+    def test_closed_request_with_retry_label_allows_create(self) -> None:
+        retry = marked_issue(
+            244, "[console] Rejected", "old details",
+            key="console.create_repository", state="closed",
+            labels=["harness:retry"],
+        )
+        retry["state_reason"] = "not_planned"
+        view = tur.reconcile_request_ledger(
+            [retry], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual(view.comparable, [])
+        gh = LedgerFakeGH([retry])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, summary = self._run_main(gh, Path(tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 1)
+        self.assertFalse(summary["queued"][0]["duplicate"])
+
+    def test_reopened_request_is_unresolved_and_blocks_create(self) -> None:
+        reopened = marked_issue(
+            244, "[console] Rejected", "old details",
+            key="console.create_repository", state="open",
+        )
+        gh = LedgerFakeGH([reopened])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, summary = self._run_main(gh, Path(tmp))
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertTrue(summary["queued"][0]["duplicate"])
+        self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#244")
+        self.assertEqual(summary["ledger"]["unresolved"], 1)
+
+    def test_open_duplicates_collapse_to_minimal_canonical_issue(self) -> None:
+        higher = marked_issue(93, "[console] Same", "second", key="console.same")
+        lower = marked_issue(92, "[console] Same", "first", key="console.same")
+        # GitHub lists newest first: canonical must still be the smallest number.
+        view = tur.reconcile_request_ledger(
+            [higher, lower], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [92])
+        self.assertEqual([record.issue for record in view.comparable], [92])
+        self.assertEqual([record.issue for record in view.duplicates], [93])
+        self.assertEqual(view.duplicates[0].duplicate_of, 92)
+
+    def test_open_duplicate_collapse_is_reported_in_run_artifact(self) -> None:
+        higher = marked_issue(
+            93, "[console] Same", "second", key="console.create_repository"
+        )
+        lower = marked_issue(
+            92, "[console] Same", "first", key="console.create_repository"
+        )
+        gh = LedgerFakeGH([higher, lower])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            ledger = json.loads(
+                (out / tur.LEDGER_FILENAME).read_text(encoding="utf-8")
+            )
+            dedup = json.loads(
+                (out / tur.DEDUP_FILENAME).read_text(encoding="utf-8")
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.created, 0)
+        self.assertEqual(summary["ledger"]["unresolved"], 1)
+        self.assertEqual([item["issue"] for item in ledger["requests"]], [92])
+        self.assertEqual(dedup["duplicates"], [
+            {
+                "key": "console.create_repository",
+                "reason": "open_duplicate",
+                "duplicate_of": "o/core#92",
+            },
+            {
+                "key": "console.create_repository",
+                "reason": "key",
+                "duplicate_of": "o/core#92",
+            },
+        ])
+
+    def test_live_shape_closed_244_and_open_286_share_a_key(self) -> None:
+        open_286 = marked_issue(
+            286, "[console] Fix lock", "new details",
+            key="console.create_repository",
+        )
+        closed_244 = marked_issue(
+            244, "[console] Resolve deps", "old details",
+            key="console.create_repository", state="closed",
+        )
+        closed_244["state_reason"] = "not_planned"
+        view = tur.reconcile_request_ledger(
+            [open_286, closed_244], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        # An already-open recreated issue stays visible; the closed original is
+        # a witness.  Nothing is auto-closed or hidden.
+        self.assertEqual([record.issue for record in view.unresolved], [286])
+        self.assertEqual([record.issue for record in view.comparable], [286, 244])
+        candidate = tur.request_identity(
+            {"key": "console.create_repository", "title": "Another", "details": "other"},
+            alias="console",
+            title="[console] Another",
+        )
+        duplicate = tur.find_duplicate_request(candidate, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[1], "key")
+
     def _run_main(
         self,
         gh: LedgerFakeGH,

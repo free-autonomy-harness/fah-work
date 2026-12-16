@@ -1134,6 +1134,15 @@ def main(argv: list[str] | None = None) -> int:
             f"{ledger_error}; new task creation is disabled",
             file=sys.stderr,
         )
+    if ledger_view is not None:
+        # Открытые дубли с одинаковым key схлопнуты в canonical issue:
+        # объясняем это в run-level dedup artifact, ничего не закрывая.
+        for record in ledger_view.duplicates:
+            duplicate_results.append(DuplicateResult(
+                key=record.identity.key,
+                reason="open_duplicate",
+                duplicate_of=f"{record.repo}#{record.duplicate_of}",
+            ))
 
     if not args.dry_run:
         # Полный вердикт в учредительное issue: по нему core-карточка

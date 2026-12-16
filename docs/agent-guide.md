@@ -66,8 +66,14 @@ GitHub job 360 мин.
 - `scripts/test_user_requests.py` строит **rebuilt materialized view** запросов:
   GitHub (`issues?state=all`) — source of truth, локальный ledger состояние не
   коммитит.
-- В unresolved ledger попадают только открытые запросы. Закрытый
-  `harness:done` issue удаляется из unresolved, но может подтвердить дубль.
+- В unresolved ledger попадают только открытые запросы. Любой закрытый
+  issue (независимо от `state_reason`, не только `harness:done`) удаляется из
+  unresolved, но остаётся duplicate witness: отклонённый владельцем запрос не
+  пересоздаётся автоматически. Retry — только явный: reopen issue или label
+  `harness:retry` на закрытом issue (тогда witness не учитывается).
+- Открытые дубли с одинаковым canonical key схлопываются: canonical issue —
+  минимальный номер, остальные получают `duplicate_of`, не считаются
+  unresolved и не закрываются автоматически.
 - Identity запроса: короткий key (`console.create_repository`), нормализованный
   title и fingerprint details; marker хранится в body issue.
 - Legacy issue без marker учитываются по `target:<alias>`; parent marker
@@ -83,7 +89,8 @@ GitHub job 360 мин.
 - `out/test-user-ledger.json` (только unresolved, без body/transcript) и
   компактный `out/test-user-dedup.json` попадают в существующий artifact
   workflow. Для duplicate в dedup-файле есть `duplicate_of` (`repo#issue`),
-  `reason` (`key` / `legacy_key` / `title` / `details`) и canonical `key`.
+  `reason` (`key` / `legacy_key` / `title` / `details` / `open_duplicate`) и
+  canonical `key`.
 
 ## Диагностика и секреты
 
