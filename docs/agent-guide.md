@@ -81,8 +81,14 @@ Watchdog простоя маршрута: раз в минуту (`HEARTBEAT_SEC
 - В unresolved ledger попадают только открытые запросы. Любой закрытый
   issue (независимо от `state_reason`, не только `harness:done`) удаляется из
   unresolved, но остаётся duplicate witness: отклонённый владельцем запрос не
-  пересоздаётся автоматически. Retry — только явный: reopen issue или label
-  `harness:retry` на закрытом issue (тогда witness не учитывается).
+  пересоздаётся автоматически. Предикат witness'а — `resolved`
+  (`state == "closed"`), а `completed = resolved and harness:done` — только
+  классификация done/rejected для отчёта (закрытый `not_planned`:
+  `resolved=true, completed=false`); линковка закрытого witness'а запрещена
+  по `resolved`. Retry-событие — только `closed` + `harness:retry`: такой
+  issue не witness и попадает в `retries[]` dedup-артефакта. Открытый issue
+  с `harness:retry` или `state_reason="reopened"` имеет `retry=true`, но
+  остаётся canonical/open witness и в `retries[]` не попадает.
 - Открытые дубли с одинаковым canonical key схлопываются: canonical issue —
   минимальный номер, остальные получают `duplicate_of`, не считаются
   unresolved и не закрываются автоматически.
@@ -100,9 +106,17 @@ Watchdog простоя маршрута: раз в минуту (`HEARTBEAT_SEC
   друг друга. `cancel-in-progress: false` сохранён (окно PR#9).
 - `out/test-user-ledger.json` (только unresolved, без body/transcript) и
   компактный `out/test-user-dedup.json` попадают в существующий artifact
-  workflow. Для duplicate в dedup-файле есть `duplicate_of` (`repo#issue`),
-  `reason` (`key` / `legacy_key` / `title` / `details` / `open_duplicate`) и
-  canonical `key`.
+  workflow. Witness для кандидата выбирается детерминированно по тирам:
+  open canonical → closed done (`closed_done`) → closed rejected
+  (`closed_rejected`); любой closed подавляет по совпадению `key` (также
+  title/details), классификация done/rejected меняет только
+  `reason`/`witness_class`. В dedup-файле для подавления есть `duplicate_of`
+  (`repo#issue` первичного witness'а), `also` (остальные совпавшие
+  witness'ы), `reason` (`open_key` / `open_title` / `open_details` /
+  `closed_done` / `closed_rejected` / `legacy_key` / `open_duplicate`),
+  `match`, `witness_class`, `state`, `state_reason`, `completed`, `url`,
+  `retry` и canonical `key`; `retries[]` содержит только
+  `closed` + `harness:retry` с `reason="harness:retry"`.
 
 ## Диагностика и секреты
 

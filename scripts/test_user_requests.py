@@ -19,8 +19,10 @@ from typing import Any, Iterable
 
 REQUEST_MARKER = "<!-- harness-test-user-request v1"
 LEDGER_VERSION = 1
+DEDUP_VERSION = 2
 LEDGER_FILENAME = "test-user-ledger.json"
 DEDUP_FILENAME = "test-user-dedup.json"
+DONE_LABEL = "harness:done"
 # Explicit retry opt-out: a closed request carrying this label is not a
 # duplicate witness, so a fresh request with the same key may be created.
 # Reopening the closed issue is the other explicit retry route.
@@ -161,18 +163,83 @@ class RequestIdentity:
 
 @dataclass(frozen=True)
 class DuplicateResult:
-    """Compact explanation of a request that was not created."""
+    """Compact explanation of a request that was not created.
+
+    ``reason`` is the v3 tier reason (``open_key``/``closed_done``/…);
+    ``match`` is the match kind (``key``/``title``/``details``) that fired.
+    ``duplicate_of`` always names the primary witness ``repo#issue``;
+    ``also`` lists the remaining matched witnesses (never a closed
+    ``harness:retry`` record, which lives only in ``retries[]``).
+    """
 
     key: str
     reason: str
     duplicate_of: str
+    match: str = ""
+    witness_class: str = ""
+    also: tuple[str, ...] = ()
+    state: str = ""
+    state_reason: str = ""
+    completed: bool = False
+    url: str = ""
+    retry: bool = False
 
-    def as_dict(self) -> dict[str, str]:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "key": self.key,
             "reason": self.reason,
+            "match": self.match,
+            "witness_class": self.witness_class,
             "duplicate_of": self.duplicate_of,
+            "also": list(self.also),
+            "state": self.state,
+            "state_reason": self.state_reason,
+            "completed": self.completed,
+            "url": self.url,
+            "retry": self.retry,
         }
+
+    @classmethod
+    def from_witness(
+        cls, witness: Witness, *, key: str
+    ) -> DuplicateResult:
+        """Dedup entry for a suppressed candidate, from its primary witness."""
+        primary = witness.primary
+        return cls(
+            key=key,
+            reason=witness.reason,
+            duplicate_of=primary.ref,
+            match=witness.match,
+            witness_class=witness.witness_class,
+            also=tuple(record.ref for record in witness.also),
+            state=primary.state,
+            state_reason=primary.state_reason,
+            completed=primary.completed,
+            url=primary.url,
+            retry=primary.retry,
+        )
+
+    @classmethod
+    def from_open_duplicate(cls, record: RequestRecord) -> DuplicateResult:
+        """Dedup entry for an open duplicate collapsed into its canonical.
+
+        The state fields describe the collapsed duplicate record itself;
+        ``duplicate_of`` points at the canonical (minimal open) issue.
+        This is not a candidate suppression.
+        """
+        return cls(
+            key=record.identity.key,
+            reason="open_duplicate",
+            duplicate_of=f"{record.repo}#{record.duplicate_of}",
+            match="key",
+            witness_class=record.witness_class,
+            also=(),
+            state=record.state,
+            state_reason=record.state_reason,
+            completed=record.completed,
+            url=record.url,
+            retry=record.retry,
+        )
 
 
 def request_identity(
@@ -319,18 +386,62 @@ def identity_from_issue(
 
 @dataclass(frozen=True)
 class RequestRecord:
+    """One request issue rebuilt from GitHub.
+
+    Lifecycle definitions (spec §1.1): ``resolved = state == "closed"`` is
+    the witness predicate (any closed request, done or rejected, suppresses
+    a duplicate by key/title/details and is never re-linked or reopened);
+    ``completed = resolved and "harness:done" in labels`` is only the
+    done-vs-rejected classification for the report, never the witness
+    predicate; ``rejected = resolved and not completed``; ``retry`` is
+    ``"harness:retry" in labels or state_reason == "reopened"`` — but only
+    ``closed`` + ``harness:retry`` is a retry *event* (excluded from
+    witnesses, listed in ``retries[]``), while an open record with
+    ``retry=true`` stays a canonical/open witness outside ``retries[]``.
+    """
+
     repo: str
     issue: int
     parent: int
     identity: RequestIdentity
-    state: str
-    # A closed request (done or rejected) is resolved: it witnesses a duplicate
-    # but is never re-linked or re-created as a live task.
-    completed: bool
-    legacy: bool
-    source: dict[str, Any]
+    state: str              # "open" | "closed"
+    state_reason: str = ""  # "completed" | "not_planned" | "reopened" | ""
+    resolved: bool = False  # state == "closed" (the witness predicate)
+    completed: bool = False  # resolved and harness:done (classification only)
+    retry: bool = False     # label harness:retry or state_reason == "reopened"
+    legacy: bool = False
+    source: dict[str, Any] = field(default_factory=dict)
     # For a collapsed open duplicate: the canonical issue number it repeats.
     duplicate_of: int = 0
+
+    @property
+    def rejected(self) -> bool:
+        """Closed without ``harness:done`` — classification, not a predicate."""
+        return self.resolved and not self.completed
+
+    @property
+    def witness_class(self) -> str:
+        """Witness tier: ``open`` / ``closed_done`` / ``closed_rejected``."""
+        if self.state != "closed":
+            return "open"
+        return "closed_done" if self.completed else "closed_rejected"
+
+    @property
+    def retry_event(self) -> bool:
+        """True only for ``closed`` + ``harness:retry`` (a retries[] entry)."""
+        if self.state != "closed":
+            return False
+        labels = {label.lower() for label in issue_labels(self.source or {})}
+        return RETRY_LABEL.lower() in labels
+
+    @property
+    def ref(self) -> str:
+        return f"{self.repo}#{self.issue}"
+
+    @property
+    def url(self) -> str:
+        html_url = str((self.source or {}).get("html_url") or "")
+        return html_url or f"https://github.com/{self.repo}/issues/{self.issue}"
 
     def ledger_entry(self) -> dict[str, Any]:
         return {
@@ -350,6 +461,10 @@ class LedgerView:
     comparable: list[RequestRecord]
     # Open issues with the same key as a smaller-numbered canonical issue.
     duplicates: list[RequestRecord] = field(default_factory=list)
+    # Closed + harness:retry records only: excluded from witnesses, so the
+    # same key may be requested again. Open retry/reopened records are
+    # canonical witnesses and never appear here.
+    retries: list[RequestRecord] = field(default_factory=list)
 
     def ledger_payload(self) -> dict[str, Any]:
         return {
@@ -376,14 +491,20 @@ def reconcile_request_ledger(
 
     Every closed request is a resolved duplicate witness, whatever its
     ``state_reason``: an owner may reject a request (``not_planned``) and a
-    later run must not silently recreate it.  Retry is explicit only: reopen
-    the closed issue, or put ``harness:retry`` on it to opt out of the witness.
+    later run must not silently recreate it.  ``completed`` narrows to the
+    done classification (``closed`` + ``harness:done``); a rejected closed
+    request has ``resolved=True, completed=False``.  Retry is explicit only
+    for a closed record: ``closed`` + ``harness:retry`` is not a witness and
+    lands in ``retries[]`` so the same key may be requested again.  An open
+    record with ``harness:retry`` or ``state_reason="reopened"`` keeps
+    ``retry=true`` but stays a canonical/open witness outside ``retries[]``.
 
     Open requests are unresolved, but several open issues with one canonical
     key collapse into one deterministic canonical issue (the smallest number);
     the rest are reported as ``duplicate_of`` and never grow the ledger.
     """
     records: list[RequestRecord] = []
+    retries: list[RequestRecord] = []
     for issue in issues or []:
         if not isinstance(issue, dict) or issue.get("pull_request"):
             continue
@@ -409,21 +530,29 @@ def reconcile_request_ledger(
         parent = issue_parent(body)
         parent_number = parent[1] if parent and parent[0] == parent_repo else 0
         state = str(issue.get("state") or "").strip().lower()
+        state_reason = str(issue.get("state_reason") or "").strip().lower()
         labels = {label.lower() for label in issue_labels(issue)}
-        if state == "closed" and RETRY_LABEL.lower() in labels:
-            # Explicit retry opt-out: not a witness, so the same key may be
-            # requested again (the label is removed by the operator).
-            continue
+        resolved = state == "closed"
         record = RequestRecord(
             repo=repo,
             issue=number,
             parent=parent_number,
             identity=identity,
             state=state,
-            completed=state == "closed",
+            state_reason=state_reason,
+            resolved=resolved,
+            completed=resolved and DONE_LABEL.lower() in labels,
+            retry=RETRY_LABEL.lower() in labels or state_reason == "reopened",
             legacy=legacy,
             source=issue,
         )
+        if record.retry_event:
+            # Explicit retry opt-out (closed + harness:retry only): not a
+            # witness, so the same key may be requested again (the label is
+            # removed by the operator).  Open + label / reopened records
+            # keep retry=true above but stay canonical open witnesses.
+            retries.append(record)
+            continue
         if state in {"open", "closed"}:
             records.append(record)
 
@@ -457,29 +586,139 @@ def reconcile_request_ledger(
         unresolved=unresolved,
         comparable=comparable,
         duplicates=duplicates,
+        retries=retries,
     )
+
+
+@dataclass(frozen=True)
+class Witness:
+    """The matched record that suppresses a candidate, plus the rest.
+
+    ``primary`` wins by tier priority (below); ``also`` holds the remaining
+    matched witnesses in the same deterministic order.  ``reason`` is the
+    v3 tier reason, ``match`` the match kind, ``witness_class`` the tier of
+    the primary.
+    """
+
+    primary: RequestRecord
+    also: list[RequestRecord]
+    reason: str
+    match: str              # "key" | "title" | "details"
+    witness_class: str      # "open" | "closed_done" | "closed_rejected"
+
+
+def _tier_priority(record: RequestRecord) -> int:
+    """Tier order: open canonical (1) > closed done (2) > closed rejected (3)."""
+    if record.state != "closed":
+        return 0
+    return 1 if record.completed else 2
+
+
+def _match_kind(
+    candidate: RequestIdentity, record: RequestRecord
+) -> str | None:
+    """Match kind for one record; label order is key > title > details."""
+    if candidate.key and candidate.key == record.identity.key:
+        return "key"
+    if candidate.title and candidate.title == record.identity.title:
+        return "title"
+    if (
+        candidate.details_sha256
+        and candidate.details_sha256 != EMPTY_DETAILS_FINGERPRINT
+        and candidate.details_sha256 == record.identity.details_sha256
+    ):
+        return "details"
+    return None
+
+
+def _witness_reason(record: RequestRecord, match: str) -> str:
+    """V3 reason for a matched witness (spec §2.3 table)."""
+    if match == "key" and record.legacy:
+        return "legacy_key"
+    if record.state != "closed":
+        return f"open_{match}"
+    return "closed_done" if record.completed else "closed_rejected"
+
+
+def select_witness(
+    candidate: RequestIdentity,
+    records: Iterable[RequestRecord],
+) -> Witness | None:
+    """Select the deterministic witness suppressing ``candidate``, if any.
+
+    The match predicate is identical for every tier — key (including an
+    inferred legacy key), normalized title, or a non-empty details
+    fingerprint — so any closed record (done or rejected) suppresses by
+    key alone.  Only the choice among several matches is tiered: open
+    canonical first, then closed done, then closed rejected; within a
+    tier the smallest issue number wins, regardless of listing order.
+
+    Closed ``harness:retry`` records are retry events, never witnesses
+    (they are not in ``also`` either).  Open non-canonical duplicates do
+    not participate: only the minimal open issue per key is considered,
+    the rest are ``open_duplicate`` records.  An open record with
+    ``retry=true`` (label or reopened) stays a canonical witness.
+    """
+    materialized = list(records)
+    canonical_open: dict[str, int] = {}
+    for record in materialized:
+        if record.state == "closed" or not record.identity.key:
+            continue
+        current = canonical_open.get(record.identity.key)
+        if current is None or record.issue < current:
+            canonical_open[record.identity.key] = record.issue
+
+    matches: list[tuple[RequestRecord, str]] = []
+    for record in materialized:
+        if record.retry_event:
+            continue
+        if (
+            record.state != "closed"
+            and record.identity.key
+            and canonical_open.get(record.identity.key) != record.issue
+        ):
+            continue
+        match = _match_kind(candidate, record)
+        if match is not None:
+            matches.append((record, match))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (_tier_priority(item[0]), item[0].issue))
+    primary, match = matches[0]
+    return Witness(
+        primary=primary,
+        also=[record for record, _ in matches[1:]],
+        reason=_witness_reason(primary, match),
+        match=match,
+        witness_class=primary.witness_class,
+    )
+
+
+def queued_duplicate_reason(witness: Witness) -> str:
+    """Match-kind label kept in ``queued[].duplicate_reason`` for compatibility.
+
+    The dedup artifact carries the v3 tier ``reason``; the queued summary
+    historically reports the match kind (``key``/``title``/``details``),
+    with ``legacy_key`` for an inferred legacy key match.
+    """
+    if witness.match == "key" and witness.primary.legacy:
+        return "legacy_key"
+    return witness.match
 
 
 def find_duplicate_request(
     candidate: RequestIdentity,
     records: Iterable[RequestRecord],
 ) -> tuple[RequestRecord, str] | None:
-    """Find a duplicate by canonical key, normalized title, or details hash."""
-    details_match = bool(
-        candidate.details_sha256
-        and candidate.details_sha256 != EMPTY_DETAILS_FINGERPRINT
-    )
-    for record in records:
-        if candidate.title and candidate.title == record.identity.title:
-            return record, "title"
-        if candidate.key and candidate.key == record.identity.key:
-            return record, "legacy_key" if record.legacy else "key"
-        if (
-            details_match
-            and candidate.details_sha256 == record.identity.details_sha256
-        ):
-            return record, "details"
-    return None
+    """Backward-compatible wrapper over :func:`select_witness`.
+
+    Returns ``(primary_record, match_kind)`` where the second element is
+    the historical queued label (see :func:`queued_duplicate_reason`).
+    """
+    witness = select_witness(candidate, records)
+    if witness is None:
+        return None
+    return witness.primary, queued_duplicate_reason(witness)
 
 
 def append_created_request(
@@ -502,7 +741,10 @@ def append_created_request(
         parent=int(parent_issue),
         identity=identity,
         state="open",
+        state_reason="",
+        resolved=False,
         completed=False,
+        retry=False,
         legacy=False,
         source=source,
     )
@@ -522,6 +764,16 @@ def write_request_ledger(path: Path, view: LedgerView) -> None:
     temporary.replace(path)
 
 
+def retry_entry(record: RequestRecord) -> dict[str, Any]:
+    """Serialize one closed ``harness:retry`` retry event for the artifact."""
+    return {
+        "key": record.identity.key,
+        "issue": record.issue,
+        "url": record.url,
+        "reason": "harness:retry",
+    }
+
+
 def write_duplicate_results(
     path: Path,
     results: Iterable[DuplicateResult],
@@ -530,14 +782,23 @@ def write_duplicate_results(
     dry_run: bool,
     reconciled: bool,
     error: str = "",
+    retries: Iterable[RequestRecord] = (),
 ) -> None:
-    """Write the compact run-level explanation of suppressed duplicates."""
+    """Write the compact run-level explanation of suppressed duplicates.
+
+    ``retries[]`` lists only closed ``harness:retry`` events (sorted by
+    issue number); open retry/reopened records are witnesses, not events.
+    """
     payload: dict[str, Any] = {
-        "version": LEDGER_VERSION,
+        "version": DEDUP_VERSION,
         "repo": repo,
         "dry_run": bool(dry_run),
         "reconciled": bool(reconciled),
         "duplicates": [result.as_dict() for result in results],
+        "retries": [
+            retry_entry(record)
+            for record in sorted(retries, key=lambda item: item.issue)
+        ],
     }
     if error:
         payload["error"] = error
