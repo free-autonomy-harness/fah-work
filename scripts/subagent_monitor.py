@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Bounded parallel monitor for the atomic subagent queue.
 
-Only NVIDIA API key is used. File context is supplied by the bounded packer in
-run_chain; no arbitrary code or GitHub token is executed on the host.
+Calls go to NVIDIA API by default, or to an OpenAI-compatible router when
+``base_url`` (``--base-url`` / ``HERMES_BASE_URL``) is set. File context is
+supplied by the bounded packer in run_chain; no arbitrary code or GitHub token
+is executed on the host.
 """
 from __future__ import annotations
 
@@ -84,9 +86,14 @@ class SubagentMonitor:
         coding_runner: Any = None,
         routes: dict[str, str] | None = None,
         allowed_models: list[str] | None = None,
+        base_url: str = "",
     ):
         self.workspace = workspace.resolve()
         self.api_key = api_key
+        # Пусто = прямой NVIDIA endpoint (прежнее поведение). Задан =
+        # OpenAI-compatible роутер (FreeLLMAPI): subagent_once ходит на
+        # <base_url>/chat/completions.
+        self.base_url = (base_url or "").strip()
         self.models = list(models or ([model] if model else load_chain_models()))
         if not self.models:
             raise ValueError("subagent model chain is empty")
@@ -196,6 +203,11 @@ class SubagentMonitor:
             "NVIDIA_API_KEY": self.api_key,
             "NVIDIA_SUBAGENT_HTTP_TIMEOUT": str(max(1, remaining - 5)),
         }
+        if self.base_url:
+            # Роутер: subagent_once предпочитает FREELLMAPI_KEY, NVIDIA_API_KEY
+            # остаётся как fallback (тот же ключ, что передал run_agent.sh).
+            env["HERMES_BASE_URL"] = self.base_url
+            env["FREELLMAPI_KEY"] = self.api_key
         proc = subprocess.run(
             [sys.executable, str(ONCE)],
             input=json.dumps(payload),
@@ -321,6 +333,13 @@ class SubagentMonitor:
             run_coding_subagent,
         )
 
+        if self.base_url:
+            # Coding-роль остаётся NVIDIA-only: docker-runner получает
+            # api_key монитора, а в router-режиме это ключ роутера.
+            return SubagentResponse(
+                id=request.id, status="failed", route_id=request.route_id,
+                error="coding subagent requires the NVIDIA endpoint: router base URL is not supported",
+            )
         if self.base_repo is None or not self.base_sha or self.artifact_dir is None:
             return SubagentResponse(
                 id=request.id, status="failed", route_id=request.route_id,
@@ -459,9 +478,11 @@ class SubagentMonitor:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Harness subagent monitor (NVIDIA API)")
+    parser = argparse.ArgumentParser(description="Harness subagent monitor (NVIDIA API or OpenAI-compatible router)")
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--api-key", required=True)
+    parser.add_argument("--base-url", default=os.environ.get("HERMES_BASE_URL", ""),
+                        help="OpenAI-compatible router base URL (default: HERMES_BASE_URL)")
     parser.add_argument("--chain", default=str(DEFAULT_CHAIN))
     parser.add_argument("--model", default="", help="optional single-model override from chain")
     parser.add_argument("--poll-interval", type=float, default=0.5)
@@ -508,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         artifact_dir=Path(args.artifact_dir).resolve() if args.artifact_dir else None,
         coding_image=args.coding_image,
         routes=chain_routes,
+        base_url=args.base_url,
     )
     try:
         monitor.run()

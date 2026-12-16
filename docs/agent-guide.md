@@ -38,8 +38,12 @@ GitHub job 360 мин.
   прошлых routes не принимаются (stale response).
 - Нет жёсткого лимита 120 с: `timeout_seconds: null` = оставшееся время текущего
   main route (`HARNESS_ROUTE_DEADLINE`).
-- `scripts/subagent_once.py` — один bounded NVIDIA вызов отдельным процессом
-  (`NVIDIA_SUBAGENT_HTTP_TIMEOUT`, default 110 с). Монитор:
+- `scripts/subagent_once.py` — один bounded вызов отдельным процессом
+  (`NVIDIA_SUBAGENT_HTTP_TIMEOUT`, default 110 с). Без `HERMES_BASE_URL` —
+  NVIDIA API и `NVIDIA_API_KEY`; с `HERMES_BASE_URL` — OpenAI-compatible
+  роутер `<base>/chat/completions` (`FREELLMAPI_KEY`, fallback
+  `NVIDIA_API_KEY`). Роль `coding` остаётся NVIDIA-only: при router endpoint
+  она fail-closed. Монитор: `--base-url` (default `HERMES_BASE_URL`),
   `--max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL:-4}"`.
 
 ## Память агента (shadow / baseline / playbook / retrieved)

@@ -384,6 +384,26 @@ class CodingMonitorIntegrationTest(unittest.TestCase):
         self.assertEqual(list(self.out.glob("patch-subagent-*.patch")), [])
         self.assertEqual(list(self.root.glob("harness-coding-*")), [])
 
+    def test_coding_fails_closed_on_router_endpoint(self) -> None:
+        runner = mock.Mock()
+        monitor = self._monitor(
+            base_repo=self.base,
+            base_sha=self.sha,
+            artifact_dir=self.out,
+            coding_runner=runner,
+            base_url="http://127.0.0.1:3001/v1",
+        )
+        request = SubagentRequest.create("coding", "add feature", route_id="r1")
+        write_request(self.workspace, request)
+        self.assertTrue(monitor.run_once())
+        response = read_response(self.workspace, request.id)
+        self.assertIsNotNone(response)
+        assert response is not None
+        self.assertEqual(response.status, "failed")
+        self.assertIn("NVIDIA endpoint", response.error or "")
+        runner.assert_not_called()
+        self.assertEqual(list(self.out.glob("patch-subagent-*.patch")), [])
+
     def test_coding_stats_counted_by_type(self) -> None:
         monitor = self._monitor(
             base_repo=self.base,
