@@ -702,6 +702,35 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         )
         self.assertEqual([record.issue for record in view.unresolved], [22])
 
+    def test_empty_alias_scope_excludes_foreign_marked_record(self) -> None:
+        # T17 alias-часть (§2.7): пустой alias не матчит чужой scope. Marked
+        # без alias включается только при точном parent-маркере текущего
+        # прогона; без маркера — только пустой key-scope.
+        foreign = marked_issue(
+            31, "[other] Foreign", "foreign details",
+            key="otherproj.create_repository", alias="otherproj",
+        )
+        wrong_parent = marked_issue(
+            34, "[other] Wrong parent", "wrong details",
+            key="otherproj.manage_keys", alias="otherproj",
+        )
+        wrong_parent["body"] += "\nРодитель: o/core#999\n"
+        same_parent = marked_issue(
+            32, "[other] Same parent", "same details",
+            key="otherproj.create_repository", alias="otherproj",
+        )
+        same_parent["body"] += "\nРодитель: o/core#48\n"
+        scopeless = marked_issue(
+            33, "Scopeless", "scopeless details",
+            key="create_repository", alias="",
+        )
+        view = tur.reconcile_request_ledger(
+            [foreign, wrong_parent, same_parent, scopeless],
+            repo="o/core", alias="", parent_issue=48, parent_repo="o/core",
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [32, 33])
+        self.assertEqual([record.issue for record in view.comparable], [32, 33])
+
     def test_legacy_parent_umbrella_without_parent_marker_is_not_a_request(self) -> None:
         # Real shape: harness-core#25 carries target:fain and no parent
         # marker, so legacy scope used to adopt the umbrella itself as an

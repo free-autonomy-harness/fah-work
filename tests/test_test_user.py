@@ -1133,6 +1133,64 @@ class TaskDedupTest(unittest.TestCase):
         self.assertIn("- Новых задач: 0", diary)
 
 
+class ReconcileBeforeLlmTest(unittest.TestCase):
+    """T16 (§2.7): reconcile до LLM; при падении LLM артефакты уже написаны."""
+
+    def test_reconcile_before_llm_and_artifacts_on_llm_failure(self) -> None:
+        gh = FakeGH()
+        order: list[str] = []
+
+        def failing_review(*args: object, **kwargs: object) -> str:
+            order.append("llm")
+            raise RuntimeError("llm exploded")
+
+        def screenshots(out_dir: Path, live_url: str) -> list[Path]:
+            order.append("screenshots")
+            return []
+
+        real_get_issues = gh.get_issues
+
+        def get_issues(repo: str, *, state: str = "all") -> list[dict]:
+            order.append("reconcile")
+            return real_get_issues(repo, state=state)
+
+        gh.get_issues = get_issues  # type: ignore[method-assign]
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(
+                tu, "collect_screenshots", side_effect=screenshots))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", side_effect=failing_review))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}))
+            with self.assertRaises(RuntimeError) as ctx:
+                tu.main([
+                    "--live-url", "https://x.test/",
+                    "--issue-repo", "o/core",
+                    "--issue", "13",
+                    "--out-dir", str(Path(tmp)),
+                ])
+            ledger = json.loads(
+                (Path(tmp) / "test-user-ledger.json").read_text(encoding="utf-8"))
+            dedup = json.loads(
+                (Path(tmp) / "test-user-dedup.json").read_text(encoding="utf-8"))
+            errors_text = (Path(tmp) / "review-errors.txt").read_text(
+                encoding="utf-8")
+        self.assertIn("llm exploded", str(ctx.exception))
+        # Reconcile (get_issues) раньше скриншотов и LLM-вызова.
+        self.assertEqual(order, ["reconcile", "screenshots", "llm"])
+        # Оба артефакта написаны в finally; reconcile уже прошёл успешно.
+        self.assertTrue(ledger["reconciled"])
+        self.assertEqual(ledger["repo"], "o/core")
+        self.assertEqual(ledger["requests"], [])
+        self.assertTrue(dedup["reconciled"])
+        self.assertEqual(dedup["duplicates"], [])
+        self.assertIn("llm exploded", errors_text)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+
+
 class TargetAliasTest(unittest.TestCase):
     """Задача тест-юзера должна называть проект, иначе dispatch её не берёт.
 

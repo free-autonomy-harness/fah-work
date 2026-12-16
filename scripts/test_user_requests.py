@@ -525,8 +525,26 @@ def reconcile_request_ledger(
         else:
             record_scope = normalize_text(identity.key.split(".", 1)[0]).replace(" ", "_")
             current_scope = normalize_text(alias).replace(" ", "_")
-            if current_scope and record_scope and record_scope != current_scope:
-                continue
+            if current_scope:
+                if record_scope and record_scope != current_scope:
+                    continue
+            else:
+                # Пустой alias не значит «совпадает всё» (§2.7): marked-запись
+                # включается только при точном parent-маркере текущего прогона
+                # (существующее сравнение как есть, без rename-нормализации
+                # S0). Без маркера — только пустой key-scope (key без «.»)
+                # или scope текущего repo.
+                parent_marker = issue_parent(body)
+                if parent_marker is not None:
+                    if parent_marker != (parent_repo, parent_issue):
+                        continue
+                else:
+                    key_scope = (
+                        record_scope if "." in identity.key else ""
+                    )
+                    repo_scope = normalize_text(parent_repo).replace(" ", "_")
+                    if key_scope and key_scope != repo_scope:
+                        continue
         parent = issue_parent(body)
         parent_number = parent[1] if parent and parent[0] == parent_repo else 0
         state = str(issue.get("state") or "").strip().lower()

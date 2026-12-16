@@ -33,6 +33,7 @@ from typing import Any
 from issue_summary import strip_run_summary
 from test_user_requests import (
     DuplicateResult,
+    LedgerView,
     RequestIdentity,
     append_created_request,
     queued_duplicate_reason,
@@ -1493,6 +1494,77 @@ def requirements_source(
     return text, f"issue {issue_repo}#{issue}"
 
 
+def _write_run_artifacts(
+    out_dir: Path,
+    *,
+    parent_repo: str,
+    ledger_view: LedgerView | None,
+    ledger_error: str = "",
+    duplicate_results: Iterable[DuplicateResult] = (),
+    dry_run: bool = False,
+    findings: Any = None,
+) -> tuple[Path, Path]:
+    """Ledger + dedup artifacts прогона; идемпотентная перезапись.
+
+    Вызывается в ``finally`` вокруг LLM-вызова (reconcile уже прошёл, поэтому
+    при падении LLM артефакты на месте) и штатно в конце main поверх
+    предварительных. При ошибке reconcile ledger пишется в error-форме
+    (``reconciled: false``, ``requests: []``) — та же форма, что раньше
+    писалась только в конце. ``findings`` — заглушка S5: аннотированный
+    findings-artifact появится в следующем срезе, сейчас файл не пишется.
+    """
+    _ = findings  # findings-заглушка среза C: отдельной записи пока нет
+    ledger_path = out_dir / "test-user-ledger.json"
+    dedup_path = out_dir / "test-user-dedup.json"
+    # Ledger — rebuilt artifact, не committed state. При ошибке reconciliation
+    # файл всё равно полезен: он явно показывает, что unresolved неизвестны.
+    try:
+        if ledger_view is not None:
+            write_request_ledger(ledger_path, ledger_view)
+        else:
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            ledger_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "source": "github",
+                        "repo": parent_repo,
+                        "reconciled": False,
+                        "error": ledger_error,
+                        "requests": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n",
+                encoding="utf-8",
+            )
+    except OSError as exc:
+        print(
+            f"[test-user] request ledger: cannot write {ledger_path}: {exc}",
+            file=sys.stderr,
+        )
+
+    # Компактное объяснение suppressed duplicate — отдельный run-level
+    # artifact. Сам ledger остаётся чистым materialized view: в нём только
+    # unresolved requests, без body/transcript.
+    try:
+        write_duplicate_results(
+            dedup_path,
+            duplicate_results,
+            repo=parent_repo,
+            dry_run=dry_run,
+            reconciled=ledger_view is not None,
+            error=ledger_error,
+            retries=ledger_view.retries if ledger_view is not None else (),
+        )
+    except OSError as exc:
+        print(
+            f"[test-user] request dedup: cannot write {dedup_path}: {exc}",
+            file=sys.stderr,
+        )
+    return ledger_path, dedup_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live-url", required=True)
@@ -1520,6 +1592,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diary-issue", type=int, default=0,
                         help="issue-дневник: туда пишем сводку вердикта (A3)")
     args = parser.parse_args(argv)
+    # parent_repo нужен reconcile-блоку и записи артефактов (§2.7): объявляем
+    # сразу после парсинга, а не после LLM-вызова.
+    parent_repo = args.issue_repo
 
     # TARGET_TOKEN читается один раз вверху main и переиспользуется ниже
     # (repo_exists + SPEC PR): target-scoped токен, не issue-GH_TOKEN (§2.4).
@@ -1553,16 +1628,6 @@ def main(argv: list[str] | None = None) -> int:
     target_repo_exists = repo_exists(target_repo, target_token)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    # Live-страница и скриншоты — обогащение ревью, а не условие прогона:
-    # сетевой сбой не должен отменять вердикт по ишью.
-    try:
-        shots = collect_screenshots(args.out_dir, args.live_url)
-    except Exception as exc:  # noqa: BLE001
-        print(
-            f"[test-user] screenshots failed: {type(exc).__name__}: {exc}",
-            file=sys.stderr,
-        )
-        shots = []
     # Фетчится только текущий live_url; historical/renamed не фетчатся (§2.2).
     try:
         status, page = fetch_url(args.live_url)
@@ -1572,11 +1637,6 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         status, page = 0, b""
-    print(
-        f"[test-user] live {args.live_url} -> HTTP {status}, {len(page)} bytes, "
-        f"screenshots={len(shots)}",
-        file=sys.stderr,
-    )
     run_facts = build_run_facts(
         live_url=args.live_url,
         live_url_status=status,
@@ -1587,44 +1647,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     prompt = rubric_with_facts(run_facts)
 
-    models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
-    models = models_env.split(",")
-    attempt_errors: list[str] = []
-    try:
-        raw, model_used, attempt_errors = review_with_fallback(
-            api_key,
-            prompt=prompt,
-            issue_text=issue_text,
-            screenshots=shots,
-            html=page,
-            models=models,
-            evidence=evidence,
-            is_valid=verdict_is_parseable,
-        )
-    except RuntimeError as exc:
-        (args.out_dir / "review-errors.txt").write_text(
-            "\n".join(attempt_errors) or str(exc), encoding="utf-8"
-        )
-        raise
-    print(f"[test-user] review model used: {model_used}", file=sys.stderr)
-    (args.out_dir / "verdict-raw.txt").write_text(raw, encoding="utf-8")
-    verdict = parse_verdict(raw)
-    (args.out_dir / "verdict.json").write_text(
-        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-
-    comment = render_comment(verdict, live_url=args.live_url, shots=shots)
-    queued: list[dict[str, Any]] = []
-    duplicate_results: list[DuplicateResult] = []
-    spec_result: dict[str, Any] | None = None
-    parent_repo = args.issue_repo
-    ledger_path = args.out_dir / "test-user-ledger.json"
-    dedup_path = args.out_dir / "test-user-dedup.json"
+    # Reconcile ДО screenshots/LLM (§2.7): ledger — rebuilt materialized view
+    # из GitHub (source of truth). Ошибка list/reconcile запрещает create, но
+    # не роняет review; ledger_error переиспользуется в _write_run_artifacts.
     ledger_view = None
     ledger_error = ""
+    duplicate_results: list[DuplicateResult] = []
     try:
-        # Materialized view: GitHub — единственный source of truth. Ошибка
-        # list/reconcile запрещает create, но не роняет review/comment.
         all_issues = core.get_issues(parent_repo, state="all")
         ledger_view = reconcile_request_ledger(
             all_issues,
@@ -1645,6 +1674,64 @@ def main(argv: list[str] | None = None) -> int:
         # объясняем это в run-level dedup artifact, ничего не закрывая.
         for record in ledger_view.duplicates:
             duplicate_results.append(DuplicateResult.from_open_duplicate(record))
+
+    try:
+        shots = collect_screenshots(args.out_dir, args.live_url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] screenshots failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        shots = []
+    print(
+        f"[test-user] live {args.live_url} -> HTTP {status}, {len(page)} bytes, "
+        f"screenshots={len(shots)}",
+        file=sys.stderr,
+    )
+
+    models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
+    models = models_env.split(",")
+    attempt_errors: list[str] = []
+    try:
+        raw, model_used, attempt_errors = review_with_fallback(
+            api_key,
+            prompt=prompt,
+            issue_text=issue_text,
+            screenshots=shots,
+            html=page,
+            models=models,
+            evidence=evidence,
+            is_valid=verdict_is_parseable,
+        )
+    except RuntimeError as exc:
+        (args.out_dir / "review-errors.txt").write_text(
+            "\n".join(attempt_errors) or str(exc), encoding="utf-8"
+        )
+        raise
+    finally:
+        # Артефакты пишутся всегда (даже при исключении LLM): reconcile
+        # уже прошёл выше, в finally — предварительная запись, штатная
+        # перезапись в конце main идемпотентна.
+        _write_run_artifacts(
+            args.out_dir,
+            parent_repo=parent_repo,
+            ledger_view=ledger_view,
+            ledger_error=ledger_error,
+            duplicate_results=duplicate_results,
+            dry_run=args.dry_run,
+        )
+    print(f"[test-user] review model used: {model_used}", file=sys.stderr)
+    (args.out_dir / "verdict-raw.txt").write_text(raw, encoding="utf-8")
+    verdict = parse_verdict(raw)
+    (args.out_dir / "verdict.json").write_text(
+        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    comment = render_comment(verdict, live_url=args.live_url, shots=shots)
+    queued: list[dict[str, Any]] = []
+    spec_result: dict[str, Any] | None = None
+    # Reconcile, ledger_view/ledger_error и open-duplicate результаты уже
+    # готовы выше (до LLM, §2.7); duplicate_results здесь только пополняется.
 
     if not args.dry_run:
         # Полный вердикт в учредительное issue: по нему core-карточка
@@ -1867,52 +1954,17 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
 
-    # Ledger — rebuilt artifact, не committed state. При ошибке reconciliation
-    # файл всё равно полезен: он явно показывает, что unresolved неизвестны.
-    try:
-        if ledger_view is not None:
-            write_request_ledger(ledger_path, ledger_view)
-        else:
-            ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            ledger_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "source": "github",
-                        "repo": parent_repo,
-                        "reconciled": False,
-                        "error": ledger_error,
-                        "requests": [],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ) + "\n",
-                encoding="utf-8",
-            )
-    except OSError as exc:
-        print(
-            f"[test-user] request ledger: cannot write {ledger_path}: {exc}",
-            file=sys.stderr,
-        )
-
-    # Компактное объяснение suppressed duplicate — отдельный run-level
-    # artifact. Сам ledger остаётся чистым materialized view: в нём только
-    # unresolved requests, без body/transcript.
-    try:
-        write_duplicate_results(
-            dedup_path,
-            duplicate_results,
-            repo=parent_repo,
-            dry_run=args.dry_run,
-            reconciled=ledger_view is not None,
-            error=ledger_error,
-            retries=ledger_view.retries if ledger_view is not None else (),
-        )
-    except OSError as exc:
-        print(
-            f"[test-user] request dedup: cannot write {dedup_path}: {exc}",
-            file=sys.stderr,
-        )
+    # Штатная запись артефактов в конце: идемпотентная перезапись
+    # предварительной записи из finally вокруг LLM-вызова (теперь с полными
+    # duplicate_results после task-цикла).
+    ledger_path, dedup_path = _write_run_artifacts(
+        args.out_dir,
+        parent_repo=parent_repo,
+        ledger_view=ledger_view,
+        ledger_error=ledger_error,
+        duplicate_results=duplicate_results,
+        dry_run=args.dry_run,
+    )
 
     # Финальные факты: URL уже из находок вердикта, классификация без фетча;
     # dispositions только объясняют находки, сам вердикт/комментарий не режут.
