@@ -20,6 +20,14 @@ redacted handoff (`harness-state`, список файлов, хвост лог�
 цепочки `HARNESS_CHAIN_BUDGET_SECONDS=20400` (340 мин), с запасом до лимита
 GitHub job 360 мин.
 
+Watchdog простоя маршрута: раз в минуту (`HEARTBEAT_SECONDS`) heartbeat пишет
+`elapsed`, `last_activity` и `age` и убивает контейнер, если прогресса нет
+дольше `HARNESS_ROUTE_IDLE_SECONDS` (default 1200 с, 0 отключает). Прогрессом
+считаются и изменения файлов workspace/out, и непустой вывод контейнера
+(stdout/stderr читаются потоком), поэтому живой медленный вызов не выглядит
+зависшим. Некорректное значение переменной (не число или отрицательное)
+игнорируется с warning'ом в пользу дефолта.
+
 - `scripts/preflight_once.py` — короткий `2+2` preflight NVIDIA перед каждым
   маршрутом; лимит 300 с (`PREFLIGHT_TIMEOUT_SECONDS`), при неудаче маршрут
   пропускается без основного вызова.
