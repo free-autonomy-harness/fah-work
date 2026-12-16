@@ -1,0 +1,4 @@
+version: 1
+pairs:
+  - old: https://free-autonomy-harness.github.io/harness-console/
+    new: https://free-autonomy-harness.github.io/fah-console/

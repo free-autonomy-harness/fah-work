@@ -1690,5 +1690,417 @@ class GetCommentsPaginationTest(unittest.TestCase):
         ])
 
 
+class UrlFactsTest(unittest.TestCase):
+    """TESTUSER_ACCURACY v3 §2.2/§2.4/§1.3/§3: T3, T4, T5, T12, T13."""
+
+    LIVE = "https://free-autonomy-harness.github.io/fah-console/"
+    OLD = "https://free-autonomy-harness.github.io/harness-console/"
+
+    def _run_main(
+        self,
+        *,
+        verdict_raw: str,
+        live_url: str | None = None,
+        extra_args: list[str] | None = None,
+        env_extra: dict[str, str] | None = None,
+        use_real_fetch_url: bool = False,
+        urlopen_error: Exception | None = None,
+    ) -> tuple[int, dict, FakeGH, list[str], list[str], list[str], str, list[str]]:
+        gh = FakeGH()
+        tokens: list[str] = []
+        fetch_calls: list[str] = []
+        urlopen_calls: list[str] = []
+        prompts: list[str] = []
+
+        def factory(token: str) -> FakeGH:
+            tokens.append(token)
+            return gh
+
+        def fake_fetch(url: str, timeout: int = 45) -> tuple[int, bytes]:
+            fetch_calls.append(url)
+            return 200, b"<html></html>"
+
+        def fake_urlopen(req, timeout=45):  # noqa: ANN001 - fake for urllib
+            urlopen_calls.append(req.full_url)
+            raise urlopen_error or AssertionError("unexpected urlopen")
+
+        def fake_review(*_args, **kwargs):  # noqa: ANN001
+            prompts.append(str(kwargs.get("prompt") or ""))
+            return verdict_raw, "model", []
+
+        live = live_url or self.LIVE
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", factory))
+            stack.enter_context(
+                mock.patch.object(tu, "collect_screenshots", return_value=[])
+            )
+            if use_real_fetch_url:
+                stack.enter_context(
+                    mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen)
+                )
+            else:
+                stack.enter_context(mock.patch.object(tu, "fetch_url", fake_fetch))
+            stack.enter_context(
+                mock.patch.object(tu, "review_with_fallback", side_effect=fake_review)
+            )
+            stack.enter_context(mock.patch.object(tu, "MAX_TASKS_PER_RUN", 1))
+            env = {
+                "NVIDIA_API_KEY": "k",
+                "GH_TOKEN": "gh-token",
+                "TARGET_TOKEN": "",
+            }
+            env.update(env_extra or {})
+            stack.enter_context(mock.patch.dict(os.environ, env))
+            out = io.StringIO()
+            err = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            rc = tu.main(
+                [
+                    "--live-url",
+                    live,
+                    "--issue-repo",
+                    "o/core",
+                    "--issue",
+                    "13",
+                    "--out-dir",
+                    str(Path(tmp)),
+                    *(extra_args or []),
+                ]
+            )
+        return rc, json.loads(out.getvalue()), gh, tokens, fetch_calls, prompts, err.getvalue(), urlopen_calls
+
+    def test_url_facts_are_normalized_current_vs_historical(self) -> None:
+        """T3: нормализация, пары из реального config, old не фетчится."""
+        self.assertEqual(
+            tu.normalize_url("http://EXAMPLE.com:80/Path/?b=2&a=1#frag"),
+            "https://example.com/Path?a=1&b=2",
+        )
+        self.assertEqual(
+            tu.normalize_url("https://EXAMPLE.com:443"), "https://example.com/"
+        )
+        self.assertEqual(
+            tu.normalize_url("https://example.com:8443/x/"),
+            "https://example.com:8443/x",
+        )
+        # Пары — из реального config/test-user-rename-pairs.yml (не из core).
+        pairs = tu.load_rename_pairs()
+        self.assertIn({"old": self.OLD, "new": self.LIVE}, pairs)
+        config_text = tu.RENAME_PAIRS_PATH.read_text(encoding="utf-8")
+        self.assertEqual(tu._parse_rename_pairs_text(config_text), pairs)
+        # Runtime workflow без PyYAML: тот же результат даёт stdlib-парсер.
+        with mock.patch.dict(sys.modules, {"yaml": None}):
+            self.assertEqual(tu.load_rename_pairs(), pairs)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(tu.load_rename_pairs(Path(tmp) / "missing.yml"), [])
+            broken = Path(tmp) / "broken.yml"
+            broken.write_text(
+                "version: 1\npairs:\n  - old: https://x.test/\n", encoding="utf-8"
+            )
+            self.assertEqual(tu.load_rename_pairs(broken), [])
+        self.assertEqual(
+            tu.classify_url(
+                "http://FREE-AUTONOMY-HARNESS.GITHUB.IO:80/fah-console",
+                live_url=self.LIVE,
+                rename_pairs=pairs,
+            ),
+            "current",
+        )
+        self.assertEqual(
+            tu.classify_url(self.OLD, live_url=self.LIVE, rename_pairs=pairs),
+            "renamed",
+        )
+        self.assertEqual(
+            tu.classify_url(
+                "https://other.example/x", live_url=self.LIVE, rename_pairs=pairs
+            ),
+            "historical",
+        )
+        # Факты всегда содержат ключевые поля; лимиты §1.3 соблюдены.
+        empty = tu.build_run_facts(
+            live_url=self.LIVE,
+            live_url_status=200,
+            target_repo="",
+            repo_exists=None,
+        )
+        self.assertEqual(empty["target_repo"], "")
+        self.assertIs(empty["repo_exists"], False)
+        many_urls = [f"https://x{i}.test/{'p' * 40}" for i in range(15)]
+        capped = tu.build_run_facts(
+            live_url=self.LIVE,
+            live_url_status=200,
+            target_repo="o/target",
+            repo_exists=True,
+            findings=many_urls,
+            witnesses=[
+                {
+                    "ref": f"o/target#{i}-" + "x" * 500,
+                    "class": "open",
+                    "retry": False,
+                }
+                for i in range(10)
+            ],
+        )
+        self.assertLessEqual(len(capped["urls"]), tu.FACTS_MAX_ITEMS)
+        self.assertLessEqual(
+            len(json.dumps(capped, ensure_ascii=False)), tu.FACTS_MAX_CHARS
+        )
+        # Main: old URL из находки только классифицируется, fetch == [live].
+        verdict_raw = json.dumps(
+            {
+                "verdict": "continue",
+                "broken": [f"Старый адрес {self.OLD} лежит (404)"],
+                "missing": [],
+                "tasks": [],
+            }
+        )
+        rc, summary, _gh, _tokens, fetch_calls, prompts, _err, _url = self._run_main(
+            verdict_raw=verdict_raw
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(fetch_calls, [self.LIVE])
+        self.assertEqual(summary["facts"]["live_url"], self.LIVE)
+        self.assertEqual(summary["facts"]["target_repo"], "")
+        self.assertIs(summary["facts"]["repo_exists"], False)
+        by_url = {entry["url"]: entry for entry in summary["facts"]["urls"]}
+        self.assertEqual(by_url[self.OLD]["role"], "renamed")
+        self.assertEqual(by_url[self.OLD]["current"], self.LIVE)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("## Факты прогона", prompts[0])
+
+    def test_fetch_url_unreachable_is_fail_soft(self) -> None:
+        """T4: URLError/timeout -> (0, b""), main=0, находка unverified."""
+        for exc in (urllib.error.URLError("boom"), TimeoutError("slow")):
+            with self.subTest(exc=type(exc).__name__):
+                def fake_urlopen(req, timeout=45, exc=exc):  # noqa: ANN001
+                    raise exc
+
+                err = io.StringIO()
+                with mock.patch.object(
+                    tu.urllib.request, "urlopen", fake_urlopen
+                ), contextlib.redirect_stderr(err):
+                    self.assertEqual(tu.fetch_url(self.LIVE), (0, b""))
+                self.assertIn("live URL unreachable", err.getvalue())
+
+        def http_error_urlopen(req, timeout=45):  # noqa: ANN001
+            raise tu.urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", None, io.BytesIO(b"nope")
+            )
+
+        with mock.patch.object(tu.urllib.request, "urlopen", http_error_urlopen):
+            self.assertEqual(tu.fetch_url(self.LIVE), (404, b"nope"))
+
+        verdict_raw = json.dumps(
+            {
+                "verdict": "continue",
+                "broken": [f"{self.LIVE} не открывается: сайт лежит"],
+                "missing": [],
+                "tasks": [],
+            }
+        )
+        rc, summary, _gh, _tokens, _fetch, prompts, err_text, urlopen_calls = (
+            self._run_main(
+                verdict_raw=verdict_raw,
+                use_real_fetch_url=True,
+                urlopen_error=urllib.error.URLError("boom"),
+            )
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(urlopen_calls, [self.LIVE])
+        self.assertEqual(len(prompts), 1)  # LLM вызван несмотря на unreachable
+        self.assertIn("live URL unreachable", err_text)
+        self.assertEqual(summary["facts"]["live_url_status"], 0)
+        dispositions = {
+            item["disposition"] for item in summary["finding_dispositions"]
+        }
+        self.assertEqual(dispositions, {"unverified"})
+
+    def test_contradicted_only_for_current_url_with_2xx(self) -> None:
+        """T5: contradicted только current+2xx; RUBRIC содержит правило URL."""
+        pairs = tu.load_rename_pairs()
+
+        def facts(status: int) -> dict:
+            return tu.build_run_facts(
+                live_url=self.LIVE,
+                live_url_status=status,
+                target_repo="o/target",
+                repo_exists=True,
+                rename_pairs=pairs,
+            )
+
+        down_current = f"{self.LIVE} лежит"
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                down_current, facts(200), rename_pairs=pairs
+            ),
+            "contradicted",
+        )
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                down_current, facts(404), rename_pairs=pairs
+            ),
+            "",
+        )
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                f"{self.OLD} лежит (404)", facts(200), rename_pairs=pairs
+            ),
+            "historical_url",
+        )
+        # 2xx не опровергает содержательные претензии (missing feature).
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                f"{self.LIVE} нет кнопки оплаты", facts(200), rename_pairs=pairs
+            ),
+            "",
+        )
+        rendered = tu.rubric_with_facts(facts(200))
+        self.assertTrue(rendered.startswith(tu.RUBRIC.rstrip()))
+        self.assertIn(
+            f"Правило URL: Текущий живой URL проекта: {self.LIVE}.", rendered
+        )
+        self.assertIn("Правило репозитория:", rendered)
+        self.assertNotIn("Правило URL", tu.RUBRIC)
+        self.assertNotIn("Правило репозитория", tu.RUBRIC)
+
+    def test_repo_existence_uses_target_token_only_and_404_is_unknown(
+        self,
+    ) -> None:
+        """T12: только TARGET_TOKEN; 403/404/URLError -> None; "" -> False."""
+        calls: list[tuple[str, str, str]] = []
+        tokens: list[str] = []
+
+        def make_factory(behavior: object):
+            def factory(token: str):
+                tokens.append(token)
+
+                class Fake:
+                    def _request(self, method: str, path: str, data=None):  # noqa: ANN001
+                        calls.append((token, method, path))
+                        if behavior == "ok":
+                            return {"full_name": "o/target"}
+                        if isinstance(behavior, int):
+                            raise tu.urllib.error.HTTPError(
+                                path, behavior, "err", None, None
+                            )
+                        raise behavior  # type: ignore[misc]
+
+                return Fake()
+
+            return factory
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-token"}):
+            tokens.clear()
+            calls.clear()
+            with mock.patch.object(tu, "GitHub", make_factory("ok")):
+                self.assertTrue(tu.repo_exists("o/target", "target-token"))
+            self.assertEqual(tokens, ["target-token"])
+            self.assertNotIn("gh-token", tokens)
+            self.assertEqual(calls, [("target-token", "GET", "/repos/o/target")])
+
+            for code in (403, 404):
+                with self.subTest(code=code), mock.patch.object(
+                    tu, "GitHub", make_factory(code)
+                ):
+                    self.assertIsNone(tu.repo_exists("o/target", "target-token"))
+
+            for exc in (urllib.error.URLError("boom"), TimeoutError("slow")):
+                with self.subTest(exc=type(exc).__name__), mock.patch.object(
+                    tu, "GitHub", make_factory(exc)
+                ):
+                    self.assertIsNone(tu.repo_exists("o/target", "target-token"))
+
+            # Нет токена -> None без GitHub; нет repo -> False без API.
+            for repo, token, expected in (
+                ("o/target", "", None),
+                ("o/target", "  ", None),
+                ("", "target-token", False),
+                ("  ", "target-token", False),
+            ):
+                tokens.clear()
+                calls.clear()
+                with mock.patch.object(tu, "GitHub", make_factory("ok")):
+                    self.assertIs(tu.repo_exists(repo, token), expected)
+                self.assertEqual(tokens, [])
+                self.assertEqual(calls, [])
+
+        # Main читает TARGET_TOKEN один раз и переиспользует для repo_exists.
+        source = Path(tu.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count('os.environ.get("TARGET_TOKEN"'), 1)
+        verdict_raw = json.dumps(
+            {"verdict": "continue", "broken": [], "missing": [], "tasks": []}
+        )
+        rc, summary, _gh, main_tokens, _fetch, _prompts, _err, _url = self._run_main(
+            verdict_raw=verdict_raw,
+            extra_args=["--spec-repo", "o/target"],
+            env_extra={"TARGET_TOKEN": "target-token"},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(main_tokens, ["gh-token", "target-token", "target-token"])
+        self.assertEqual(summary["facts"]["target_repo"], "o/target")
+        self.assertIs(summary["facts"]["repo_exists"], True)
+
+    def test_existing_repo_contradicts_only_pure_create_request(self) -> None:
+        """T13: чистое «создать репо» -> contradicted; UI -> related-видимая."""
+        for text in (
+            "Создать репозиторий для проекта",
+            "Нужен новый репозиторий",
+            "репозитория нет",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    tu.repo_finding_disposition(text, True), "contradicted"
+                )
+        for text in (
+            "Добавить кнопку создания репозитория",
+            "Форма создания репозитория не работает",
+            "Нужна страница создания репозитория",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    tu.repo_finding_disposition(text, True),
+                    "related_to_existing_repo",
+                )
+        self.assertEqual(
+            tu.repo_finding_disposition("Создать репозиторий", None), "unverified"
+        )
+        self.assertEqual(tu.repo_finding_disposition("Создать репозиторий", False), "")
+        self.assertEqual(
+            tu.repo_finding_disposition("Добавить кнопку оплаты", True), ""
+        )
+        rendered = tu.rubric_with_facts(
+            {"live_url": self.LIVE, "repo_exists": True}
+        )
+        self.assertIn("только если в нём нет UI/кнопки/формы", rendered)
+
+        for text, expected in (
+            ("Создать репозиторий для проекта", "contradicted"),
+            (
+                "Добавить кнопку создания репозитория",
+                "related_to_existing_repo",
+            ),
+        ):
+            verdict_raw = json.dumps(
+                {
+                    "verdict": "continue",
+                    "broken": [],
+                    "missing": [text],
+                    "tasks": [],
+                }
+            )
+            rc, summary, *_rest, _err, _url = self._run_main(
+                verdict_raw=verdict_raw,
+                extra_args=["--spec-repo", "o/target"],
+                env_extra={"TARGET_TOKEN": "target-token"},
+            )
+            self.assertEqual(rc, 0)
+            self.assertIs(summary["facts"]["repo_exists"], True)
+            self.assertEqual(len(summary["finding_dispositions"]), 1)
+            self.assertEqual(
+                summary["finding_dispositions"][0]["disposition"], expected
+            )
+            self.assertEqual(summary["finding_dispositions"][0]["text"], text)
+
+
 if __name__ == "__main__":
     unittest.main()
