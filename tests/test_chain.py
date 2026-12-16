@@ -182,6 +182,50 @@ class ChainTest(unittest.TestCase):
             # Финальный ответ legacy-режима не потерян.
             self.assertIn("OK", (out / "route-r-answer.md").read_text())
 
+    def test_run_route_with_base_url_goes_straight_to_legacy(self) -> None:
+        """base_url-маршрут: без transcript-попытки, сразу `-z` (run 49807901391)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {
+                "name": "r", "provider": "freellmapi", "model": "auto",
+                "key_env": "FREELLMAPI_KEY",
+            }
+            calls: list[list[str]] = []
+
+            env_texts: list[str] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                env_path = Path(cmd[cmd.index("--env-file") + 1])
+                env_texts.append(env_path.read_text(encoding="utf-8"))
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="OK", stderr="",
+                )
+
+            env = {
+                "FREELLMAPI_KEY": "secret",
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-z", calls[0])
+            self.assertNotIn("--format", calls[0])
+            self.assertNotIn("--base-url", calls[0])
+            self.assertIn("--usage-file", calls[0])
+            self.assertEqual(attempt["exit"], 0)
+            # Endpoint уехал в env-файл контейнера, а не в argv.
+            self.assertEqual(len(env_texts), 1)
+            self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", env_texts[0])
+            self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", env_texts[0])
+
     def test_run_route_does_not_retry_legacy_after_agent_started(self) -> None:
         """Если агент стартовал, повторять нельзя: работа уже идёт."""
         with tempfile.TemporaryDirectory() as tmp:
