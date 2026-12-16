@@ -832,15 +832,12 @@ def docker_command(
         hermes_provider,
         "-m",
         model,
-        *base_url_args,
         "--toolsets",
         "file,terminal",
         "--safe-mode",
         "--ignore-user-config",
         "--in",
         "/workspace",
-        "--usage-file",
-        f"/out/usage-{route['name']}.json",
     ]
     # Hermes command (what we would run directly).
     #
@@ -853,6 +850,11 @@ def docker_command(
     # Откат: если pinned-образ не умеет новый режим, вызов падает ДО старта
     # агента (нет события system/init) — тогда маршрут повторяется на старом
     # `-z`. Подробности в run_route().
+    # Контракт argparse Hermes: --usage-file есть только у top-level `-z`
+    # (one-shot), а --base-url — только у подкоманды `chat`. Общий набор
+    # флагов на оба режима ломал base_url-маршруты в обоих режимах
+    # (run 49807901391: chat отвергал --usage-file, -z отвергал --base-url).
+    # Endpoint в legacy-режиме берётся из OPENAI_BASE_URL/HERMES_BASE_URL env.
     if transcript:
         hermes_cmd = [
             "chat",
@@ -861,10 +863,17 @@ def docker_command(
             prompt,
             "--format",
             "stream-json",
+            *base_url_args,
             *common,
         ]
     else:
-        hermes_cmd = ["-z", prompt, *common]
+        hermes_cmd = [
+            "-z",
+            prompt,
+            *common,
+            "--usage-file",
+            f"/out/usage-{route['name']}.json",
+        ]
     # Wrap with egress allowlist entrypoint
     cmd = [
         "docker",
@@ -985,7 +994,10 @@ def run_route(
         events: list[dict[str, Any]] = []
         summary = ""
         transcript_error = ""
-        use_transcript = transcript_supported(image, out_dir)
+        # Маршруты с base_url идут сразу в legacy `-z`: endpoint уже лежит в
+        # env (OPENAI_BASE_URL/HERMES_BASE_URL), а usage в transcript-режиме
+        # пока не пишется (у chat нет --usage-file).
+        use_transcript = transcript_supported(image, out_dir) and not base_url
         for attempt_mode in ("transcript", "legacy"):
             if attempt_mode == "transcript" and not use_transcript:
                 continue

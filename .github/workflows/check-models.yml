@@ -69,6 +69,9 @@ jobs:
           echo "=== hermes --version ==="
           docker run --rm --entrypoint /opt/hermes/docker/main-wrapper.sh \
             "$HERMES_IMAGE" --version 2>&1 | tail -5
+          echo "=== hermes --help (top-level флаги, напр. --usage-file у -z) ==="
+          docker run --rm --entrypoint /opt/hermes/docker/main-wrapper.sh \
+            "$HERMES_IMAGE" --help 2>&1 | tail -40
           echo "=== hermes chat --help (есть ли --format) ==="
           docker run --rm --entrypoint /opt/hermes/docker/main-wrapper.sh \
             "$HERMES_IMAGE" chat --help 2>&1 | tail -40

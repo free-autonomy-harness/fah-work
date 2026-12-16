@@ -228,7 +228,7 @@ def coding_docker_command(
     """Команда coding-контейнера.
 
     В контейнер монтируется ТОЛЬКО worktree (`/workspace`) и служебный
-    scratch-каталог (`/out`, в него пишется usage-файл). Ни workspace, ни
+    scratch-каталог (`/out`). Ни workspace, ни
     checkout base-репозитория в контейнер не попадают — записать вне
     worktree модель не может (fail-closed на уровне mounts).
     """
@@ -245,8 +245,8 @@ def coding_docker_command(
         "--ignore-user-config",
         "--in",
         "/workspace",
-        "--usage-file",
-        "/out/usage-coding.json",
+        # У подкоманды `chat` нет --usage-file (он есть только у top-level
+        # `-z`); с ним Hermes падал на разборе аргументов до старта агента.
     ]
     hermes_cmd = [
         "chat",
