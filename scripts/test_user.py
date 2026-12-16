@@ -20,10 +20,13 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -32,10 +35,12 @@ from test_user_requests import (
     DuplicateResult,
     RequestIdentity,
     append_created_request,
-    find_duplicate_request,
+    queued_duplicate_reason,
     reconcile_request_ledger,
     request_identity,
     render_request_marker,
+    retry_entry,
+    select_witness,
     write_duplicate_results,
     write_request_ledger,
 )
@@ -80,13 +85,427 @@ console.create_repository. Для того же действия key долже�
 """
 
 
+FACTS_MAX_CHARS = 4000
+FACTS_MAX_ITEMS = 10
+RENAME_PAIRS_PATH = (
+    Path(__file__).resolve().parent.parent / "config" / "test-user-rename-pairs.yml"
+)
+_URL_RE = re.compile(r"https?://[^\s\"'<>\)\]]+")
+_URL_RULE_TEMPLATE = (
+    "Правило URL: Текущий живой URL проекта: {live_url}. "
+    "Все остальные URL в ишью, SPEC.md, исторических комментариях и старых "
+    "вердиктах помечены как historical/renamed. Не сообщай о них как о поломке "
+    "текущего продукта и не требуй их починки; расхождение по ссылке допустимо "
+    "только для текущего URL. Если текущий URL недоступен (unreachable) — это "
+    "«не проверено», а не «сломано»."
+)
+_REPO_RULE = (
+    "Правило репозитория: Не утверждай, что репозиторий не существует, на "
+    "основании 403/404 или сетевой ошибки. Наличие target-репозитория проверяет "
+    "харнесс target-scoped `TARGET_TOKEN` (не issue-токеном). Запрос «создать "
+    "репозиторий» при уже существующем репозитории противоречив, только если в "
+    "нём нет UI/кнопки/формы; если просят интерфейс, наличие репозитория не "
+    "отменяет находку."
+)
+
+
+def normalize_url(url: str) -> str:
+    """Канонический вид URL для сравнения: https, lowercase host, без
+    default-порта/fragment/завершающего «/», query отсортирован, пустой
+    path = «/».
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    if not parsed.netloc:
+        first = raw.split("/", 1)[0].split("?", 1)[0]
+        if raw.startswith("//"):
+            parsed = urllib.parse.urlparse(f"https:{raw}")
+        elif "." in first:
+            parsed = urllib.parse.urlparse(f"https://{raw}")
+    if not parsed.netloc or not parsed.hostname:
+        return raw.split("#", 1)[0]
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"[{host}]" if ":" in host else host
+    if port and port not in (80, 443):
+        netloc = f"{netloc}:{port}"
+    path = parsed.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    query = urllib.parse.urlencode(
+        sorted(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)),
+        doseq=True,
+    )
+    return f"https://{netloc}{path}" + (f"?{query}" if query else "")
+
+
+def _pair_values(pair: Any) -> tuple[str, str]:
+    if isinstance(pair, Mapping):
+        return str(pair.get("old") or ""), str(pair.get("new") or "")
+    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+        return str(pair[0] or ""), str(pair[1] or "")
+    return "", ""
+
+
+def classify_url(
+    url: str,
+    *,
+    live_url: str,
+    rename_pairs: Iterable[Any] = (),
+) -> str:
+    """current | renamed | historical (см. TESTUSER_ACCURACY §2.2)."""
+    target = normalize_url(url)
+    live = normalize_url(live_url)
+    if target and live and target == live:
+        return "current"
+    for pair in rename_pairs or ():
+        old, new = _pair_values(pair)
+        if old and new and target == normalize_url(old) and live == normalize_url(new):
+            return "renamed"
+    return "historical"
+
+
+def _parse_rename_pairs_text(text: str) -> list[dict[str, str]]:
+    """Минимальный stdlib-парсер конфига пар (runtime без PyYAML).
+
+    Формат строго наш: ``version: 1``, ``pairs:``, записи ``- old:``/``new:``.
+    Любой битый/неполный вход -> [] (fail-soft: rename не подтверждён).
+    """
+    pairs: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    in_pairs = False
+    seen_pairs_key = False
+
+    def clean(value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in "\"'":
+            cleaned = cleaned[1:-1]
+        return cleaned.strip()
+
+    def flush() -> bool:
+        nonlocal current
+        if current is None:
+            return True
+        if not current.get("old") or not current.get("new"):
+            return False
+        pairs.append({"old": current["old"], "new": current["new"]})
+        current = None
+        return True
+
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("version:"):
+            if clean(line.split(":", 1)[1]) != "1":
+                return []
+            continue
+        if line.startswith("pairs:"):
+            in_pairs = True
+            seen_pairs_key = True
+            continue
+        if not in_pairs:
+            continue
+        if line == "-" or line.startswith("- "):
+            if not flush():
+                return []
+            current = {}
+            line = line[1:].strip()
+            if not line:
+                continue
+        if ":" not in line:
+            return []
+        key, _, value = line.partition(":")
+        key = key.strip()
+        if key not in ("old", "new"):
+            return []
+        if current is None:
+            current = {}
+        current[key] = clean(value)
+    if not flush() or not seen_pairs_key:
+        return []
+    return pairs
+
+
+def load_rename_pairs(path: Path | str | None = None) -> list[dict[str, str]]:
+    """Пары old->new из config/test-user-rename-pairs.yml; fail-soft -> []."""
+    try:
+        text = (
+            Path(path) if path is not None else RENAME_PAIRS_PATH
+        ).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    try:
+        import yaml  # type: ignore[import-not-found]  # optional in runtime
+    except Exception:  # noqa: BLE001 — в workflow yaml нет, есть stdlib-парсер
+        return _parse_rename_pairs_text(text)
+    try:
+        data = yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 — битый файл = пустые пары, не crash
+        return []
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != 1
+        or not isinstance(data.get("pairs"), list)
+    ):
+        return []
+    pairs: list[dict[str, str]] = []
+    for item in data["pairs"]:
+        if not isinstance(item, Mapping):
+            return []
+        old = str(item.get("old") or "").strip()
+        new = str(item.get("new") or "").strip()
+        if not old or not new:
+            return []
+        pairs.append({"old": old, "new": new})
+    return pairs
+
+
+def _finding_texts(findings: Any) -> list[str]:
+    if findings is None:
+        return []
+    if isinstance(findings, str):
+        return [findings]
+    if isinstance(findings, Mapping):
+        texts = [str(findings.get("text") or "")] if findings.get("text") else []
+        for key in ("good", "broken", "missing"):
+            texts.extend(str(item) for item in (findings.get(key) or []))
+        for task in findings.get("tasks") or []:
+            if isinstance(task, Mapping):
+                texts.extend(
+                    str(task.get(key) or "") for key in ("title", "details")
+                )
+            else:
+                texts.append(str(task))
+        return [text for text in texts if text]
+    texts = []
+    for item in findings:
+        if isinstance(item, Mapping):
+            for key in ("text", "title", "details", "body"):
+                if item.get(key):
+                    texts.append(str(item[key]))
+        else:
+            texts.append(str(item))
+    return texts
+
+
+def extract_urls(findings: Any) -> list[str]:
+    """URL из текстов находок (regex), без дублей, в порядке первого входа."""
+    seen: dict[str, None] = {}
+    for text in _finding_texts(findings):
+        for match in _URL_RE.finditer(text):
+            url = match.group(0).rstrip(".,;:!?")
+            if url:
+                seen.setdefault(url, None)
+    return list(seen)
+
+
+def build_run_facts(
+    *,
+    live_url: str,
+    live_url_status: int,
+    target_repo: str,
+    repo_exists: bool | None,
+    findings: Any = (),
+    rename_pairs: Iterable[Any] = (),
+    ledger: Mapping[str, Any] | None = None,
+    witnesses: Iterable[Any] | None = None,
+) -> dict[str, Any]:
+    """Компактные факты прогона (§1.3): поля есть всегда, лимиты соблюдены.
+
+    URL из ``findings`` только классифицируются — здесь никто ничего не
+    фетчит; фетчится только ``args.live_url`` в main.
+    """
+    live = str(live_url or "")
+    repo = str(target_repo or "").strip()
+    try:
+        status = int(live_url_status)
+    except (TypeError, ValueError):
+        status = 0
+    # False допустим только при явно не объявленном target repo (§1.3/§2.4).
+    exists: bool | None = False if not repo else repo_exists
+    urls: list[dict[str, Any]] = []
+    for url in extract_urls(findings)[:FACTS_MAX_ITEMS]:
+        role = classify_url(url, live_url=live, rename_pairs=rename_pairs)
+        entry: dict[str, Any] = {"url": url, "role": role}
+        if role == "renamed":
+            entry["current"] = live
+        urls.append(entry)
+    ledger_facts: dict[str, int] = {}
+    if isinstance(ledger, Mapping):
+        for key in ("unresolved", "witnesses", "canonical"):
+            if key in ledger:
+                try:
+                    ledger_facts[key] = int(ledger[key])  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    pass
+    witness_facts: list[dict[str, Any]] = []
+    for witness in witnesses or ():
+        if len(witness_facts) >= FACTS_MAX_ITEMS:
+            break
+        if isinstance(witness, Mapping):
+            item: dict[str, Any] = {}
+            ref = witness.get("ref") or witness.get("duplicate_of")
+            if ref:
+                item["ref"] = str(ref)
+            witness_class = witness.get("class") or witness.get("witness_class")
+            if witness_class:
+                item["class"] = str(witness_class)
+            if witness.get("state_reason") is not None:
+                item["state_reason"] = str(witness["state_reason"])
+            if "retry" in witness:
+                item["retry"] = bool(witness["retry"])
+            witness_facts.append(item)
+        else:
+            witness_facts.append({"ref": str(witness)})
+    facts: dict[str, Any] = {
+        "live_url": live,
+        "live_url_status": status,
+        "target_repo": repo,
+        "repo_exists": exists,
+        "urls": urls,
+        "ledger": ledger_facts,
+        "witnesses": witness_facts,
+    }
+    while len(json.dumps(facts, ensure_ascii=False)) > FACTS_MAX_CHARS:
+        if facts["witnesses"]:
+            facts["witnesses"].pop()
+        elif facts["urls"]:
+            facts["urls"].pop()
+        else:
+            break
+    return facts
+
+
+def rubric_with_facts(facts: Mapping[str, Any] | str | None) -> str:
+    """RUBRIC + два правила §3 дословно + блок фактов. Константу не трогаем."""
+    if isinstance(facts, str):
+        facts_dict: Mapping[str, Any] = {"live_url": facts}
+    else:
+        facts_dict = facts or {}
+    live_url = str(facts_dict.get("live_url") or "")
+    rules = _URL_RULE_TEMPLATE.replace("{live_url}", live_url) + "\n\n" + _REPO_RULE
+    facts_block = json.dumps(facts_dict, ensure_ascii=False, indent=2)
+    return f"{RUBRIC.rstrip()}\n\n{rules}\n\n## Факты прогона\n{facts_block}\n"
+
+
+_URL_DOWN_RE = re.compile(
+    r"недоступ|не открывается|не работает|не грузится|лежит|упал|сломан|"
+    r"404|500|unreachable|broken|down\b|not working|does not load",
+    re.I,
+)
+_REPO_TERM_RE = re.compile(r"репозитор|repository|\brepo\b", re.I)
+_REPO_CREATE_RE = re.compile(r"созд|добав|нуж|треб|create|add|\bnew\b", re.I)
+_REPO_ABSENT_RE = re.compile(
+    r"репозитор\w*\s+(нет|отсутств|не существует)|(?:нет|не существует)\s+"
+    r"репозитор|no such repo|does not exist|doesn't exist|missing repo|"
+    r"repository does not exist",
+    re.I,
+)
+_UI_TERM_RE = re.compile(
+    r"кнопк|форм|интерфейс|страниц|экран|dashboard|\bui\b|\binterface\b|"
+    r"\bbutton\b|\bform\b|\bpage\b|\bscreen\b",
+    re.I,
+)
+
+
+def live_url_finding_disposition(
+    text: str,
+    facts: Mapping[str, Any] | None,
+    *,
+    rename_pairs: Iterable[Any] = (),
+) -> str:
+    """contradicted | unverified | historical_url | "" для URL-находки (§2.2).
+
+    contradicted — только текущий URL, ответ 2xx и претензия «недоступен»;
+    содержательные претензии (missing feature) 2xx не опровергает.
+    """
+    urls = extract_urls([str(text or "")])
+    if not urls:
+        return ""
+    live_url = str((facts or {}).get("live_url") or "")
+    roles = [
+        classify_url(url, live_url=live_url, rename_pairs=rename_pairs)
+        for url in urls
+    ]
+    if "current" not in roles:
+        return "historical_url"
+    if not _URL_DOWN_RE.search(str(text or "")):
+        return ""
+    try:
+        status = int((facts or {}).get("live_url_status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if status == 0:
+        return "unverified"
+    if 200 <= status < 300:
+        return "contradicted"
+    return ""
+
+
+def _is_repo_creation_claim(text: str) -> bool:
+    for match in _REPO_TERM_RE.finditer(text):
+        window = text[max(0, match.start() - 48) : match.end() + 48]
+        if _REPO_CREATE_RE.search(window) or _REPO_ABSENT_RE.search(window):
+            return True
+    return False
+
+
+def repo_finding_disposition(text: str, exists: bool | None) -> str:
+    """contradicted | related_to_existing_repo | unverified | "" (§2.4, T13)."""
+    value = str(text or "")
+    if not _is_repo_creation_claim(value):
+        return ""
+    if exists is None:
+        return "unverified"
+    if exists is True:
+        return (
+            "related_to_existing_repo" if _UI_TERM_RE.search(value) else "contradicted"
+        )
+    return ""
+
+
+def finding_dispositions(
+    verdict: Mapping[str, Any],
+    facts: Mapping[str, Any] | None,
+    *,
+    rename_pairs: Iterable[Any] = (),
+) -> list[dict[str, Any]]:
+    """Дисклеймеры фактов по broken/missing: только непустые, ничего не удаляя."""
+    out: list[dict[str, Any]] = []
+    for kind in ("broken", "missing"):
+        for text in verdict.get(kind) or []:
+            value = str(text)
+            disposition = live_url_finding_disposition(
+                value, facts, rename_pairs=rename_pairs
+            ) or repo_finding_disposition(
+                value, (facts or {}).get("repo_exists")  # type: ignore[arg-type]
+            )
+            if disposition:
+                out.append(
+                    {"kind": kind, "text": value, "disposition": disposition}
+                )
+    return out
+
+
 def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
+    """Живая страница; сетевой сбой не роняет прогон: (0, b"") + лог."""
     req = urllib.request.Request(url, headers={"User-Agent": "harness-test-user/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, resp.read(MAX_PAGE_BYTES)
-    except urllib.error.HTTPError as exc:
+    except urllib.error.HTTPError as exc:  # подкласс URLError — первым
         return exc.code, exc.read(MAX_PAGE_BYTES)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # Live-страница — обогащение ревью, а не условие: DNS/timeout/TLS
+        # не должны отменять вердикт по ишью.
+        print(f"[test-user] live URL unreachable: {url}: {exc}", file=sys.stderr)
+        return 0, b""
 
 
 def collect_screenshots(out_dir: Path, live_url: str) -> list[Path]:
@@ -114,11 +533,18 @@ with sync_playwright() as p:
 """,
         encoding="utf-8",
     )
-    import subprocess
-
-    proc = subprocess.run(
-        [sys.executable, str(script)], text=True, capture_output=True, timeout=240
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)], text=True, capture_output=True, timeout=240
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # Скриншоты опциональны: таймаут/сбой playwright-процесса не должен
+        # отменять ревью. Частично снятые кадры всё равно забираем.
+        print(
+            f"[test-user] screenshots unavailable: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return sorted(out_dir.glob("shot-*.png"))
     if proc.returncode != 0:
         print(proc.stderr[-2000:], file=sys.stderr)
     return sorted(out_dir.glob("shot-*.png"))
@@ -494,6 +920,20 @@ def render_diary_note(
     return "\n".join(lines) + "\n"
 
 
+def parse_diary_fields(body: str) -> dict[str, str]:
+    """Поля дневниковой сводки `- Ключ: значение` (точный разбор, не substring).
+
+    Дедуп по подстроке ошибался: alias `sand` совпадал с проектом `sandbox`,
+    а `fain` — с `fain2`. Первое вхождение ключа выигрывает.
+    """
+    fields: dict[str, str] = {}
+    for line in str(body or "").splitlines():
+        match = re.match(r"^- ([^:]+):\s*(.*)$", line.strip())
+        if match:
+            fields.setdefault(match.group(1).strip(), match.group(2).strip())
+    return fields
+
+
 def diary_note_exists(
     gh: GitHub,
     repo: str,
@@ -515,11 +955,13 @@ def diary_note_exists(
             file=sys.stderr,
         )
         return False
+    expected_alias = alias or "—"  # render_diary_note пишет «—» без проекта
     for comment in comments:
         body = str(comment.get("body") or "")
         if DIARY_MARKER not in body:
             continue
-        if f"- Проект: {alias}" in body and f"- Дата: {date_iso}" in body:
+        fields = parse_diary_fields(body)
+        if fields.get("Проект") == expected_alias and fields.get("Дата") == date_iso:
             return True
     return False
 
@@ -581,7 +1023,6 @@ def create_spec_pr(
     base_branch: str,
     spec_content: str,
     source_issue: int,
-    token: str,
 ) -> dict[str, Any]:
     """SPEC.md → ветка + commit (contents API) + PR в target-репо.
 
@@ -843,6 +1284,28 @@ class GitHub:
         )
 
 
+def repo_exists(target_repo: str, target_token: str) -> bool | None:
+    """True — repo есть (200); None — unknown; False — repo не объявлен (§2.4).
+
+    Проверка — только target-scoped ``TARGET_TOKEN``: ``GH_TOKEN``/issue-токен
+    сюда не передаётся и fallback на него запрещён. Сетевые 403/404/ошибки и
+    отсутствие токена — ``None`` (unknown), никогда ``False``.
+    """
+    repo = str(target_repo or "").strip()
+    if not repo:
+        return False
+    token = str(target_token or "").strip()
+    if not token:
+        return None
+    try:
+        GitHub(token)._request("GET", f"/repos/{repo}")  # noqa: SLF001
+    except urllib.error.HTTPError:
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return None
+    return True
+
+
 def dispatch_spec_merge(
     gh: GitHub,
     *,
@@ -1007,15 +1470,19 @@ def requirements_source(
     issue: int,
     spec_repo: str = "",
     spec_ref: str = "main",
+    spec_gh: GitHub | None = None,
 ) -> tuple[str, str]:
     """Источник требований: SPEC.md проекта, иначе изначальное ишью.
 
     Жизненный цикл (A2): пока ишью открыто — ревью от ишью; после вердикта done
     требования живут в SPEC.md target-репо, и надзор идёт от спецификации.
+    SPEC.md читается target-клиентом (spec_gh), если он передан: issue-токен
+    имеет доступ только к issue-репо и на target получает 403.
     Возвращает (текст требований, описание источника).
     """
     if spec_repo:
-        spec = gh.get_file(spec_repo, "SPEC.md", spec_ref)
+        spec_client = spec_gh or gh
+        spec = spec_client.get_file(spec_repo, "SPEC.md", spec_ref)
         if spec:
             return spec, f"SPEC.md из {spec_repo}@{spec_ref} (надзор после done)"
     issue_data = gh.get_issue(issue_repo, issue)
@@ -1054,32 +1521,71 @@ def main(argv: list[str] | None = None) -> int:
                         help="issue-дневник: туда пишем сводку вердикта (A3)")
     args = parser.parse_args(argv)
 
+    # TARGET_TOKEN читается один раз вверху main и переиспользуется ниже
+    # (repo_exists + SPEC PR): target-scoped токен, не issue-GH_TOKEN (§2.4).
+    target_token = os.environ.get("TARGET_TOKEN", "").strip()
     api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
     if not api_key:
         print("error: NVIDIA_API_KEY is required", file=sys.stderr)
         return 1
 
     core = GitHub(os.environ.get("GH_TOKEN", "").strip())
+    # SPEC.md живёт в target-репо, куда issue-токену доступа нет (403):
+    # для чтения спецификации нужен отдельный target-клиент. Он же позже
+    # используется для SPEC PR при вердикте done.
+    target_gh = GitHub(target_token) if target_token else None
     # Жизненный цикл: SPEC.md (если уже есть) → надзор от спецификации;
     # иначе — от изначального ишью.
     issue_text, requirements_from = requirements_source(
         core, issue_repo=args.issue_repo, issue=args.issue, spec_repo=args.spec_repo,
-        spec_ref=args.spec_branch,
+        spec_ref=args.spec_branch, spec_gh=target_gh,
     )
     print(f"[test-user] requirements source: {requirements_from}", file=sys.stderr)
     # Что пайплайн уже подтвердил (verify/verify-live, merge): без этого вердикт
     # требует показать то, что уже сделано и отчитано в комментариях бота.
-    evidence = collect_evidence(core, args.issue_repo, args.issue)
+    # Логин бота настраивается: не в каждой инсталляции он наш default.
+    bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or DEFAULT_BOT_LOGIN
+    evidence = collect_evidence(core, args.issue_repo, args.issue, bot_login=bot_login)
     print(f"[test-user] evidence: {len(evidence)} chars", file=sys.stderr)
 
+    rename_pairs = load_rename_pairs()
+    target_repo = (args.spec_repo or "").strip()
+    target_repo_exists = repo_exists(target_repo, target_token)
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    shots = collect_screenshots(args.out_dir, args.live_url)
-    status, page = fetch_url(args.live_url)
+    # Live-страница и скриншоты — обогащение ревью, а не условие прогона:
+    # сетевой сбой не должен отменять вердикт по ишью.
+    try:
+        shots = collect_screenshots(args.out_dir, args.live_url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] screenshots failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        shots = []
+    # Фетчится только текущий live_url; historical/renamed не фетчатся (§2.2).
+    try:
+        status, page = fetch_url(args.live_url)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] live page failed: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        status, page = 0, b""
     print(
         f"[test-user] live {args.live_url} -> HTTP {status}, {len(page)} bytes, "
         f"screenshots={len(shots)}",
         file=sys.stderr,
     )
+    run_facts = build_run_facts(
+        live_url=args.live_url,
+        live_url_status=status,
+        target_repo=target_repo,
+        repo_exists=target_repo_exists,
+        findings=[issue_text, evidence],
+        rename_pairs=rename_pairs,
+    )
+    prompt = rubric_with_facts(run_facts)
 
     models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
     models = models_env.split(",")
@@ -1087,7 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         raw, model_used, attempt_errors = review_with_fallback(
             api_key,
-            prompt=RUBRIC,
+            prompt=prompt,
             issue_text=issue_text,
             screenshots=shots,
             html=page,
@@ -1138,11 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
         # Открытые дубли с одинаковым key схлопнуты в canonical issue:
         # объясняем это в run-level dedup artifact, ничего не закрывая.
         for record in ledger_view.duplicates:
-            duplicate_results.append(DuplicateResult(
-                key=record.identity.key,
-                reason="open_duplicate",
-                duplicate_of=f"{record.repo}#{record.duplicate_of}",
-            ))
+            duplicate_results.append(DuplicateResult.from_open_duplicate(record))
 
     if not args.dry_run:
         # Полный вердикт в учредительное issue: по нему core-карточка
@@ -1183,30 +1685,44 @@ def main(argv: list[str] | None = None) -> int:
                 "duplicate_reason": "",
                 "duplicate_of": "",
                 "completed": False,
+                "resolved": False,
+                "state": "",
+                "state_reason": "",
+                "witness_url": "",
+                "retry": False,
                 "create_blocked": True,
                 "would_create": False,
                 "dry_run": args.dry_run,
             })
             continue
 
-        duplicate = find_duplicate_request(identity, ledger_view.comparable)
+        witness = select_witness(identity, ledger_view.comparable)
         completed = False
+        resolved = False
+        witness_state = ""
+        witness_state_reason = ""
+        witness_url = ""
+        witness_retry = False
         duplicate_reason = ""
         duplicate_of = ""
         created: dict[str, Any] = {}
-        if duplicate is not None:
-            record, duplicate_reason = duplicate
+        if witness is not None:
+            record = witness.primary
             created = record.source
             completed = record.completed
-            duplicate_of = f"{record.repo}#{record.issue}"
-            duplicate_results.append(DuplicateResult(
-                key=identity.key,
-                reason=duplicate_reason,
-                duplicate_of=duplicate_of,
+            resolved = record.resolved
+            witness_state = record.state
+            witness_state_reason = record.state_reason
+            witness_url = record.url
+            witness_retry = record.retry
+            duplicate_reason = queued_duplicate_reason(witness)
+            duplicate_of = record.ref
+            duplicate_results.append(DuplicateResult.from_witness(
+                witness, key=identity.key,
             ))
             print(
                 f"[test-user] task already exists: {parent_repo}#{record.issue} "
-                f"(duplicate by {duplicate_reason}: {title!r} — not creating)",
+                f"(duplicate by {witness.reason}: {title!r} — not creating)",
                 file=sys.stderr,
             )
         elif not args.dry_run:
@@ -1229,12 +1745,14 @@ def main(argv: list[str] | None = None) -> int:
                 identity,
                 parent_issue=args.issue,
             )
-        # A4: открытая задача становится саб-ишью родителя. Завершённый
-        # duplicate остаётся immutable witness и не перелинковывается. В
-        # dry-run этот контур полностью выключен: GitHub только читается.
+        # A4: открытая задача становится саб-ишью родителя. Любой resolved
+        # (closed — done или rejected) duplicate остаётся immutable witness
+        # и не перелинковывается: гвард только на resolved, не на completed
+        # (иначе закрытый not_planned был бы перелинкован). В dry-run этот
+        # контур полностью выключен: GitHub только читается.
         child_id = created.get("id")
         linked = False
-        if not args.dry_run and child_id and not completed:
+        if not args.dry_run and child_id and not resolved:
             linked = core.add_sub_issue(
                 parent_repo, args.issue, child_id
             ) is not None
@@ -1251,12 +1769,19 @@ def main(argv: list[str] | None = None) -> int:
             "key": identity.key,
             "sub_issue_linked": linked,
             "parent_reopened": reopened,
-            "duplicate": duplicate is not None,
+            "duplicate": witness is not None,
             "duplicate_reason": duplicate_reason,
             "duplicate_of": duplicate_of,
             "completed": completed,
+            "resolved": resolved,
+            "state": witness_state or ("open" if created and witness is None and not args.dry_run else ""),
+            "state_reason": witness_state_reason,
+            "witness_url": witness_url,
+            "retry": witness_retry,
             "create_blocked": False,
-            "would_create": duplicate is None and not args.dry_run,
+            # L8: в dry-run это «было бы создано», в живом прогоне — создано:
+            # в обоих случаях ровно когда дубля нет.
+            "would_create": witness is None,
             "dry_run": args.dry_run,
         })
 
@@ -1264,9 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
         # Вердикт done: ишью закрывается оператором/пайплайном, а требования
         # переносятся в SPEC.md target-репо — дальше надзор от спецификации.
         if verdict["verdict"] == "done" and args.spec_repo:
-            target_token = os.environ.get("TARGET_TOKEN", "").strip()
-            if target_token:
-                target_gh = GitHub(target_token)
+            if target_gh is not None:
                 issue_full = core.get_issue(args.issue_repo, args.issue)
                 spec_result = create_spec_pr(
                     target_gh,
@@ -1274,7 +1797,6 @@ def main(argv: list[str] | None = None) -> int:
                     base_branch=args.spec_branch,
                     spec_content=render_spec(issue_full, verdict=verdict),
                     source_issue=args.issue,
-                    token=target_token,
                 )
                 # Авто-merge SPEC PR: снимок требований — data-файл, ждать
                 # человека нельзя (жизненный цикл «done» должен идти дальше).
@@ -1331,7 +1853,11 @@ def main(argv: list[str] | None = None) -> int:
                         alias=alias,
                         issue_repo=args.issue_repo,
                         issue=args.issue,
-                        queued_count=len(queued),
+                        # M12: только реально созданные задачи; duplicate/
+                        # completed/create_blocked в счётчик не идут.
+                        queued_count=sum(
+                            1 for item in queued if item.get("would_create")
+                        ),
                         date_iso=date_iso,
                     ),
                 )
@@ -1380,6 +1906,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             reconciled=ledger_view is not None,
             error=ledger_error,
+            retries=ledger_view.retries if ledger_view is not None else (),
         )
     except OSError as exc:
         print(
@@ -1387,8 +1914,44 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
+    # Финальные факты: URL уже из находок вердикта, классификация без фетча;
+    # dispositions только объясняют находки, сам вердикт/комментарий не режут.
+    final_facts = build_run_facts(
+        live_url=args.live_url,
+        live_url_status=status,
+        target_repo=target_repo,
+        repo_exists=target_repo_exists,
+        findings=verdict,
+        rename_pairs=rename_pairs,
+        ledger=(
+            {
+                "unresolved": len(ledger_view.unresolved),
+                "witnesses": len(ledger_view.comparable),
+                "canonical": len(
+                    {record.identity.key for record in ledger_view.unresolved}
+                ),
+            }
+            if ledger_view is not None
+            else {}
+        ),
+        witnesses=[
+            {
+                "ref": result.duplicate_of,
+                "class": result.witness_class,
+                "state_reason": result.state_reason,
+                "retry": result.retry,
+            }
+            for result in duplicate_results
+            if result.reason != "open_duplicate"
+        ],
+    )
+
     print(json.dumps(
         {"verdict": verdict["verdict"], "queued": queued, "spec": spec_result,
+         "facts": final_facts,
+         "finding_dispositions": finding_dispositions(
+             verdict, final_facts, rename_pairs=rename_pairs
+         ),
          "comment_chars": len(comment), "screenshots": len(shots),
          "ledger": {
              "path": str(ledger_path),
@@ -1398,6 +1961,13 @@ def main(argv: list[str] | None = None) -> int:
          "dedup": {
              "path": str(dedup_path),
              "duplicates": [result.as_dict() for result in duplicate_results],
+             "retries": [
+                 retry_entry(record)
+                 for record in (
+                     sorted(ledger_view.retries, key=lambda item: item.issue)
+                     if ledger_view is not None else []
+                 )
+             ],
          }},
         ensure_ascii=False,
     ))

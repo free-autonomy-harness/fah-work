@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -153,7 +154,6 @@ class SpecTest(unittest.TestCase):
             base_branch="main",
             spec_content="# SPEC",
             source_issue=13,
-            token="t",
         )
         # Стабильная ветка: без метки времени — повторный вердикт обновляет её,
         # а не создаёт новую (иначе плодились дубли PR).
@@ -185,7 +185,6 @@ class SpecTest(unittest.TestCase):
             base_branch="main",
             spec_content="# SPEC\n",
             source_issue=13,
-            token="t",
         )
         self.assertTrue(result["skipped"])
         self.assertIsNone(result["pr"])
@@ -221,7 +220,6 @@ class SpecTest(unittest.TestCase):
             base_branch="main",
             spec_content="# SPEC new\n",
             source_issue=13,
-            token="t",
         )
         put = next(c for c in calls if c[0] == "PUT")
         self.assertEqual(put[2]["sha"], "blob-sha-123")
@@ -256,7 +254,6 @@ class SpecTest(unittest.TestCase):
             base_branch="main",
             spec_content="# SPEC\n",
             source_issue=13,
-            token="t",
         )
         self.assertEqual(result["pr"], 11)
         self.assertTrue(result["updated"])
@@ -304,7 +301,6 @@ class SpecTest(unittest.TestCase):
             base_branch="main",
             spec_content="# SPEC new\n",
             source_issue=13,
-            token="t",
         )
         self.assertEqual(result["pr"], 12)
         methods = [(m, p) for m, p, _ in calls]
@@ -352,7 +348,6 @@ class SpecTest(unittest.TestCase):
                 base_branch="main",
                 spec_content="# SPEC new\n",
                 source_issue=13,
-                token="t",
             )
         self.assertEqual(result["pr"], 12)
         self.assertIn("не удалось пересобрать", stderr.getvalue())
@@ -529,6 +524,55 @@ class RequirementsSourceTest(unittest.TestCase):
         )
         self.assertIn("SPEC: требования проекта", text)
         self.assertIn("надзор после done", source)
+
+    def test_spec_read_by_target_client_when_issue_client_has_no_access(self) -> None:
+        """C2: SPEC.md читается target-токеном; issue-токен на target получает 403."""
+
+        class IssueGH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError("issue token must not read target SPEC.md")
+
+            def get_issue(self, repo, number):
+                raise AssertionError("SPEC found, issue must not be read")
+
+        class SpecGH:
+            def get_file(self, repo, path, ref="main"):
+                assert repo == "o/sandbox" and path == "SPEC.md" and ref == "main"
+                return "# SPEC: требования проекта\n- base path"
+
+        text, source = tu.requirements_source(
+            IssueGH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=13,
+            spec_repo="o/sandbox",
+            spec_gh=SpecGH(),  # type: ignore[arg-type]
+        )
+        self.assertIn("SPEC: требования проекта", text)
+        self.assertIn("o/sandbox@main", source)
+
+    def test_missing_spec_falls_back_to_issue_through_issue_client(self) -> None:
+        """C2: target-клиент без SPEC.md не мешает fallback на issue-репо."""
+
+        class SpecGH:
+            def get_file(self, repo, path, ref="main"):
+                return None
+
+        class IssueGH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError("spec client is the one to ask for SPEC")
+
+            def get_issue(self, repo, number):
+                return {"title": "t", "body": "b"}
+
+        text, source = tu.requirements_source(
+            IssueGH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=5,
+            spec_repo="o/sandbox",
+            spec_gh=SpecGH(),  # type: ignore[arg-type]
+        )
+        self.assertEqual(text, "# t\n\nb")
+        self.assertIn("o/core#5", source)
 
     def test_falls_back_to_issue_when_spec_missing(self) -> None:
         class GH:
@@ -713,9 +757,11 @@ class FakeGH:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
         self.comments: list[dict] = []
+        self.comment_bodies: list[str] = []
         self.open_issues: list[dict] = []
         self.create_issue_responses: list[dict] = [{"number": 101, "id": 5001}]
         self.add_sub_issue_results: list = [{"id": 1}]
+        self.request_error: Exception | None = None
 
     def get_file(self, repo: str, path: str, ref: str = "main") -> str | None:
         return None
@@ -735,10 +781,13 @@ class FakeGH:
 
     def comment(self, repo: str, number: int, body: str) -> dict:
         self.calls.append(("comment", repo, number))
+        self.comment_bodies.append(body)
         return {}
 
     def _request(self, method: str, path: str, data: dict | None = None):
         self.calls.append((method.lower(), path))
+        if self.request_error is not None:
+            raise self.request_error
         return {}
 
     def create_issue(self, repo: str, title: str, body: str = "",
@@ -767,6 +816,14 @@ class FakeGH:
         if isinstance(result, Exception):
             raise result
         return result
+
+    def reopen_issue(self, repo: str, number: int):
+        self.calls.append(("reopen_issue", repo, number))
+        return {}
+
+    def remove_label(self, repo: str, number: int, name: str):
+        self.calls.append(("remove_label", repo, number, name))
+        return {}
 
 
 class SubIssueLinkTest(unittest.TestCase):
@@ -849,7 +906,8 @@ class TaskDedupTest(unittest.TestCase):
                    "priority": "high", "from_issue": True}],
     })
 
-    def _run_main(self, gh: FakeGH) -> tuple[int, dict]:
+    def _run_main(self, gh: FakeGH,
+                  extra_args: list[str] | None = None) -> tuple[int, dict]:
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
             stack.enter_context(mock.patch.object(tu, "collect_screenshots",
@@ -868,6 +926,7 @@ class TaskDedupTest(unittest.TestCase):
                 "--issue-repo", "o/core",
                 "--issue", "13",
                 "--out-dir", str(Path(tmp)),
+                *(extra_args or []),
             ])
         return rc, json.loads(out.getvalue())
 
@@ -966,12 +1025,13 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(summary["queued"][0]["number"], 101)
 
-    def test_closed_without_done_is_a_completed_duplicate(self) -> None:
+    def test_closed_without_done_is_a_resolved_witness(self) -> None:
         """Любая закрытая задача — resolved witness, даже без harness:done.
 
         Владелец может отклонить запрос (state_reason=not_planned); повторный
         прогон не должен молча пересоздавать тот же запрос. Retry — явный:
-        reopen issue или label harness:retry.
+        reopen issue или label harness:retry. Witness не линкуется и не
+        переоткрывается: гвард линковки — только ``resolved``, не ``completed``.
         """
         gh = FakeGH()
         existing = self._existing_issue(
@@ -986,9 +1046,14 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
         self.assertEqual(summary["queued"][0]["number"], 77)
-        self.assertTrue(summary["queued"][0]["completed"])
+        self.assertTrue(summary["queued"][0]["resolved"])
+        self.assertFalse(summary["queued"][0]["completed"])
+        self.assertEqual(summary["queued"][0]["state"], "closed")
+        self.assertEqual(summary["queued"][0]["state_reason"], "not_planned")
         self.assertTrue(summary["queued"][0]["duplicate"])
         self.assertEqual([c for c in gh.calls if c[0] == "add_sub_issue"], [])
+        self.assertEqual([c for c in gh.calls if c[0] == "reopen_issue"], [])
+        self.assertEqual([c for c in gh.calls if c[0] == "remove_label"], [])
 
     def test_closed_done_issue_blocks_duplicate(self) -> None:
         """Closed+harness:done — completed witness: новый issue не создаётся."""
@@ -1005,7 +1070,9 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
         self.assertEqual(summary["queued"][0]["number"], 77)
+        self.assertTrue(summary["queued"][0]["resolved"])
         self.assertTrue(summary["queued"][0]["completed"])
+        self.assertEqual(summary["queued"][0]["state"], "closed")
         self.assertEqual([c for c in gh.calls if c[0] == "add_sub_issue"], [])
 
     def test_api_error_fail_closed_disables_create(self) -> None:
@@ -1022,6 +1089,48 @@ class TaskDedupTest(unittest.TestCase):
         self.assertIsNone(summary["queued"][0]["number"])
         self.assertTrue(summary["queued"][0]["create_blocked"])
         self.assertFalse(summary["ledger"]["reconciled"])
+
+    def test_dry_run_marks_would_create(self) -> None:
+        """L8: в dry-run would_create = duplicate is None."""
+        gh = FakeGH()
+        rc, summary = self._run_main(gh, ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(summary["queued"][0]["would_create"])
+        self.assertFalse(summary["queued"][0]["duplicate"])
+        # dry-run ничего не создаёт
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+
+    def test_dry_run_duplicate_is_not_would_create(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )]
+        rc, summary = self._run_main(gh, ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(summary["queued"][0]["would_create"])
+        self.assertTrue(summary["queued"][0]["duplicate"])
+
+    def test_diary_counts_only_created_tasks(self) -> None:
+        """M12: «Новых задач» считает реально созданные, а не все queued."""
+        gh = FakeGH()
+        rc, _ = self._run_main(gh, ["--diary-issue", "15"])
+        self.assertEqual(rc, 0)
+        diary = next(b for b in gh.comment_bodies if tu.DIARY_MARKER in b)
+        self.assertIn("- Новых задач: 1", diary)
+
+    def test_diary_does_not_count_duplicate(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )]
+        rc, _ = self._run_main(gh, ["--diary-issue", "15"])
+        self.assertEqual(rc, 0)
+        diary = next(b for b in gh.comment_bodies if tu.DIARY_MARKER in b)
+        self.assertIn("- Новых задач: 0", diary)
 
 
 class TargetAliasTest(unittest.TestCase):
@@ -1300,6 +1409,45 @@ class DiaryNoteTest(unittest.TestCase):
             tu.diary_note_exists(GH(), "o/core", 15, alias="demo", date_iso="2026-12-05")
         )
 
+    def test_dedup_matches_project_exactly_not_by_substring(self) -> None:
+        """M11: alias `sand` не должен совпадать с проектом `sandbox`."""
+
+        class GH:
+            def get_comments(self, repo, number):
+                return [{"body": tu.DIARY_MARKER
+                         + "\n- Проект: sandbox\n- Дата: 2026-12-04\n"}]
+
+        self.assertFalse(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sand", date_iso="2026-12-04")
+        )
+        self.assertFalse(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox2", date_iso="2026-12-04")
+        )
+        self.assertTrue(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
+        )
+
+    def test_dedup_matches_date_exactly(self) -> None:
+        class GH:
+            def get_comments(self, repo, number):
+                return [{"body": tu.DIARY_MARKER
+                         + "\n- Проект: sandbox\n- Дата: 2026-12-04\n"}]
+
+        self.assertFalse(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04x")
+        )
+        self.assertTrue(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
+        )
+
+    def test_parse_diary_fields_is_exact(self) -> None:
+        fields = tu.parse_diary_fields(
+            "- Проект: sandbox\n- Дата: 2026-12-04\n- Новых задач: 2\n"
+        )
+        self.assertEqual(fields["Проект"], "sandbox")
+        self.assertEqual(fields["Дата"], "2026-12-04")
+        self.assertEqual(fields["Новых задач"], "2")
+
     def test_dedup_api_error_does_not_raise(self) -> None:
         class GH:
             def get_comments(self, repo, number):
@@ -1374,8 +1522,143 @@ class VerdictCommentDedupTest(unittest.TestCase):
         gh.comments = [{"body": self._comment()}]
         changed = json.dumps({"verdict": "continue", "broken": ["регрессия"]})
         self._run_main(gh, changed)
-        comments = [c for c in gh.calls if c[0] == "comment"]
-        self.assertEqual(comments, [("comment", "o/core", 13)])
+        # изменённый вердикт публикуется (плюс карточка проекта)
+        verdicts = [b for b in gh.comment_bodies if tu.VERDICT_COMMENT_MARKER in b]
+        self.assertEqual(len(verdicts), 1)
+        self.assertIn("регрессия", verdicts[0])
+
+
+class MainRobustnessTest(unittest.TestCase):
+    """C2/L10/M13/M14: main не падает на сетевых сбоях и опциональных шагах."""
+
+    RAW = json.dumps({"verdict": "continue", "tasks": []})
+    TASK_RAW = json.dumps({
+        "verdict": "new_tasks",
+        "tasks": [{"title": "Добавить rate limit", "details": "429",
+                   "priority": "high"}],
+    })
+
+    def _run(
+        self,
+        gh: FakeGH,
+        *,
+        extra_args: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        github: Any = None,
+        raw: str | None = None,
+        patches: dict[str, dict] | None = None,
+    ) -> tuple[int, dict, str]:
+        captured: dict = {}
+        stderr = io.StringIO()
+
+        def fake_review(api_key, **kwargs):
+            captured.update(kwargs)
+            return raw or self.RAW, "model", []
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                tu, "GitHub", github or (lambda token: gh)))
+            stack.enter_context(mock.patch.object(
+                tu, "collect_screenshots", return_value=[]))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", side_effect=fake_review))
+            for name, kwargs in (patches or {}).items():
+                stack.enter_context(mock.patch.object(tu, name, **kwargs))
+            stack.enter_context(mock.patch.dict(
+                os.environ,
+                {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t", **(env or {})},
+            ))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            rc = tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+                *(extra_args or []),
+            ])
+        return rc, captured, stderr.getvalue()
+
+    def test_spec_read_uses_target_token(self) -> None:
+        """C2: SPEC.md читается target-клиентом, issue-клиент его не трогает."""
+        issue_gh, target_gh = FakeGH(), FakeGH()
+
+        def target_get_file(repo, path, ref="main"):
+            assert repo == "o/sandbox" and path == "SPEC.md"
+            return "# SPEC из target\n- требование"
+
+        def issue_get_file(repo, path, ref="main"):
+            raise AssertionError("SPEC must be read with target token")
+
+        target_gh.get_file = target_get_file
+        issue_gh.get_file = issue_get_file
+        clients = {"issue": issue_gh, "target": target_gh}
+        rc, captured, _ = self._run(
+            issue_gh,
+            github=lambda token: clients[token],
+            env={"GH_TOKEN": "issue", "TARGET_TOKEN": "target"},
+            extra_args=["--spec-repo", "o/sandbox"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("SPEC из target", captured["issue_text"])
+
+    def test_evidence_uses_harness_bot_login(self) -> None:
+        """L10: evidence ищет комментарии настроенного бота, а не только default."""
+        gh = FakeGH()
+        gh.comments = [{
+            "user": {"login": "custom-bot[bot]"},
+            "id": 1,
+            "created_at": "2026-12-01T00:00:00Z",
+            "body": "<!-- harness-progress v1 -->\n- verify-live: ok",
+        }]
+        rc, captured, _ = self._run(gh, env={"HARNESS_BOT_LOGIN": "custom-bot[bot]"})
+        self.assertEqual(rc, 0)
+        self.assertIn("verify-live: ok", captured["evidence"])
+
+    def test_network_failures_do_not_fail_run(self) -> None:
+        """M14: URLError/TimeoutExpired live-страницы и скриншотов не роняют main."""
+        gh = FakeGH()
+        rc, _, stderr = self._run(
+            gh,
+            patches={
+                "collect_screenshots": {
+                    "side_effect": subprocess.TimeoutExpired("shoot", 240)
+                },
+                "fetch_url": {"side_effect": urllib.error.URLError("dns")},
+            },
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("screenshots failed", stderr)
+        self.assertIn("live page failed", stderr)
+
+
+class FetchRobustnessTest(unittest.TestCase):
+    """M14: сетевые сбои live-страницы/скриншотов не проглатываются молча."""
+
+    def test_fetch_url_urlerror_returns_empty(self) -> None:
+        with mock.patch.object(
+            tu.urllib.request, "urlopen", side_effect=urllib.error.URLError("dns")
+        ):
+            self.assertEqual(tu.fetch_url("https://x.test/"), (0, b""))
+
+    def test_fetch_url_timeout_returns_empty(self) -> None:
+        with mock.patch.object(
+            tu.urllib.request, "urlopen", side_effect=TimeoutError("timed out")
+        ):
+            self.assertEqual(tu.fetch_url("https://x.test/"), (0, b""))
+
+    def test_collect_screenshots_timeout_returns_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "shot-desktop.png").write_bytes(b"png")
+            with mock.patch.object(
+                tu.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("shoot", 240),
+            ):
+                shots = tu.collect_screenshots(out, "https://x.test/")
+        self.assertEqual([p.name for p in shots], ["shot-desktop.png"])
 
 
 class GetCommentsPaginationTest(unittest.TestCase):
@@ -1405,6 +1688,418 @@ class GetCommentsPaginationTest(unittest.TestCase):
             "/repos/o/core/issues/13/comments?per_page=100&page=1",
             "/repos/o/core/issues/13/comments?per_page=100&page=2",
         ])
+
+
+class UrlFactsTest(unittest.TestCase):
+    """TESTUSER_ACCURACY v3 §2.2/§2.4/§1.3/§3: T3, T4, T5, T12, T13."""
+
+    LIVE = "https://free-autonomy-harness.github.io/fah-console/"
+    OLD = "https://free-autonomy-harness.github.io/harness-console/"
+
+    def _run_main(
+        self,
+        *,
+        verdict_raw: str,
+        live_url: str | None = None,
+        extra_args: list[str] | None = None,
+        env_extra: dict[str, str] | None = None,
+        use_real_fetch_url: bool = False,
+        urlopen_error: Exception | None = None,
+    ) -> tuple[int, dict, FakeGH, list[str], list[str], list[str], str, list[str]]:
+        gh = FakeGH()
+        tokens: list[str] = []
+        fetch_calls: list[str] = []
+        urlopen_calls: list[str] = []
+        prompts: list[str] = []
+
+        def factory(token: str) -> FakeGH:
+            tokens.append(token)
+            return gh
+
+        def fake_fetch(url: str, timeout: int = 45) -> tuple[int, bytes]:
+            fetch_calls.append(url)
+            return 200, b"<html></html>"
+
+        def fake_urlopen(req, timeout=45):  # noqa: ANN001 - fake for urllib
+            urlopen_calls.append(req.full_url)
+            raise urlopen_error or AssertionError("unexpected urlopen")
+
+        def fake_review(*_args, **kwargs):  # noqa: ANN001
+            prompts.append(str(kwargs.get("prompt") or ""))
+            return verdict_raw, "model", []
+
+        live = live_url or self.LIVE
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", factory))
+            stack.enter_context(
+                mock.patch.object(tu, "collect_screenshots", return_value=[])
+            )
+            if use_real_fetch_url:
+                stack.enter_context(
+                    mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen)
+                )
+            else:
+                stack.enter_context(mock.patch.object(tu, "fetch_url", fake_fetch))
+            stack.enter_context(
+                mock.patch.object(tu, "review_with_fallback", side_effect=fake_review)
+            )
+            stack.enter_context(mock.patch.object(tu, "MAX_TASKS_PER_RUN", 1))
+            env = {
+                "NVIDIA_API_KEY": "k",
+                "GH_TOKEN": "gh-token",
+                "TARGET_TOKEN": "",
+            }
+            env.update(env_extra or {})
+            stack.enter_context(mock.patch.dict(os.environ, env))
+            out = io.StringIO()
+            err = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            rc = tu.main(
+                [
+                    "--live-url",
+                    live,
+                    "--issue-repo",
+                    "o/core",
+                    "--issue",
+                    "13",
+                    "--out-dir",
+                    str(Path(tmp)),
+                    *(extra_args or []),
+                ]
+            )
+        return rc, json.loads(out.getvalue()), gh, tokens, fetch_calls, prompts, err.getvalue(), urlopen_calls
+
+    def test_url_facts_are_normalized_current_vs_historical(self) -> None:
+        """T3: нормализация, пары из реального config, old не фетчится."""
+        self.assertEqual(
+            tu.normalize_url("http://EXAMPLE.com:80/Path/?b=2&a=1#frag"),
+            "https://example.com/Path?a=1&b=2",
+        )
+        self.assertEqual(
+            tu.normalize_url("https://EXAMPLE.com:443"), "https://example.com/"
+        )
+        self.assertEqual(
+            tu.normalize_url("https://example.com:8443/x/"),
+            "https://example.com:8443/x",
+        )
+        # Пары — из реального config/test-user-rename-pairs.yml (не из core).
+        pairs = tu.load_rename_pairs()
+        self.assertIn({"old": self.OLD, "new": self.LIVE}, pairs)
+        config_text = tu.RENAME_PAIRS_PATH.read_text(encoding="utf-8")
+        self.assertEqual(tu._parse_rename_pairs_text(config_text), pairs)
+        # Runtime workflow без PyYAML: тот же результат даёт stdlib-парсер.
+        with mock.patch.dict(sys.modules, {"yaml": None}):
+            self.assertEqual(tu.load_rename_pairs(), pairs)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(tu.load_rename_pairs(Path(tmp) / "missing.yml"), [])
+            broken = Path(tmp) / "broken.yml"
+            broken.write_text(
+                "version: 1\npairs:\n  - old: https://x.test/\n", encoding="utf-8"
+            )
+            self.assertEqual(tu.load_rename_pairs(broken), [])
+        self.assertEqual(
+            tu.classify_url(
+                "http://FREE-AUTONOMY-HARNESS.GITHUB.IO:80/fah-console",
+                live_url=self.LIVE,
+                rename_pairs=pairs,
+            ),
+            "current",
+        )
+        self.assertEqual(
+            tu.classify_url(self.OLD, live_url=self.LIVE, rename_pairs=pairs),
+            "renamed",
+        )
+        self.assertEqual(
+            tu.classify_url(
+                "https://other.example/x", live_url=self.LIVE, rename_pairs=pairs
+            ),
+            "historical",
+        )
+        # Факты всегда содержат ключевые поля; лимиты §1.3 соблюдены.
+        empty = tu.build_run_facts(
+            live_url=self.LIVE,
+            live_url_status=200,
+            target_repo="",
+            repo_exists=None,
+        )
+        self.assertEqual(empty["target_repo"], "")
+        self.assertIs(empty["repo_exists"], False)
+        many_urls = [f"https://x{i}.test/{'p' * 40}" for i in range(15)]
+        capped = tu.build_run_facts(
+            live_url=self.LIVE,
+            live_url_status=200,
+            target_repo="o/target",
+            repo_exists=True,
+            findings=many_urls,
+            witnesses=[
+                {
+                    "ref": f"o/target#{i}-" + "x" * 500,
+                    "class": "open",
+                    "retry": False,
+                }
+                for i in range(10)
+            ],
+        )
+        self.assertLessEqual(len(capped["urls"]), tu.FACTS_MAX_ITEMS)
+        self.assertLessEqual(
+            len(json.dumps(capped, ensure_ascii=False)), tu.FACTS_MAX_CHARS
+        )
+        # Main: old URL из находки только классифицируется, fetch == [live].
+        verdict_raw = json.dumps(
+            {
+                "verdict": "continue",
+                "broken": [f"Старый адрес {self.OLD} лежит (404)"],
+                "missing": [],
+                "tasks": [],
+            }
+        )
+        rc, summary, _gh, _tokens, fetch_calls, prompts, _err, _url = self._run_main(
+            verdict_raw=verdict_raw
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(fetch_calls, [self.LIVE])
+        self.assertEqual(summary["facts"]["live_url"], self.LIVE)
+        self.assertEqual(summary["facts"]["target_repo"], "")
+        self.assertIs(summary["facts"]["repo_exists"], False)
+        by_url = {entry["url"]: entry for entry in summary["facts"]["urls"]}
+        self.assertEqual(by_url[self.OLD]["role"], "renamed")
+        self.assertEqual(by_url[self.OLD]["current"], self.LIVE)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("## Факты прогона", prompts[0])
+
+    def test_fetch_url_unreachable_is_fail_soft(self) -> None:
+        """T4: URLError/timeout -> (0, b""), main=0, находка unverified."""
+        for exc in (urllib.error.URLError("boom"), TimeoutError("slow")):
+            with self.subTest(exc=type(exc).__name__):
+                def fake_urlopen(req, timeout=45, exc=exc):  # noqa: ANN001
+                    raise exc
+
+                err = io.StringIO()
+                with mock.patch.object(
+                    tu.urllib.request, "urlopen", fake_urlopen
+                ), contextlib.redirect_stderr(err):
+                    self.assertEqual(tu.fetch_url(self.LIVE), (0, b""))
+                self.assertIn("live URL unreachable", err.getvalue())
+
+        def http_error_urlopen(req, timeout=45):  # noqa: ANN001
+            raise tu.urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", None, io.BytesIO(b"nope")
+            )
+
+        with mock.patch.object(tu.urllib.request, "urlopen", http_error_urlopen):
+            self.assertEqual(tu.fetch_url(self.LIVE), (404, b"nope"))
+
+        verdict_raw = json.dumps(
+            {
+                "verdict": "continue",
+                "broken": [f"{self.LIVE} не открывается: сайт лежит"],
+                "missing": [],
+                "tasks": [],
+            }
+        )
+        rc, summary, _gh, _tokens, _fetch, prompts, err_text, urlopen_calls = (
+            self._run_main(
+                verdict_raw=verdict_raw,
+                use_real_fetch_url=True,
+                urlopen_error=urllib.error.URLError("boom"),
+            )
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(urlopen_calls, [self.LIVE])
+        self.assertEqual(len(prompts), 1)  # LLM вызван несмотря на unreachable
+        self.assertIn("live URL unreachable", err_text)
+        self.assertEqual(summary["facts"]["live_url_status"], 0)
+        dispositions = {
+            item["disposition"] for item in summary["finding_dispositions"]
+        }
+        self.assertEqual(dispositions, {"unverified"})
+
+    def test_contradicted_only_for_current_url_with_2xx(self) -> None:
+        """T5: contradicted только current+2xx; RUBRIC содержит правило URL."""
+        pairs = tu.load_rename_pairs()
+
+        def facts(status: int) -> dict:
+            return tu.build_run_facts(
+                live_url=self.LIVE,
+                live_url_status=status,
+                target_repo="o/target",
+                repo_exists=True,
+                rename_pairs=pairs,
+            )
+
+        down_current = f"{self.LIVE} лежит"
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                down_current, facts(200), rename_pairs=pairs
+            ),
+            "contradicted",
+        )
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                down_current, facts(404), rename_pairs=pairs
+            ),
+            "",
+        )
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                f"{self.OLD} лежит (404)", facts(200), rename_pairs=pairs
+            ),
+            "historical_url",
+        )
+        # 2xx не опровергает содержательные претензии (missing feature).
+        self.assertEqual(
+            tu.live_url_finding_disposition(
+                f"{self.LIVE} нет кнопки оплаты", facts(200), rename_pairs=pairs
+            ),
+            "",
+        )
+        rendered = tu.rubric_with_facts(facts(200))
+        self.assertTrue(rendered.startswith(tu.RUBRIC.rstrip()))
+        self.assertIn(
+            f"Правило URL: Текущий живой URL проекта: {self.LIVE}.", rendered
+        )
+        self.assertIn("Правило репозитория:", rendered)
+        self.assertNotIn("Правило URL", tu.RUBRIC)
+        self.assertNotIn("Правило репозитория", tu.RUBRIC)
+
+    def test_repo_existence_uses_target_token_only_and_404_is_unknown(
+        self,
+    ) -> None:
+        """T12: только TARGET_TOKEN; 403/404/URLError -> None; "" -> False."""
+        calls: list[tuple[str, str, str]] = []
+        tokens: list[str] = []
+
+        def make_factory(behavior: object):
+            def factory(token: str):
+                tokens.append(token)
+
+                class Fake:
+                    def _request(self, method: str, path: str, data=None):  # noqa: ANN001
+                        calls.append((token, method, path))
+                        if behavior == "ok":
+                            return {"full_name": "o/target"}
+                        if isinstance(behavior, int):
+                            raise tu.urllib.error.HTTPError(
+                                path, behavior, "err", None, None
+                            )
+                        raise behavior  # type: ignore[misc]
+
+                return Fake()
+
+            return factory
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "gh-token"}):
+            tokens.clear()
+            calls.clear()
+            with mock.patch.object(tu, "GitHub", make_factory("ok")):
+                self.assertTrue(tu.repo_exists("o/target", "target-token"))
+            self.assertEqual(tokens, ["target-token"])
+            self.assertNotIn("gh-token", tokens)
+            self.assertEqual(calls, [("target-token", "GET", "/repos/o/target")])
+
+            for code in (403, 404):
+                with self.subTest(code=code), mock.patch.object(
+                    tu, "GitHub", make_factory(code)
+                ):
+                    self.assertIsNone(tu.repo_exists("o/target", "target-token"))
+
+            for exc in (urllib.error.URLError("boom"), TimeoutError("slow")):
+                with self.subTest(exc=type(exc).__name__), mock.patch.object(
+                    tu, "GitHub", make_factory(exc)
+                ):
+                    self.assertIsNone(tu.repo_exists("o/target", "target-token"))
+
+            # Нет токена -> None без GitHub; нет repo -> False без API.
+            for repo, token, expected in (
+                ("o/target", "", None),
+                ("o/target", "  ", None),
+                ("", "target-token", False),
+                ("  ", "target-token", False),
+            ):
+                tokens.clear()
+                calls.clear()
+                with mock.patch.object(tu, "GitHub", make_factory("ok")):
+                    self.assertIs(tu.repo_exists(repo, token), expected)
+                self.assertEqual(tokens, [])
+                self.assertEqual(calls, [])
+
+        # Main читает TARGET_TOKEN один раз и переиспользует для repo_exists.
+        source = Path(tu.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count('os.environ.get("TARGET_TOKEN"'), 1)
+        verdict_raw = json.dumps(
+            {"verdict": "continue", "broken": [], "missing": [], "tasks": []}
+        )
+        rc, summary, _gh, main_tokens, _fetch, _prompts, _err, _url = self._run_main(
+            verdict_raw=verdict_raw,
+            extra_args=["--spec-repo", "o/target"],
+            env_extra={"TARGET_TOKEN": "target-token"},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(main_tokens, ["gh-token", "target-token", "target-token"])
+        self.assertEqual(summary["facts"]["target_repo"], "o/target")
+        self.assertIs(summary["facts"]["repo_exists"], True)
+
+    def test_existing_repo_contradicts_only_pure_create_request(self) -> None:
+        """T13: чистое «создать репо» -> contradicted; UI -> related-видимая."""
+        for text in (
+            "Создать репозиторий для проекта",
+            "Нужен новый репозиторий",
+            "репозитория нет",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    tu.repo_finding_disposition(text, True), "contradicted"
+                )
+        for text in (
+            "Добавить кнопку создания репозитория",
+            "Форма создания репозитория не работает",
+            "Нужна страница создания репозитория",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    tu.repo_finding_disposition(text, True),
+                    "related_to_existing_repo",
+                )
+        self.assertEqual(
+            tu.repo_finding_disposition("Создать репозиторий", None), "unverified"
+        )
+        self.assertEqual(tu.repo_finding_disposition("Создать репозиторий", False), "")
+        self.assertEqual(
+            tu.repo_finding_disposition("Добавить кнопку оплаты", True), ""
+        )
+        rendered = tu.rubric_with_facts(
+            {"live_url": self.LIVE, "repo_exists": True}
+        )
+        self.assertIn("только если в нём нет UI/кнопки/формы", rendered)
+
+        for text, expected in (
+            ("Создать репозиторий для проекта", "contradicted"),
+            (
+                "Добавить кнопку создания репозитория",
+                "related_to_existing_repo",
+            ),
+        ):
+            verdict_raw = json.dumps(
+                {
+                    "verdict": "continue",
+                    "broken": [],
+                    "missing": [text],
+                    "tasks": [],
+                }
+            )
+            rc, summary, *_rest, _err, _url = self._run_main(
+                verdict_raw=verdict_raw,
+                extra_args=["--spec-repo", "o/target"],
+                env_extra={"TARGET_TOKEN": "target-token"},
+            )
+            self.assertEqual(rc, 0)
+            self.assertIs(summary["facts"]["repo_exists"], True)
+            self.assertEqual(len(summary["finding_dispositions"]), 1)
+            self.assertEqual(
+                summary["finding_dispositions"][0]["disposition"], expected
+            )
+            self.assertEqual(summary["finding_dispositions"][0]["text"], text)
 
 
 if __name__ == "__main__":

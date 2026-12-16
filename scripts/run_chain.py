@@ -41,6 +41,11 @@ from scripts.subagent_protocol import (  # noqa: E402
     write_request,
 )
 
+
+def log(message: str) -> None:
+    print(f"[agent] {message}", flush=True)
+
+
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
 NVIDIA_MISTRAL_LARGE_4 = "mistralai/mistral-large-4-1t-a52b"
@@ -52,11 +57,33 @@ PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
 HEARTBEAT_SECONDS = 60
-# Маршрут, который дольше этого времени не меняет ни одного файла, считается
-# зависшим: контейнер убивается, цепочка идёт к следующему маршруту. Без
-# этого один «молчащий» маршрут съедал почти час (в прогоне #13: два маршрута
-# по 59 минут без единой строки вывода).
-ROUTE_IDLE_SECONDS = int(os.environ.get("HARNESS_ROUTE_IDLE_SECONDS", "1200"))
+# Маршрут, который дольше этого времени не подаёт признаков прогресса,
+# считается зависшим: контейнер убивается, цепочка идёт к следующему
+# маршруту. Без этого один «молчащий» маршрут съедал почти час (в прогоне #13:
+# два маршрута по 59 минут без единой строки вывода). Прогрессом считается и
+# mtime workspace/out_dir, и непустой вывод контейнера (см. run_streaming):
+# живой медленный вызов может 20 минут не трогать файлы, но продолжать
+# стримить транскрипт. 0 отключает watchdog.
+ROUTE_IDLE_SECONDS_DEFAULT = 1200
+
+
+def route_idle_seconds(default: int = ROUTE_IDLE_SECONDS_DEFAULT) -> int:
+    """HARNESS_ROUTE_IDLE_SECONDS с валидацией: мусор/отрицательное → default."""
+    raw = os.environ.get("HARNESS_ROUTE_IDLE_SECONDS", "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log(f"HARNESS_ROUTE_IDLE_SECONDS={raw!r} is not an integer; using {default}s")
+        return default
+    if value < 0:
+        log(f"HARNESS_ROUTE_IDLE_SECONDS={value} is negative; using {default}s")
+        return default
+    return value
+
+
+ROUTE_IDLE_SECONDS = route_idle_seconds()
 # Общий бюджет цепочки: сумма маршрутов не должна съедать лимит job'а.
 # Если цепочка упирается в этот бюджет, она останавливается МЯГКО (шаг
 # Upload harness output ещё успевает отдать артефакт). При жёстком убийстве
@@ -119,10 +146,6 @@ def hermes_base_url() -> str:
     if not re.fullmatch(r"https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?", raw):
         raise ChainError(f"HERMES_BASE_URL: ожидается http(s)://host[:port][/v1], получено {raw!r}")
     return raw
-
-
-def log(message: str) -> None:
-    print(f"[agent] {message}", flush=True)
 
 
 def validate_chain(chain: list[dict[str, Any]]) -> None:
@@ -250,8 +273,8 @@ def preflight_route(route: dict[str, Any], *, timeout: int = PREFLIGHT_TIMEOUT_S
     )
 
 
-def activity_snapshot(workspace: Path, out_dir: Path) -> dict[str, Any]:
-    """Последняя файловая активность agent/subagent для heartbeat и meta."""
+def latest_activity(workspace: Path, out_dir: Path) -> float:
+    """Epoch-время последнего изменения файлов agent/subagent (0.0 если нет)."""
     latest = 0.0
     skipped = {".git", "node_modules", "dist", "build", "coverage", ".next", ".turbo"}
     for root_path in (workspace, out_dir):
@@ -267,6 +290,19 @@ def activity_snapshot(workspace: Path, out_dir: Path) -> dict[str, Any]:
                 latest = max(latest, child.stat(follow_symlinks=False).st_mtime)
         except OSError:
             continue
+    return latest
+
+
+def activity_snapshot(
+    workspace: Path, out_dir: Path, stream_activity: float = 0.0
+) -> dict[str, Any]:
+    """Последняя активность маршрута для heartbeat и meta.
+
+    `stream_activity` (epoch seconds) — момент последнего непустого вывода
+    контейнера: учитывается наравне с mtime workspace/out_dir, чтобы живой
+    медленный вызов не выглядел зависшим.
+    """
+    latest = max(latest_activity(workspace, out_dir), float(stream_activity or 0.0))
     now = time.time()
     stamp = latest or now
     return {
@@ -303,6 +339,67 @@ def signal_hint(returncode: int | None) -> str:
     return f"terminated by {name} (exit {returncode}); "
 
 
+def run_streaming(
+    cmd: list[str],
+    *,
+    timeout: int,
+    activity_state: dict[str, Any] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run, который дренит вывод и отмечает активность.
+
+    `capture_output` копит stdout/stderr в памяти и до конца вызова ничего не
+    отдаёт наружу: heartbeat видел только mtime файлов и убивал живой медленный
+    вызов. Здесь вывод читается построчно в отдельных потоках, каждая непустая
+    строка обновляет `activity_state["last_activity"]` (epoch seconds), а
+    собранный вывод и код возврата совпадают с subprocess.run.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    if activity_state is not None:
+        # Heartbeat проверяет poll() и не трогает уже завершённый запуск.
+        activity_state["process"] = proc
+    chunks: dict[str, list[str]] = {"stdout": [], "stderr": []}
+
+    def pump(name: str, stream: Any) -> None:
+        try:
+            for line in stream:
+                chunks[name].append(line)
+                if activity_state is not None and line.strip():
+                    activity_state["last_activity"] = time.time()
+        finally:
+            stream.close()
+
+    readers = [
+        threading.Thread(target=pump, args=("stdout", proc.stdout), daemon=True),
+        threading.Thread(target=pump, args=("stderr", proc.stderr), daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        for reader in readers:
+            reader.join(timeout=10)
+        raise subprocess.TimeoutExpired(
+            cmd,
+            timeout,
+            output="".join(chunks["stdout"]),
+            stderr="".join(chunks["stderr"]),
+        ) from None
+    for reader in readers:
+        reader.join()
+    return subprocess.CompletedProcess(
+        cmd, proc.returncode, "".join(chunks["stdout"]), "".join(chunks["stderr"])
+    )
+
+
 def start_heartbeat(
     route_name: str,
     workspace: Path,
@@ -312,18 +409,26 @@ def start_heartbeat(
     container_name: str = "",
     idle_limit: int = 0,
     idle_state: dict[str, Any] | None = None,
+    activity_state: dict[str, Any] | None = None,
 ) -> threading.Event:
     """Heartbeat маршрута + watchdog по простою.
 
     `idle_state` заполняется, если контейнер убит из-за отсутствия прогресса:
     вызывающий код превращает это в понятную причину падения, а не в
-    «exit 137».
+    «exit 137». `activity_state` ведёт run_streaming: его "last_activity"
+    (epoch seconds) продлевает жизнь маршрута, а завершённый "process"
+    убивать запрещено.
     """
     stop = threading.Event()
 
+    def stream_activity() -> float:
+        if activity_state is None:
+            return 0.0
+        return float(activity_state.get("last_activity") or 0.0)
+
     def heartbeat() -> None:
         while not stop.wait(HEARTBEAT_SECONDS):
-            activity = activity_snapshot(workspace, out_dir)
+            activity = activity_snapshot(workspace, out_dir, stream_activity())
             age = float(activity["last_activity_age_s"])
             log(
                 f"route {route_name} heartbeat elapsed={round(time.monotonic() - started)}s "
@@ -332,6 +437,10 @@ def start_heartbeat(
             if not idle_limit or not container_name:
                 continue
             if idle_state is not None and idle_state.get("killed"):
+                continue
+            process = activity_state.get("process") if activity_state is not None else None
+            if process is not None and process.poll() is not None:
+                # docker run уже завершился (контейнер снят по --rm): kill не нужен.
                 continue
             if age < idle_limit:
                 continue
@@ -723,15 +832,12 @@ def docker_command(
         hermes_provider,
         "-m",
         model,
-        *base_url_args,
         "--toolsets",
         "file,terminal",
         "--safe-mode",
         "--ignore-user-config",
         "--in",
         "/workspace",
-        "--usage-file",
-        f"/out/usage-{route['name']}.json",
     ]
     # Hermes command (what we would run directly).
     #
@@ -744,6 +850,11 @@ def docker_command(
     # Откат: если pinned-образ не умеет новый режим, вызов падает ДО старта
     # агента (нет события system/init) — тогда маршрут повторяется на старом
     # `-z`. Подробности в run_route().
+    # Контракт argparse Hermes: --usage-file есть только у top-level `-z`
+    # (one-shot), а --base-url — только у подкоманды `chat`. Общий набор
+    # флагов на оба режима ломал base_url-маршруты в обоих режимах
+    # (run 49807901391: chat отвергал --usage-file, -z отвергал --base-url).
+    # Endpoint в legacy-режиме берётся из OPENAI_BASE_URL/HERMES_BASE_URL env.
     if transcript:
         hermes_cmd = [
             "chat",
@@ -752,10 +863,17 @@ def docker_command(
             prompt,
             "--format",
             "stream-json",
+            *base_url_args,
             *common,
         ]
     else:
-        hermes_cmd = ["-z", prompt, *common]
+        hermes_cmd = [
+            "-z",
+            prompt,
+            *common,
+            "--usage-file",
+            f"/out/usage-{route['name']}.json",
+        ]
     # Wrap with egress allowlist entrypoint
     cmd = [
         "docker",
@@ -850,6 +968,16 @@ def run_route(
     log_path = out_dir / f"route-{route['name']}.log"
     started = time.monotonic()
     idle_state: dict[str, Any] = {}
+    # Общее состояние активности маршрута: run_streaming обновляет
+    # last_activity на непустом выводе контейнера, heartbeat учитывает его
+    # вместе с mtime workspace/out_dir.
+    activity_state: dict[str, Any] = {"last_activity": time.time()}
+
+    def route_activity_snapshot() -> dict[str, Any]:
+        return activity_snapshot(
+            workspace, out_dir, float(activity_state.get("last_activity") or 0.0)
+        )
+
     heartbeat_stop = start_heartbeat(
         str(route["name"]),
         workspace,
@@ -858,6 +986,7 @@ def run_route(
         container_name=container_name,
         idle_limit=ROUTE_IDLE_SECONDS,
         idle_state=idle_state,
+        activity_state=activity_state,
     )
     try:
         secrets = list(env_values.values())
@@ -865,7 +994,10 @@ def run_route(
         events: list[dict[str, Any]] = []
         summary = ""
         transcript_error = ""
-        use_transcript = transcript_supported(image, out_dir)
+        # Маршруты с base_url идут сразу в legacy `-z`: endpoint уже лежит в
+        # env (OPENAI_BASE_URL/HERMES_BASE_URL), а usage в transcript-режиме
+        # пока не пишется (у chat нет --usage-file).
+        use_transcript = transcript_supported(image, out_dir) and not base_url
         for attempt_mode in ("transcript", "legacy"):
             if attempt_mode == "transcript" and not use_transcript:
                 continue
@@ -879,7 +1011,7 @@ def run_route(
                 container_name=container_name,
                 transcript=(attempt_mode == "transcript"),
             )
-            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+            proc = run_streaming(cmd, timeout=timeout, activity_state=activity_state)
             events = parse_stream_json(proc.stdout)
             summary = write_route_outputs(
                 out_dir,
@@ -928,7 +1060,7 @@ def run_route(
                     f"{redact(proc.stderr[-1000:], extra_secrets=secrets)}"
                 )
             return {
-                **activity_snapshot(workspace, out_dir),
+                **route_activity_snapshot(),
                 **usage,
                 "route": route["name"],
                 "exit": proc.returncode,
@@ -939,7 +1071,7 @@ def run_route(
                 "error": error,
             }
         return {
-            **activity_snapshot(workspace, out_dir),
+            **route_activity_snapshot(),
             **read_route_usage(out_dir, str(route["name"])),
             "route": route["name"],
             "exit": 0,
@@ -968,7 +1100,7 @@ def run_route(
             secrets=list(env_values.values()),
         )
         return {
-            **activity_snapshot(workspace, out_dir),
+            **route_activity_snapshot(),
             "route": route["name"],
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),
@@ -977,7 +1109,7 @@ def run_route(
         }
     except OSError as exc:
         return {
-            **activity_snapshot(workspace, out_dir),
+            **route_activity_snapshot(),
             "route": route["name"],
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),

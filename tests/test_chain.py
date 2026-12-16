@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -166,7 +169,7 @@ class ChainTest(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
                     mock.patch.object(run_chain, "reset_workspace"), \
-                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
                 attempt = run_chain.run_route(
                     route, prompt="p", base=root / "base", workspace=root / "ws",
                     out_dir=out, timeout=10, image="img",
@@ -178,6 +181,50 @@ class ChainTest(unittest.TestCase):
             self.assertEqual(attempt["exit"], 0)
             # Финальный ответ legacy-режима не потерян.
             self.assertIn("OK", (out / "route-r-answer.md").read_text())
+
+    def test_run_route_with_base_url_goes_straight_to_legacy(self) -> None:
+        """base_url-маршрут: без transcript-попытки, сразу `-z` (run 49807901391)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {
+                "name": "r", "provider": "freellmapi", "model": "auto",
+                "key_env": "FREELLMAPI_KEY",
+            }
+            calls: list[list[str]] = []
+
+            env_texts: list[str] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                env_path = Path(cmd[cmd.index("--env-file") + 1])
+                env_texts.append(env_path.read_text(encoding="utf-8"))
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="OK", stderr="",
+                )
+
+            env = {
+                "FREELLMAPI_KEY": "secret",
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-z", calls[0])
+            self.assertNotIn("--format", calls[0])
+            self.assertNotIn("--base-url", calls[0])
+            self.assertIn("--usage-file", calls[0])
+            self.assertEqual(attempt["exit"], 0)
+            # Endpoint уехал в env-файл контейнера, а не в argv.
+            self.assertEqual(len(env_texts), 1)
+            self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", env_texts[0])
+            self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", env_texts[0])
 
     def test_run_route_does_not_retry_legacy_after_agent_started(self) -> None:
         """Если агент стартовал, повторять нельзя: работа уже идёт."""
@@ -197,7 +244,7 @@ class ChainTest(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
                     mock.patch.object(run_chain, "reset_workspace"), \
-                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
                 attempt = run_chain.run_route(
                     route, prompt="p", base=root / "base", workspace=root / "ws",
                     out_dir=out, timeout=10, image="img",
@@ -274,7 +321,7 @@ class ChainTest(unittest.TestCase):
             def do_run() -> dict:
                 with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
                         mock.patch.object(run_chain, "reset_workspace"), \
-                        mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                        mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
                     return run_chain.run_route(
                         route, prompt="p", base=root / "base", workspace=root / "ws",
                         out_dir=out, timeout=10, image="img",
@@ -867,6 +914,227 @@ class ChainTest(unittest.TestCase):
             self.assertTrue(idle_state.get("killed"))
             self.assertEqual(idle_state.get("age_s"), 999)
 
+    def test_route_idle_seconds_env_override_is_validated(self) -> None:
+        """HARNESS_ROUTE_IDLE_SECONDS: валидное значение, мусор → дефолт 1200."""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HARNESS_ROUTE_IDLE_SECONDS", None)
+            self.assertEqual(run_chain.route_idle_seconds(), 1200)
+        for raw, expected in (("600", 600), ("0", 0), ("1800", 1800)):
+            with mock.patch.dict(os.environ, {"HARNESS_ROUTE_IDLE_SECONDS": raw}):
+                self.assertEqual(run_chain.route_idle_seconds(), expected)
+        for raw in ("abc", "-5", "1.5", ""):
+            with mock.patch.dict(os.environ, {"HARNESS_ROUTE_IDLE_SECONDS": raw}):
+                self.assertEqual(run_chain.route_idle_seconds(), 1200)
+        # Дефолт не увеличен.
+        self.assertEqual(run_chain.ROUTE_IDLE_SECONDS_DEFAULT, 1200)
+
+    def test_stream_output_updates_activity(self) -> None:
+        """Непустые строки stdout контейнера продлевают активность."""
+        state: dict = {"last_activity": 0.0}
+        before = time.time()
+        proc = run_chain.run_streaming(
+            [
+                sys.executable, "-c",
+                "import time; print('one', flush=True); time.sleep(0.2); print('two', flush=True)",
+            ],
+            timeout=30,
+            activity_state=state,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("two", proc.stdout)
+        self.assertGreaterEqual(state["last_activity"], before)
+        # Процесс завершён: heartbeat не должен считать его живым.
+        self.assertIsNotNone(state["process"].poll())
+
+    def test_silent_process_does_not_update_activity(self) -> None:
+        state: dict = {"last_activity": 123.0}
+        proc = run_chain.run_streaming(
+            [sys.executable, "-c", "pass"], timeout=30, activity_state=state
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(state["last_activity"], 123.0)
+
+    def test_streaming_timeout_keeps_partial_output(self) -> None:
+        state: dict = {}
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            run_chain.run_streaming(
+                [
+                    sys.executable, "-c",
+                    "import time; print('partial', flush=True); time.sleep(30)",
+                ],
+                timeout=1,
+                activity_state=state,
+            )
+        self.assertIn("partial", caught.exception.stdout or "")
+        self.assertIsNotNone(state["process"].poll())
+
+    def test_stdout_activity_keeps_idle_route_alive(self) -> None:
+        """Живой медленный вызов со стримящимся выводом не убивается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            old = time.time() - 500
+            os.utime(workspace, (old, old))
+            os.utime(out, (old, old))
+            idle_state: dict = {}
+            activity_state: dict = {"last_activity": time.time()}
+            stop_update = threading.Event()
+
+            def keep_streaming() -> None:
+                while not stop_update.wait(0.05):
+                    activity_state["last_activity"] = time.time()
+
+            updater = threading.Thread(target=keep_streaming, daemon=True)
+            updater.start()
+            try:
+                with mock.patch.object(run_chain, "kill_container", return_value=True) as killer, \
+                        mock.patch.object(run_chain, "HEARTBEAT_SECONDS", 0.05):
+                    stop = run_chain.start_heartbeat(
+                        "route-x", workspace, out, 0.0,
+                        container_name="c1", idle_limit=0.5, idle_state=idle_state,
+                        activity_state=activity_state,
+                    )
+                    time.sleep(1.0)
+                    stop.set()
+            finally:
+                stop_update.set()
+                updater.join(timeout=5)
+            killer.assert_not_called()
+            self.assertFalse(idle_state.get("killed"))
+
+    def test_idle_route_killed_without_stream_activity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            old = time.time() - 500
+            os.utime(workspace, (old, old))
+            os.utime(out, (old, old))
+            idle_state: dict = {}
+            activity_state: dict = {"last_activity": old}
+            with mock.patch.object(run_chain, "kill_container", return_value=True) as killer, \
+                    mock.patch.object(run_chain, "HEARTBEAT_SECONDS", 0.05):
+                stop = run_chain.start_heartbeat(
+                    "route-x", workspace, out, 0.0,
+                    container_name="c1", idle_limit=1, idle_state=idle_state,
+                    activity_state=activity_state,
+                )
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not idle_state.get("killed"):
+                    time.sleep(0.05)
+                stop.set()
+            killer.assert_called_once_with("c1")
+            self.assertTrue(idle_state.get("killed"))
+            self.assertGreaterEqual(idle_state.get("age_s"), 500)
+
+    def test_workspace_mtime_keeps_idle_route_alive(self) -> None:
+        """mtime файлов, как и раньше, продлевает жизнь маршрута."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            (workspace / "file.txt").write_text("x", encoding="utf-8")
+            idle_state: dict = {}
+            activity_state: dict = {"last_activity": time.time() - 500}
+            with mock.patch.object(run_chain, "kill_container", return_value=True) as killer, \
+                    mock.patch.object(run_chain, "HEARTBEAT_SECONDS", 0.05):
+                stop = run_chain.start_heartbeat(
+                    "route-x", workspace, out, 0.0,
+                    container_name="c1", idle_limit=1, idle_state=idle_state,
+                    activity_state=activity_state,
+                )
+                time.sleep(0.3)
+                stop.set()
+            killer.assert_not_called()
+            self.assertFalse(idle_state.get("killed"))
+
+    def test_heartbeat_does_not_kill_finished_process(self) -> None:
+        """Процесс уже завершился: kill контейнера не вызывается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            old = time.time() - 500
+            os.utime(workspace, (old, old))
+            os.utime(out, (old, old))
+            idle_state: dict = {}
+
+            class Finished:
+                def poll(self):
+                    return 0
+
+            activity_state: dict = {"last_activity": old, "process": Finished()}
+            with mock.patch.object(run_chain, "kill_container", return_value=True) as killer, \
+                    mock.patch.object(run_chain, "HEARTBEAT_SECONDS", 0.05):
+                stop = run_chain.start_heartbeat(
+                    "route-x", workspace, out, 0.0,
+                    container_name="c1", idle_limit=1, idle_state=idle_state,
+                    activity_state=activity_state,
+                )
+                time.sleep(0.3)
+                stop.set()
+            killer.assert_not_called()
+            self.assertFalse(idle_state.get("killed"))
+
+    def test_heartbeat_log_contains_age_and_last_activity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            buf = io.StringIO()
+            with mock.patch.object(run_chain, "HEARTBEAT_SECONDS", 0.05), \
+                    contextlib.redirect_stdout(buf):
+                stop = run_chain.start_heartbeat("route-log", workspace, out, 0.0)
+                time.sleep(0.2)
+                stop.set()
+            line = next(
+                (item for item in buf.getvalue().splitlines() if "heartbeat" in item), ""
+            )
+            self.assertIn("route route-log heartbeat", line)
+            self.assertRegex(line, r"last_activity=\S+ age=[0-9.]+s")
+
+    def test_run_route_idle_kill_reports_reason_and_keeps_partial_transcript(self) -> None:
+        """Idle-kill: понятная причина и частичный транскрипт остаются в артефакте."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            partial = json.dumps({"type": "system", "subtype": "init", "model": "m"}) + "\n"
+
+            def fake_heartbeat(route_name, workspace, out_dir, started, *, container_name="",
+                               idle_limit=0, idle_state=None, activity_state=None):
+                idle_state["killed"] = True
+                idle_state["age_s"] = 1200.0
+                return threading.Event()
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "start_heartbeat", side_effect=fake_heartbeat), \
+                    mock.patch.object(run_chain, "run_streaming", return_value=subprocess.CompletedProcess(
+                        args=[], returncode=137, stdout=partial, stderr="killed",
+                    )):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertTrue(attempt["idle_killed"])
+            self.assertIn("no progress for 1200.0s", attempt["error"])
+            self.assertIn("idle limit", attempt["error"])
+            self.assertIn("system", (out / "route-r.jsonl").read_text(encoding="utf-8"))
+            self.assertTrue((out / "route-r.log").exists())
+
     def test_notify_treats_partial_meta_as_publishable(self) -> None:
         """partial → publish должен стартовать, а не «agent failed»."""
         import notify
@@ -977,7 +1245,7 @@ class ChainTest(unittest.TestCase):
             route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
                 run_chain, "reset_workspace"
-            ), mock.patch.object(run_chain.subprocess, "run") as proc:
+            ), mock.patch.object(run_chain, "run_streaming") as proc:
                 proc.return_value = subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="prompt tail")
                 attempt = run_chain.run_route(
                     route, prompt="p", base=root / "base", workspace=root / "ws",
@@ -1004,7 +1272,7 @@ class ChainTest(unittest.TestCase):
             key = "secret-key-123456"
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": key}, clear=False), mock.patch.object(
                 run_chain, "reset_workspace"
-            ), mock.patch.object(run_chain.subprocess, "run") as proc:
+            ), mock.patch.object(run_chain, "run_streaming") as proc:
                 proc.return_value = subprocess.CompletedProcess(
                     args=[], returncode=1, stdout="", stderr=f"oops {key}"
                 )

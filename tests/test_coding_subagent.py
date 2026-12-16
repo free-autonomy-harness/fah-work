@@ -292,6 +292,9 @@ class CodingSubagentTest(unittest.TestCase):
         self.assertNotIn(f"{self.workspace}:", text)
         self.assertNotIn(f"{self.base}:", text)
         self.assertIn("HERMES_WRITE_SAFE_ROOT=/workspace", text)
+        # У подкоманды `chat` нет --usage-file: Hermes падал на разборе argv.
+        self.assertIn("chat", cmd)
+        self.assertNotIn("--usage-file", cmd)
 
 
 class CodingMonitorIntegrationTest(unittest.TestCase):

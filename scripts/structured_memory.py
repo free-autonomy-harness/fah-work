@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Безопасный read-only retrieval коротких уроков для shadow/A/B пилота.
+"""Безопасный read-only retrieval коротких уроков (перенесено из fah-work).
 
 Хранилище — versioned JSON snapshot, опубликованный отдельным доверенным
 процессом. Здесь нет записи, online learning, embeddings или raw trajectories.

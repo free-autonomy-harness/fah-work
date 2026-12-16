@@ -91,7 +91,7 @@ class ValidateChainTest(unittest.TestCase):
 
 
 class DockerCommandTest(unittest.TestCase):
-    def _cmd(self, env: dict[str, str], rt=None):
+    def _cmd(self, env: dict[str, str], rt=None, transcript: bool = True):
         rt = rt or route()
         with mock.patch.dict(os.environ, env, clear=False):
             return run_chain.docker_command(
@@ -102,6 +102,7 @@ class DockerCommandTest(unittest.TestCase):
                 env_file=Path("/tmp/env"),
                 image="image@sha256:abc",
                 container_name="harness-test",
+                transcript=transcript,
             )
 
     def test_base_url_goes_to_hermes_as_custom_provider(self) -> None:
@@ -110,6 +111,22 @@ class DockerCommandTest(unittest.TestCase):
         self.assertIn("--provider custom", joined)
         self.assertIn("--base-url http://localhost:3001/v1", joined)
         self.assertNotIn("--provider freellmapi", joined)
+
+    def test_transcript_chat_has_base_url_but_no_usage_file(self) -> None:
+        # chat не знает --usage-file (run 49807901391 падал на его разборе).
+        cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1"}, transcript=True)
+        self.assertIn("chat", cmd)
+        self.assertIn("--base-url", cmd)
+        self.assertNotIn("--usage-file", cmd)
+
+    def test_legacy_z_has_usage_file_but_no_base_url(self) -> None:
+        # У top-level -z нет --base-url; endpoint — из OPENAI_BASE_URL env.
+        cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1"}, transcript=False)
+        self.assertIn("-z", cmd)
+        self.assertIn("--usage-file", cmd)
+        self.assertNotIn("--base-url", cmd)
+        self.assertIn("--provider", cmd)
+        self.assertIn("custom", cmd)
 
     def test_trailing_slash_normalized(self) -> None:
         cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1/"})

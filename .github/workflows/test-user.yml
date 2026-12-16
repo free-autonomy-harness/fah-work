@@ -67,7 +67,10 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Худший сценарий: скриншоты 240s + цепочка из 4 моделей по 180s +
+    # live-страница 45s + ожидание merge SPEC PR 240s + GitHub API.
+    # 20 минут этот сценарий не покрывали и job убивался до вердикта.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
