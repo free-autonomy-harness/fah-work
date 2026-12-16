@@ -33,10 +33,12 @@ from test_user_requests import (
     DuplicateResult,
     RequestIdentity,
     append_created_request,
-    find_duplicate_request,
+    queued_duplicate_reason,
     reconcile_request_ledger,
     request_identity,
     render_request_marker,
+    retry_entry,
+    select_witness,
     write_duplicate_results,
     write_request_ledger,
 )
@@ -1197,11 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
         # Открытые дубли с одинаковым key схлопнуты в canonical issue:
         # объясняем это в run-level dedup artifact, ничего не закрывая.
         for record in ledger_view.duplicates:
-            duplicate_results.append(DuplicateResult(
-                key=record.identity.key,
-                reason="open_duplicate",
-                duplicate_of=f"{record.repo}#{record.duplicate_of}",
-            ))
+            duplicate_results.append(DuplicateResult.from_open_duplicate(record))
 
     if not args.dry_run:
         # Полный вердикт в учредительное issue: по нему core-карточка
@@ -1242,30 +1240,44 @@ def main(argv: list[str] | None = None) -> int:
                 "duplicate_reason": "",
                 "duplicate_of": "",
                 "completed": False,
+                "resolved": False,
+                "state": "",
+                "state_reason": "",
+                "witness_url": "",
+                "retry": False,
                 "create_blocked": True,
                 "would_create": False,
                 "dry_run": args.dry_run,
             })
             continue
 
-        duplicate = find_duplicate_request(identity, ledger_view.comparable)
+        witness = select_witness(identity, ledger_view.comparable)
         completed = False
+        resolved = False
+        witness_state = ""
+        witness_state_reason = ""
+        witness_url = ""
+        witness_retry = False
         duplicate_reason = ""
         duplicate_of = ""
         created: dict[str, Any] = {}
-        if duplicate is not None:
-            record, duplicate_reason = duplicate
+        if witness is not None:
+            record = witness.primary
             created = record.source
             completed = record.completed
-            duplicate_of = f"{record.repo}#{record.issue}"
-            duplicate_results.append(DuplicateResult(
-                key=identity.key,
-                reason=duplicate_reason,
-                duplicate_of=duplicate_of,
+            resolved = record.resolved
+            witness_state = record.state
+            witness_state_reason = record.state_reason
+            witness_url = record.url
+            witness_retry = record.retry
+            duplicate_reason = queued_duplicate_reason(witness)
+            duplicate_of = record.ref
+            duplicate_results.append(DuplicateResult.from_witness(
+                witness, key=identity.key,
             ))
             print(
                 f"[test-user] task already exists: {parent_repo}#{record.issue} "
-                f"(duplicate by {duplicate_reason}: {title!r} — not creating)",
+                f"(duplicate by {witness.reason}: {title!r} — not creating)",
                 file=sys.stderr,
             )
         elif not args.dry_run:
@@ -1288,12 +1300,14 @@ def main(argv: list[str] | None = None) -> int:
                 identity,
                 parent_issue=args.issue,
             )
-        # A4: открытая задача становится саб-ишью родителя. Завершённый
-        # duplicate остаётся immutable witness и не перелинковывается. В
-        # dry-run этот контур полностью выключен: GitHub только читается.
+        # A4: открытая задача становится саб-ишью родителя. Любой resolved
+        # (closed — done или rejected) duplicate остаётся immutable witness
+        # и не перелинковывается: гвард только на resolved, не на completed
+        # (иначе закрытый not_planned был бы перелинкован). В dry-run этот
+        # контур полностью выключен: GitHub только читается.
         child_id = created.get("id")
         linked = False
-        if not args.dry_run and child_id and not completed:
+        if not args.dry_run and child_id and not resolved:
             linked = core.add_sub_issue(
                 parent_repo, args.issue, child_id
             ) is not None
@@ -1310,14 +1324,19 @@ def main(argv: list[str] | None = None) -> int:
             "key": identity.key,
             "sub_issue_linked": linked,
             "parent_reopened": reopened,
-            "duplicate": duplicate is not None,
+            "duplicate": witness is not None,
             "duplicate_reason": duplicate_reason,
             "duplicate_of": duplicate_of,
             "completed": completed,
+            "resolved": resolved,
+            "state": witness_state or ("open" if created and witness is None and not args.dry_run else ""),
+            "state_reason": witness_state_reason,
+            "witness_url": witness_url,
+            "retry": witness_retry,
             "create_blocked": False,
             # L8: в dry-run это «было бы создано», в живом прогоне — создано:
             # в обоих случаях ровно когда дубля нет.
-            "would_create": duplicate is None,
+            "would_create": witness is None,
             "dry_run": args.dry_run,
         })
 
@@ -1442,6 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             reconciled=ledger_view is not None,
             error=ledger_error,
+            retries=ledger_view.retries if ledger_view is not None else (),
         )
     except OSError as exc:
         print(
@@ -1460,6 +1480,13 @@ def main(argv: list[str] | None = None) -> int:
          "dedup": {
              "path": str(dedup_path),
              "duplicates": [result.as_dict() for result in duplicate_results],
+             "retries": [
+                 retry_entry(record)
+                 for record in (
+                     sorted(ledger_view.retries, key=lambda item: item.issue)
+                     if ledger_view is not None else []
+                 )
+             ],
          }},
         ensure_ascii=False,
     ))

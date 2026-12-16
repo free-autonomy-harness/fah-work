@@ -86,6 +86,7 @@ def marked_issue(
     alias: str = "console",
     state: str = "open",
     labels: list[str] | None = None,
+    state_reason: str = "",
 ) -> dict:
     identity = tur.request_identity(
         {"key": key, "title": title, "details": details},
@@ -99,6 +100,7 @@ def marked_issue(
         "title": title,
         "body": tur.render_request_marker(identity),
         "state": state,
+        "state_reason": state_reason,
         "labels": labels or [],
     }
 
@@ -443,7 +445,9 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             [existing], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
         )
         self.assertEqual(view.unresolved, [])
+        self.assertTrue(view.comparable[0].resolved)
         self.assertTrue(view.comparable[0].completed)
+        self.assertFalse(view.comparable[0].rejected)
         self.assertTrue(view.comparable[0].legacy)
 
     def test_12_unresolved_ledger_has_no_body_or_transcript(self) -> None:
@@ -492,10 +496,20 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         self.assertFalse(summary["queued"][0]["would_create"])
         self.assertTrue(dedup["dry_run"])
         self.assertTrue(dedup["reconciled"])
+        self.assertEqual(dedup["version"], 2)
+        self.assertEqual(dedup["retries"], [])
         self.assertEqual(dedup["duplicates"], [{
             "key": "console.create_repository",
-            "reason": "key",
+            "reason": "open_key",
+            "match": "key",
+            "witness_class": "open",
             "duplicate_of": "o/core#10",
+            "also": [],
+            "state": "open",
+            "state_reason": "",
+            "completed": False,
+            "url": "https://github.com/o/core/issues/10",
+            "retry": False,
         }])
         self.assertEqual([item["issue"] for item in ledger["requests"]], [10])
 
@@ -544,10 +558,19 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(gh.created, 0)
         self.assertFalse(dedup["dry_run"])
+        self.assertEqual(dedup["retries"], [])
         self.assertEqual(dedup["duplicates"], [{
             "key": "console.create_repository",
-            "reason": "key",
+            "reason": "open_key",
+            "match": "key",
+            "witness_class": "open",
             "duplicate_of": "o/core#18",
+            "also": [],
+            "state": "open",
+            "state_reason": "",
+            "completed": False,
+            "url": "https://github.com/o/core/issues/18",
+            "retry": False,
         }])
         self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#18")
 
@@ -867,35 +890,64 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         self.assertLess(len(marker), 400)
         self.assertNotIn("Do it", marker)
 
-    def test_closed_not_planned_request_is_a_completed_witness(self) -> None:
+    def test_closed_not_planned_request_is_a_resolved_witness(self) -> None:
         rejected = marked_issue(
             244, "[console] Rejected", "old details",
             key="console.create_repository", state="closed",
+            state_reason="not_planned",
         )
-        rejected["state_reason"] = "not_planned"
         view = tur.reconcile_request_ledger(
             [rejected], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
         )
         self.assertEqual(view.unresolved, [])
         self.assertEqual([record.issue for record in view.comparable], [244])
-        self.assertTrue(view.comparable[0].completed)
+        record = view.comparable[0]
+        self.assertTrue(record.resolved)
+        self.assertFalse(record.completed)
+        self.assertTrue(record.rejected)
+        self.assertEqual(record.state, "closed")
+        self.assertEqual(record.state_reason, "not_planned")
         self.assertEqual(view.duplicates, [])
+        self.assertEqual(view.retries, [])
 
     def test_closed_not_planned_same_key_blocks_create(self) -> None:
         rejected = marked_issue(
             244, "[console] Rejected", "old details",
             key="console.create_repository", state="closed",
+            state_reason="not_planned",
         )
-        rejected["state_reason"] = "not_planned"
         gh = LedgerFakeGH([rejected])
         with tempfile.TemporaryDirectory() as tmp:
-            rc, summary = self._run_main(gh, Path(tmp))
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            dedup = json.loads(
+                (out / tur.DEDUP_FILENAME).read_text(encoding="utf-8")
+            )
         self.assertEqual(rc, 0)
         self.assertEqual(gh.created, 0)
         self.assertTrue(summary["queued"][0]["duplicate"])
         self.assertEqual(summary["queued"][0]["duplicate_reason"], "key")
         self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#244")
-        self.assertTrue(summary["queued"][0]["completed"])
+        self.assertTrue(summary["queued"][0]["resolved"])
+        self.assertFalse(summary["queued"][0]["completed"])
+        self.assertEqual(summary["queued"][0]["state"], "closed")
+        self.assertEqual(summary["queued"][0]["state_reason"], "not_planned")
+        # Key alone suppresses (different title/details): the v3 tier
+        # reason in the artifact is closed_rejected, match stays "key".
+        self.assertEqual(dedup["duplicates"], [{
+            "key": "console.create_repository",
+            "reason": "closed_rejected",
+            "match": "key",
+            "witness_class": "closed_rejected",
+            "duplicate_of": "o/core#244",
+            "also": [],
+            "state": "closed",
+            "state_reason": "not_planned",
+            "completed": False,
+            "url": "https://github.com/o/core/issues/244",
+            "retry": False,
+        }])
+        self.assertEqual(dedup["retries"], [])
 
     def test_closed_witness_with_other_key_does_not_block(self) -> None:
         closed_other = marked_issue(
@@ -914,33 +966,77 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             244, "[console] Rejected", "old details",
             key="console.create_repository", state="closed",
             labels=["harness:retry"],
+            state_reason="not_planned",
         )
-        retry["state_reason"] = "not_planned"
         view = tur.reconcile_request_ledger(
             [retry], repo="o/core", alias="console", parent_issue=48, parent_repo="o/core"
         )
         self.assertEqual(view.unresolved, [])
         self.assertEqual(view.comparable, [])
+        self.assertEqual([record.issue for record in view.retries], [244])
+        self.assertTrue(view.retries[0].retry)
+        self.assertTrue(view.retries[0].retry_event)
+        self.assertEqual(tur.retry_entry(view.retries[0]), {
+            "key": "console.create_repository",
+            "issue": 244,
+            "url": "https://github.com/o/core/issues/244",
+            "reason": "harness:retry",
+        })
         gh = LedgerFakeGH([retry])
         with tempfile.TemporaryDirectory() as tmp:
-            rc, summary = self._run_main(gh, Path(tmp))
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            dedup = json.loads(
+                (out / tur.DEDUP_FILENAME).read_text(encoding="utf-8")
+            )
         self.assertEqual(rc, 0)
         self.assertEqual(gh.created, 1)
         self.assertFalse(summary["queued"][0]["duplicate"])
+        # The closed retry event is visible in retries[], never a witness.
+        self.assertEqual(dedup["duplicates"], [])
+        self.assertEqual(dedup["retries"], [{
+            "key": "console.create_repository",
+            "issue": 244,
+            "url": "https://github.com/o/core/issues/244",
+            "reason": "harness:retry",
+        }])
+        self.assertEqual(summary["dedup"]["retries"], dedup["retries"])
 
     def test_reopened_request_is_unresolved_and_blocks_create(self) -> None:
         reopened = marked_issue(
             244, "[console] Rejected", "old details",
             key="console.create_repository", state="open",
+            state_reason="reopened",
         )
+        view = tur.reconcile_request_ledger(
+            [reopened], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        # retry=true comes from state_reason="reopened" (not the label),
+        # but the record stays an open canonical witness outside retries[].
+        self.assertEqual([record.issue for record in view.unresolved], [244])
+        self.assertTrue(view.unresolved[0].retry)
+        self.assertFalse(view.unresolved[0].retry_event)
+        self.assertEqual(view.retries, [])
         gh = LedgerFakeGH([reopened])
         with tempfile.TemporaryDirectory() as tmp:
-            rc, summary = self._run_main(gh, Path(tmp))
+            out = Path(tmp)
+            rc, summary = self._run_main(gh, out)
+            dedup = json.loads(
+                (out / tur.DEDUP_FILENAME).read_text(encoding="utf-8")
+            )
         self.assertEqual(rc, 0)
         self.assertEqual(gh.created, 0)
         self.assertTrue(summary["queued"][0]["duplicate"])
         self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#244")
         self.assertEqual(summary["ledger"]["unresolved"], 1)
+        self.assertTrue(summary["queued"][0]["retry"])
+        self.assertFalse(summary["queued"][0]["resolved"])
+        self.assertEqual(summary["queued"][0]["state_reason"], "reopened")
+        self.assertEqual(dedup["retries"], [])
+        self.assertEqual(len(dedup["duplicates"]), 1)
+        self.assertEqual(dedup["duplicates"][0]["reason"], "open_key")
+        self.assertTrue(dedup["duplicates"][0]["retry"])
 
     def test_open_duplicates_collapse_to_minimal_canonical_issue(self) -> None:
         higher = marked_issue(93, "[console] Same", "second", key="console.same")
@@ -976,45 +1072,397 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         self.assertEqual(gh.created, 0)
         self.assertEqual(summary["ledger"]["unresolved"], 1)
         self.assertEqual([item["issue"] for item in ledger["requests"]], [92])
+        # The collapsed open duplicate is reported (not a suppression);
+        # the candidate suppression names the canonical #92 as primary.
         self.assertEqual(dedup["duplicates"], [
             {
                 "key": "console.create_repository",
                 "reason": "open_duplicate",
+                "match": "key",
+                "witness_class": "open",
                 "duplicate_of": "o/core#92",
+                "also": [],
+                "state": "open",
+                "state_reason": "",
+                "completed": False,
+                "url": "https://github.com/o/core/issues/93",
+                "retry": False,
             },
             {
                 "key": "console.create_repository",
-                "reason": "key",
+                "reason": "open_key",
+                "match": "key",
+                "witness_class": "open",
                 "duplicate_of": "o/core#92",
+                "also": [],
+                "state": "open",
+                "state_reason": "",
+                "completed": False,
+                "url": "https://github.com/o/core/issues/92",
+                "retry": False,
             },
         ])
+        self.assertEqual(dedup["retries"], [])
 
-    def test_live_shape_closed_244_and_open_286_share_a_key(self) -> None:
-        open_286 = marked_issue(
+    def test_live_shape_closed_244_and_closed_done_286_share_a_key(self) -> None:
+        closed_done_286 = marked_issue(
             286, "[console] Fix lock", "new details",
-            key="console.create_repository",
+            key="console.create_repository", state="closed",
+            labels=["harness:done", "target:fain"],
+            state_reason="completed",
         )
         closed_244 = marked_issue(
             244, "[console] Resolve deps", "old details",
             key="console.create_repository", state="closed",
+            state_reason="not_planned",
         )
-        closed_244["state_reason"] = "not_planned"
         view = tur.reconcile_request_ledger(
-            [open_286, closed_244], repo="o/core", alias="console",
+            [closed_done_286, closed_244], repo="o/core", alias="console",
             parent_issue=48, parent_repo="o/core",
         )
-        # An already-open recreated issue stays visible; the closed original is
-        # a witness.  Nothing is auto-closed or hidden.
-        self.assertEqual([record.issue for record in view.unresolved], [286])
+        # Live shape v3: #286 is closed_done (tier 2), #244 closed rejected
+        # (tier 3).  Neither is unresolved; nothing is reopened/relinked.
+        self.assertEqual(view.unresolved, [])
         self.assertEqual([record.issue for record in view.comparable], [286, 244])
         candidate = tur.request_identity(
             {"key": "console.create_repository", "title": "Another", "details": "other"},
             alias="console",
             title="[console] Another",
         )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.primary.issue, 286)
+        self.assertEqual([record.issue for record in witness.also], [244])
+        self.assertEqual(witness.reason, "closed_done")
+        self.assertEqual(witness.match, "key")
+        self.assertEqual(witness.witness_class, "closed_done")
+        self.assertTrue(witness.primary.resolved)
+        self.assertTrue(witness.primary.completed)
+        self.assertFalse(witness.also[0].completed)
+        self.assertTrue(witness.also[0].rejected)
         duplicate = tur.find_duplicate_request(candidate, view.comparable)
         self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 286)
         self.assertEqual(duplicate[1], "key")
+
+    def test_resolved_and_completed_are_separate(self) -> None:
+        # T1: resolved is the witness predicate (any closed); completed is
+        # only the done classification (closed + harness:done).
+        issues = [
+            marked_issue(
+                300, "[console] Rejected", "d", key="console.a",
+                state="closed", state_reason="not_planned",
+            ),
+            marked_issue(
+                301, "[console] Done", "d", key="console.b",
+                state="closed", labels=["harness:done"],
+                state_reason="completed",
+            ),
+            marked_issue(
+                302, "[console] Bare closed", "d", key="console.c",
+                state="closed",
+            ),
+            marked_issue(303, "[console] Open", "d", key="console.d"),
+            marked_issue(
+                304, "[console] Reopened", "d", key="console.e",
+                state_reason="reopened",
+            ),
+            marked_issue(
+                305, "[console] Open retry", "d", key="console.f",
+                labels=["harness:retry"],
+            ),
+        ]
+        view = tur.reconcile_request_ledger(
+            issues, repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        by_issue = {record.issue: record for record in view.comparable}
+        self.assertEqual(
+            {
+                issue: (
+                    record.resolved,
+                    record.completed,
+                    record.rejected,
+                    record.retry,
+                )
+                for issue, record in by_issue.items()
+            },
+            {
+                300: (True, False, True, False),
+                301: (True, True, False, False),
+                302: (True, False, True, False),
+                303: (False, False, False, False),
+                304: (False, False, False, True),
+                305: (False, False, False, True),
+            },
+        )
+        self.assertEqual(by_issue[301].state_reason, "completed")
+        self.assertEqual(by_issue[300].state_reason, "not_planned")
+        self.assertFalse(by_issue[304].retry_event)
+        self.assertFalse(by_issue[305].retry_event)
+        # No closed+harness:retry here: retries[] stays empty and the open
+        # retry/reopened records remain unresolved canonical witnesses.
+        self.assertEqual(view.retries, [])
+        self.assertEqual(
+            sorted(record.issue for record in view.unresolved), [303, 304, 305]
+        )
+
+    def test_witness_priority_open_then_closed_done_then_closed_rejected(self) -> None:
+        # T6: tier priority beats issue number and listing order; the open
+        # non-canonical duplicate never participates (not even in also).
+        rejected = marked_issue(
+            10, "[console] Rejected", "old", key="console.create_repository",
+            state="closed", state_reason="not_planned",
+        )
+        done = marked_issue(
+            20, "[console] Done", "old", key="console.create_repository",
+            state="closed", labels=["harness:done"],
+            state_reason="completed",
+        )
+        canonical = marked_issue(
+            30, "[console] Open", "old", key="console.create_repository",
+        )
+        open_duplicate = marked_issue(
+            31, "[console] Open dup", "old", key="console.create_repository",
+        )
+        candidate = tur.request_identity(
+            {"key": "console.create_repository", "title": "Another", "details": "other"},
+            alias="console", title="[console] Another",
+        )
+        view = tur.reconcile_request_ledger(
+            [open_duplicate, done, rejected, canonical],
+            repo="o/core", alias="console", parent_issue=48, parent_repo="o/core",
+        )
+        witness = tur.select_witness(
+            candidate, list(reversed(view.comparable + view.duplicates))
+        )
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.primary.issue, 30)
+        self.assertEqual([record.issue for record in witness.also], [20, 10])
+        self.assertEqual(witness.reason, "open_key")
+        self.assertEqual(witness.witness_class, "open")
+
+        view = tur.reconcile_request_ledger(
+            [rejected, done], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.primary.issue, 20)
+        self.assertEqual([record.issue for record in witness.also], [10])
+        self.assertEqual(witness.reason, "closed_done")
+        self.assertEqual(witness.witness_class, "closed_done")
+
+        view = tur.reconcile_request_ledger(
+            [rejected], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.primary.issue, 10)
+        self.assertEqual(witness.also, [])
+        self.assertEqual(witness.reason, "closed_rejected")
+        self.assertEqual(witness.witness_class, "closed_rejected")
+
+    def test_closed_rejected_suppresses_on_key_like_closed_done(self) -> None:
+        # T8: the match predicate is identical for closed done and closed
+        # rejected (PR#29 is not tightened); classification changes only
+        # reason/witness_class.
+        def view_for(issue: dict) -> tur.LedgerView:
+            return tur.reconcile_request_ledger(
+                [issue], repo="o/core", alias="console",
+                parent_issue=48, parent_repo="o/core",
+            )
+
+        def candidate_for(key: str, title: str, details: str) -> tur.RequestIdentity:
+            return tur.request_identity(
+                {"key": key, "title": title, "details": details},
+                alias="console", title=title,
+            )
+
+        cases = [
+            (
+                "rejected_key",
+                marked_issue(
+                    400, "[console] A", "x", key="console.create_repository",
+                    state="closed", state_reason="not_planned",
+                ),
+                candidate_for("console.create_repository", "[console] B", "y"),
+                "closed_rejected", "key",
+            ),
+            (
+                "done_key",
+                marked_issue(
+                    401, "[console] A", "x", key="console.create_repository",
+                    state="closed", labels=["harness:done"],
+                    state_reason="completed",
+                ),
+                candidate_for("console.create_repository", "[console] B", "y"),
+                "closed_done", "key",
+            ),
+            (
+                "rejected_title",
+                marked_issue(
+                    402, "[console] Same Title", "x", key="console.other",
+                    state="closed", state_reason="not_planned",
+                ),
+                candidate_for("console.candidate", "[console] Same Title", "y"),
+                "closed_rejected", "title",
+            ),
+        ]
+        for name, issue, candidate, reason, match in cases:
+            with self.subTest(case=name):
+                witness = tur.select_witness(
+                    candidate, view_for(issue).comparable
+                )
+                self.assertIsNotNone(witness)
+                self.assertEqual(witness.reason, reason)
+                self.assertEqual(witness.match, match)
+                self.assertEqual(witness.witness_class, reason)
+
+        # An empty details fingerprint never produces a details match.
+        empty = marked_issue(
+            403, "[console] Other", "", key="console.other2",
+            state="closed", state_reason="not_planned",
+        )
+        witness = tur.select_witness(
+            candidate_for("console.candidate2", "[console] Different", ""),
+            view_for(empty).comparable,
+        )
+        self.assertIsNone(witness)
+
+    def test_witness_reasons_cover_open_title_open_details_and_legacy_key(self) -> None:
+        # T7 (reasons reachable in this slice): open_title/open_details/legacy_key.
+        def witness_for(issue: dict, candidate: tur.RequestIdentity) -> tur.Witness:
+            view = tur.reconcile_request_ledger(
+                [issue], repo="o/core", alias="console",
+                parent_issue=48, parent_repo="o/core",
+            )
+            witness = tur.select_witness(candidate, view.comparable)
+            self.assertIsNotNone(witness)
+            return witness
+
+        title_witness = witness_for(
+            marked_issue(
+                410, "[console] Rate Limit", "x", key="console.one",
+            ),
+            tur.request_identity(
+                {"key": "console.two", "title": "[console] Rate Limit", "details": "y"},
+                alias="console", title="[console] Rate Limit",
+            ),
+        )
+        self.assertEqual(
+            (title_witness.reason, title_witness.match, title_witness.witness_class),
+            ("open_title", "title", "open"),
+        )
+
+        details_witness = witness_for(
+            marked_issue(
+                411, "[console] One", "Нажать «Создать»", key="console.one",
+            ),
+            tur.request_identity(
+                {"key": "console.two", "title": "[console] Two", "details": "нажать «создать»"},
+                alias="console", title="[console] Two",
+            ),
+        )
+        self.assertEqual(
+            (details_witness.reason, details_witness.match, details_witness.witness_class),
+            ("open_details", "details", "open"),
+        )
+
+        legacy_witness = witness_for(
+            legacy_issue(
+                64,
+                "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+                state="closed",
+                completed=True,
+            ),
+            tur.request_identity(
+                {
+                    "key": "console.create_repository",
+                    "title": "Реализовать кнопку «Создать репозиторий»",
+                    "details": "Карточка issue",
+                },
+                alias="console",
+                title="[console] Реализовать кнопку «Создать репозиторий»",
+            ),
+        )
+        self.assertEqual(legacy_witness.primary.issue, 64)
+        self.assertEqual(
+            (legacy_witness.reason, legacy_witness.match, legacy_witness.witness_class),
+            ("legacy_key", "key", "closed_done"),
+        )
+
+    def test_retry_label_is_visible_and_skips_witness(self) -> None:
+        # T11: only closed+harness:retry is a retry event (retries[],
+        # skipped as witness even if handed to select_witness).  Open +
+        # label and reopened keep retry=true as canonical open witnesses.
+        candidate = tur.request_identity(
+            {"key": "console.create_repository", "title": "Another", "details": "other"},
+            alias="console", title="[console] Another",
+        )
+
+        closed_retry = marked_issue(
+            500, "[console] Rejected", "old", key="console.create_repository",
+            state="closed", labels=["harness:retry"],
+            state_reason="not_planned",
+        )
+        view = tur.reconcile_request_ledger(
+            [closed_retry], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        self.assertEqual(view.comparable, [])
+        self.assertEqual([record.issue for record in view.retries], [500])
+        self.assertEqual(tur.retry_entry(view.retries[0]), {
+            "key": "console.create_repository",
+            "issue": 500,
+            "url": "https://github.com/o/core/issues/500",
+            "reason": "harness:retry",
+        })
+        self.assertIsNone(
+            tur.select_witness(candidate, view.comparable + view.retries)
+        )
+
+        for name, issue in (
+            (
+                "open_label",
+                marked_issue(
+                    501, "[console] Open", "old",
+                    key="console.create_repository",
+                    labels=["harness:retry"],
+                ),
+            ),
+            (
+                "reopened",
+                marked_issue(
+                    502, "[console] Open", "old",
+                    key="console.create_repository",
+                    state_reason="reopened",
+                ),
+            ),
+        ):
+            with self.subTest(case=name):
+                view = tur.reconcile_request_ledger(
+                    [issue], repo="o/core", alias="console",
+                    parent_issue=48, parent_repo="o/core",
+                )
+                self.assertEqual(view.retries, [])
+                self.assertEqual(
+                    [record.issue for record in view.unresolved],
+                    [issue["number"]],
+                )
+                record = view.unresolved[0]
+                self.assertTrue(record.retry)
+                self.assertFalse(record.retry_event)
+                witness = tur.select_witness(candidate, view.comparable)
+                self.assertIsNotNone(witness)
+                self.assertEqual(witness.primary.issue, issue["number"])
+                self.assertEqual(witness.witness_class, "open")
+                self.assertTrue(witness.primary.retry)
+                result = tur.DuplicateResult.from_witness(
+                    witness, key=candidate.key
+                )
+                self.assertTrue(result.as_dict()["retry"])
 
     def _run_main(
         self,
