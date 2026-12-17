@@ -33,9 +33,12 @@ from typing import Any
 
 from issue_summary import strip_run_summary
 from test_user_requests import (
+    UNRESOLVED_CLOSED_REASON,
+    Disposition,
     DuplicateResult,
     LedgerView,
     RequestIdentity,
+    RequestRecord,
     append_created_request,
     normalize_text,
     queued_duplicate_reason,
@@ -44,6 +47,7 @@ from test_user_requests import (
     render_request_marker,
     retry_entry,
     select_witness,
+    select_witness_with_disposition,
     write_duplicate_results,
     write_request_ledger,
 )
@@ -54,6 +58,9 @@ DEFAULT_MODEL = os.environ.get(
 )
 # Кап автономии: сколько новых задач за один прогон уходит в очередь.
 MAX_TASKS_PER_RUN = int(os.environ.get("HARNESS_TEST_USER_MAX_TASKS", "1"))
+# T40-b: bounded comment lookup for closed witnesses (one GET per record,
+# at most this many GETs per run). Budget exhaustion fails closed (block).
+MAX_WITNESS_COMMENT_FETCHES = 10
 MAX_PAGE_BYTES = 2_000_000
 MAX_IMAGE_BYTES = 3_500_000  # data URL скриншота в запросе: тяжёлое не прикрепляем
 VERDICTS = ("done", "continue", "new_tasks")
@@ -993,6 +1000,7 @@ def render_comment(
                 )
     else:
         findings_list = [_coerce_finding(item) for item in findings]
+        duplicates_list = list(duplicates)
         if counts is None:
             counts = finding_counts(findings_list)
         good = verdict.get("good") or []
@@ -1011,7 +1019,7 @@ def render_comment(
         if task_findings:
             lines += ["", "### Предложения задач"]
             duplicate_data = {
-                str(item.get("duplicate_of") or ""): item for item in duplicates
+                str(item.get("duplicate_of") or ""): item for item in duplicates_list
             }
             for position, finding in enumerate(task_findings):
                 task = raw_tasks[position] if position < len(raw_tasks) else {}
@@ -1061,6 +1069,22 @@ def render_comment(
         # отражаются как retry=true в witness-данных, но не как событие.
         for ref in retries:
             lines.append(f"- Retry: {ref} (harness:retry)")
+        # T40-b: recreate-guard виден в сводке только когда был.
+        guard_blocked = [
+            item for item in duplicates_list if item.get("recreate_guard")
+        ]
+        guard_verified = [
+            item
+            for item in duplicates_list
+            if item.get("verified_fix") and not item.get("recreate_guard")
+        ]
+        if guard_blocked or guard_verified:
+            lines.append(
+                f"- Recreate-guard: заблокировано {len(guard_blocked)}, "
+                f"эскалировано "
+                f"{sum(1 for item in guard_blocked if item.get('escalation'))}, "
+                f"подтверждённых регрессий {len(guard_verified)}"
+            )
         lines.append(f"- URL: {live_url}")
     lines += [
         "",
@@ -1109,6 +1133,92 @@ def verdict_comment_exists(
 
 
 DIARY_MARKER = "<!-- test-user:verdict -->"
+
+RECREATE_GUARD_MARKER = "<!-- test-user:recreate-guard -->"
+
+
+def _canonical_guard_comment(body: str) -> str:
+    """Witness-текст без маркера и хвостовых пробелов — для дедупа."""
+    return "\n".join(
+        line.rstrip()
+        for line in str(body or "").splitlines()
+        if RECREATE_GUARD_MARKER not in line
+    ).strip()
+
+
+def render_recreate_guard_comment(result: DuplicateResult) -> str:
+    """Witness-комментарий на родительском review-issue (T40-b §2.4).
+
+    Только refs/состояния/итог проверки: без body, секретов и transcript'а.
+    Текст канонический (не зависит от прогона), поэтому повторный прогон с
+    тем же миром дедуплицируется.
+    """
+    details = f"state={result.state or 'unknown'}"
+    if result.state_reason:
+        details += f", state_reason={result.state_reason}"
+    details += f", completed={str(bool(result.completed)).lower()}"
+    checked = (
+        result.verified_fix
+        or "ничего не найдено (merge SHA / принятый SPEC отсутствуют)"
+    )
+    lines = [
+        "## Тестовый пользователь: recreate-guard",
+        "",
+        f"- Повтор нерешённой находки: `{result.key or 'key неизвестен'}`",
+        f"- Witness: {result.duplicate_of} ({details})",
+        f"- Проверено: {checked}",
+        "- Создание заблокировано: unresolved closed duplicate.",
+        "- Эскалация: переоткрыть witness или пометить его `harness:retry`.",
+        "",
+        RECREATE_GUARD_MARKER,
+    ]
+    return "\n".join(lines)
+
+
+def post_recreate_guard_comments(
+    gh: GitHub,
+    repo: str,
+    issue: int,
+    results: Iterable[DuplicateResult],
+) -> int:
+    """Один witness-комментарий на родителя для каждого guard-block (T40-b).
+
+    Дедуп по каноническому тексту, как у ``verdict_comment_exists``:
+    повторный прогон не плодит комментарии. Ошибка чтения комментариев
+    fail-open (лучше один повтор, чем потерянная эскалация). Возвращает
+    число реально отправленных комментариев.
+    """
+    escalations = [
+        result
+        for result in results
+        if result.recreate_guard and result.escalation
+    ]
+    if not escalations:
+        return 0
+    try:
+        comments = gh.get_comments(repo, issue)
+    except Exception as exc:  # noqa: BLE001 — ревью не должно падать на дедупе
+        print(
+            f"[test-user] recreate-guard dedup: cannot read {repo}#{issue}: {exc}",
+            file=sys.stderr,
+        )
+        comments = []
+    existing = {
+        _canonical_guard_comment(str(item.get("body") or ""))
+        for item in comments
+        if RECREATE_GUARD_MARKER in str(item.get("body") or "")
+    }
+    posted = 0
+    for result in escalations:
+        body = render_recreate_guard_comment(result)
+        canonical = _canonical_guard_comment(body)
+        if canonical in existing:
+            continue
+        gh.comment(repo, issue, body)
+        existing.add(canonical)
+        posted += 1
+    return posted
+
 
 VERDICT_LABELS = {
     "done": "done ✅",
@@ -1434,6 +1544,54 @@ def pick_queued_tasks(verdict: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+class WitnessCommentFetcher:
+    """Bounded, cached comment lookup for closed witnesses (T40-b).
+
+    One GET per witness record, at most ``limit`` GETs per run.  A failed
+    fetch is cached as ``None``; the guard treats it as "not confirmed" and
+    blocks the create (fail-closed), never as a silent recreate.  A record
+    over the budget is not fetched at all (also fail-closed).
+    """
+
+    def __init__(self, gh: GitHub, *, limit: int = MAX_WITNESS_COMMENT_FETCHES) -> None:
+        self._gh = gh
+        self._limit = max(0, int(limit))
+        self._cache: dict[str, list[dict[str, Any]] | None] = {}
+        self.fetches = 0
+
+    def comments_for(self, record: RequestRecord) -> list[dict[str, Any]] | None:
+        ref = record.ref
+        if ref in self._cache:
+            return self._cache[ref]
+        if self.fetches >= self._limit:
+            print(
+                f"[test-user] witness comments: budget exhausted, {ref} not checked",
+                file=sys.stderr,
+            )
+            return None
+        self.fetches += 1
+        try:
+            comments = self._gh.get_comments(record.repo, record.issue)
+            self._cache[ref] = list(comments or ())
+        except Exception as exc:  # noqa: BLE001 — guard обязан упасть в block
+            print(
+                f"[test-user] witness comments: cannot read {ref}: {exc}",
+                file=sys.stderr,
+            )
+            self._cache[ref] = None
+        return self._cache[ref]
+
+    def map_for(
+        self, records: Iterable[RequestRecord]
+    ) -> dict[str, list[dict[str, Any]] | None]:
+        """comments_by_ref for the closed records of one witness group."""
+        return {
+            record.ref: self.comments_for(record)
+            for record in records
+            if record.state == "closed"
+        }
+
+
 def annotate_findings(
     verdict: Mapping[str, Any],
     ledger_view: LedgerView | None,
@@ -1443,6 +1601,8 @@ def annotate_findings(
     alias: str = "",
     create_issue_cb: Any = None,
     results_by_index: dict[int, DuplicateResult] | None = None,
+    witness_comments: WitnessCommentFetcher | None = None,
+    bot_login: str = DEFAULT_BOT_LOGIN,
 ) -> list[Finding]:
     """Аннотированный список всех находок вердикта (T37 §2.3, порядок фаз).
 
@@ -1453,7 +1613,13 @@ def annotate_findings(
     2. tasks — ВСЕ сырые (обрезки cap здесь больше нет): точные повторы
        (та же подпись key/title/details) после первого — ``duplicate_repeat``;
        остальные ``select_witness`` → ``duplicate`` (witness из primary) /
-       кандидат.
+       кандидат. При ``witness_comments`` (T40-b) вместо голого
+       ``select_witness`` работает recreate-guard:
+       ``select_witness_with_disposition`` + ``disposition_for`` на closed
+       witness'ах (комментарии witness'а фетчатся bounded, по одному GET):
+       open → ``duplicate`` (как раньше), closed без живого proof →
+       ``create_blocked`` (``unresolved closed duplicate``), closed с proof
+       (merge SHA / принятый SPEC) → кандидат-регрессия с ``verified_fix``.
     3. Cap ПОСЛЕ дедупа к кандидатам: создание идёт по приоритету
        high→medium→low, затем стабильный исходный порядок; слот капа
        занимает только реально создаваемая задача; в пределах cap:
@@ -1550,6 +1716,31 @@ def annotate_findings(
     ) -> bool:
         return any(x and x == y for x, y in zip(a, b))
 
+    def _classify(identity: RequestIdentity) -> tuple[Any, Disposition]:
+        """Witness + T40-b disposition for one candidate.
+
+        Comments are fetched only for closed witness groups (bounded by
+        ``witness_comments``); without a fetcher the legacy v3 suppression
+        is kept so direct unit callers stay compatible.  Open tiers never
+        need comments: they stay a plain ``suppress``.
+        """
+        if ledger_view is None:
+            return None, Disposition(action="allow")
+        witness = select_witness(identity, ledger_view.comparable)
+        if witness is None:
+            return None, Disposition(action="allow")
+        if witness_comments is None or witness.primary.state != "closed":
+            return witness, Disposition(action="suppress", reason=witness.reason)
+        comments_by_ref = witness_comments.map_for(
+            (witness.primary, *witness.also)
+        )
+        return select_witness_with_disposition(
+            identity,
+            ledger_view.comparable,
+            comments_by_ref=comments_by_ref,
+            bot_login=bot_login,
+        )
+
     for index, task in enumerate(raw_tasks):
         text = str(task.get("title") or "")
         finding_id = f"task-{index + 1}"
@@ -1578,22 +1769,39 @@ def annotate_findings(
         title = queued_task_title(task, alias=alias)
         labels = queued_task_labels(alias)
         identity = request_identity(task, alias=alias, title=title)
-        witness = select_witness(identity, ledger_view.comparable)
+        witness, disposition = _classify(identity)
         if witness is not None:
-            if results_by_index is not None:
-                results_by_index[index] = DuplicateResult.from_witness(
-                    witness, key=identity.key
-                )
-            task_findings[index] = Finding(
-                id=finding_id,
-                kind="task",
-                text=text,
-                status="duplicate",
-                reason=witness.reason,
-                witness=witness.primary.ref,
-                badge=badge_for("duplicate", witness=witness.primary.ref),
+            result = DuplicateResult.from_witness(
+                witness, key=identity.key, disposition=disposition
             )
-            continue
+            if results_by_index is not None:
+                results_by_index[index] = result
+            if disposition.action != "allow_regress":
+                # block: повтор нерешённой находки (witness-комментарий и
+                # эскалация делает main); suppress: прежний dedup.
+                if disposition.action == "block":
+                    task_findings[index] = Finding(
+                        id=finding_id,
+                        kind="task",
+                        text=text,
+                        status="create_blocked",
+                        reason=disposition.reason or UNRESOLVED_CLOSED_REASON,
+                        witness=witness.primary.ref,
+                        badge=badge_for("create_blocked"),
+                    )
+                else:
+                    task_findings[index] = Finding(
+                        id=finding_id,
+                        kind="task",
+                        text=text,
+                        status="duplicate",
+                        reason=witness.reason,
+                        witness=witness.primary.ref,
+                        badge=badge_for(
+                            "duplicate", witness=witness.primary.ref
+                        ),
+                    )
+                continue
         candidates.append((index, task, identity, title, labels))
 
     # Cap после дедупа (§2.6): кандидаты идут по приоритету (high→medium→low,
@@ -1618,26 +1826,39 @@ def annotate_findings(
     for index, task, identity, title, labels in ranked:
         text = str(task.get("title") or "")
         finding_id = f"task-{index + 1}"
-        late_witness = (
-            select_witness(identity, ledger_view.comparable)
-            if ledger_view is not None
-            else None
-        )
+        late_witness, late_disposition = _classify(identity)
         if late_witness is not None:
-            if results_by_index is not None:
-                results_by_index[index] = DuplicateResult.from_witness(
-                    late_witness, key=identity.key
-                )
-            task_findings[index] = Finding(
-                id=finding_id,
-                kind="task",
-                text=text,
-                status="duplicate",
-                reason=late_witness.reason,
-                witness=late_witness.primary.ref,
-                badge=badge_for("duplicate", witness=late_witness.primary.ref),
+            result = DuplicateResult.from_witness(
+                late_witness, key=identity.key, disposition=late_disposition
             )
-            continue
+            if results_by_index is not None:
+                results_by_index[index] = result
+            if late_disposition.action == "block":
+                task_findings[index] = Finding(
+                    id=finding_id,
+                    kind="task",
+                    text=text,
+                    status="create_blocked",
+                    reason=late_disposition.reason or UNRESOLVED_CLOSED_REASON,
+                    witness=late_witness.primary.ref,
+                    badge=badge_for("create_blocked"),
+                )
+                continue
+            if late_disposition.action == "suppress":
+                task_findings[index] = Finding(
+                    id=finding_id,
+                    kind="task",
+                    text=text,
+                    status="duplicate",
+                    reason=late_witness.reason,
+                    witness=late_witness.primary.ref,
+                    badge=badge_for(
+                        "duplicate", witness=late_witness.primary.ref
+                    ),
+                )
+                continue
+            # allow_regress: создание разрешено, witness/proof остаются
+            # в dedup-артефакте (результат уже записан выше).
         if slots_used >= cap:
             # Overflow не теряется молча (§2.6): элемент остаётся в списке.
             task_findings[index] = Finding(
@@ -2386,6 +2607,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Annotate/dedup ВСЕХ находок (§2.6): cap применяется внутри, ПОСЛЕ
     # дедупа; overflow получает create_blocked("task cap reached").
+    # T40-b: closed witness'ы проверяются recreate-guard'ом с bounded-фетчем
+    # комментариев (≤10 GET за прогон; бюджет исчерпан → fail-closed block).
+    witness_comments = WitnessCommentFetcher(core)
     findings = annotate_findings(
         verdict,
         ledger_view,
@@ -2394,6 +2618,8 @@ def main(argv: list[str] | None = None) -> int:
         alias=args.target_alias,
         create_issue_cb=None if args.dry_run else create_task_issue,
         results_by_index=results_by_index,
+        witness_comments=witness_comments,
+        bot_login=bot_login,
     )
     counts = finding_counts(findings)
     # Подавления кандидатов — в raw-порядке задач, поверх open-duplicate
@@ -2447,6 +2673,10 @@ def main(argv: list[str] | None = None) -> int:
             "retry": False,
             "create_blocked": False,
             "create_blocked_reason": "",
+            # T40-b recreate-guard: поля заполняются из решения guard'а.
+            "recreate_guard": False,
+            "verified_fix": "",
+            "verified_kind": "",
             # L8/T37: в живом прогоне поле истинно у созданных, в dry-run —
             # у would_create; у duplicate/create_blocked всегда ложно.
             "would_create": finding.status in ("created", "would_create"),
@@ -2469,6 +2699,9 @@ def main(argv: list[str] | None = None) -> int:
                 state_reason=result.state_reason,
                 witness_url=result.url,
                 retry=result.retry,
+                recreate_guard=result.recreate_guard,
+                verified_fix=result.verified_fix,
+                verified_kind=result.verified_kind,
             )
             # Открытый witness линкуется как саб-ишью родителя; любой
             # resolved (closed — done или rejected) duplicate остаётся
@@ -2507,12 +2740,31 @@ def main(argv: list[str] | None = None) -> int:
                 sub_issue_linked=bool(created_info.get("sub_issue_linked")),
                 parent_reopened=bool(created_info.get("parent_reopened")),
                 state="open",
+                # allow_regress: witness доказал решение, повтор создан как
+                # регрессия; proof остаётся в записи.
+                recreate_guard=bool(result.recreate_guard) if result else False,
+                verified_fix=result.verified_fix if result else "",
+                verified_kind=result.verified_kind if result else "",
             )
         elif finding.status == "create_blocked":
             entry.update(
                 create_blocked=True,
                 create_blocked_reason=finding.reason,
             )
+            if result is not None:
+                entry.update(
+                    key=result.key or entry["key"],
+                    duplicate_of=result.duplicate_of,
+                    completed=result.completed,
+                    resolved=result.state == "closed",
+                    state=result.state,
+                    state_reason=result.state_reason,
+                    witness_url=result.url,
+                    retry=result.retry,
+                    recreate_guard=result.recreate_guard,
+                    verified_fix=result.verified_fix,
+                    verified_kind=result.verified_kind,
+                )
         if not entry["key"]:
             entry["key"] = request_identity(
                 task,
@@ -2520,6 +2772,16 @@ def main(argv: list[str] | None = None) -> int:
                 title=queued_task_title(task, alias=args.target_alias),
             ).key
         queued.append(entry)
+
+    guard_comments = 0
+    if not args.dry_run:
+        # T40-b: witness-комментарий на РОДИТЕЛЯ для каждого guard-block
+        # (на closed duplicate писать нельзя). Дедуп по каноническому
+        # тексту: повторный прогон не плодит комментарии. Dry-run: ноль
+        # GitHub-записей, guard-данные остаются в артефактах.
+        guard_comments = post_recreate_guard_comments(
+            core, args.issue_repo, args.issue, duplicate_results
+        )
 
     if not args.dry_run:
         # Полный вердикт в учредительное issue: по нему core-карточка
@@ -2687,6 +2949,22 @@ def main(argv: list[str] | None = None) -> int:
                      if ledger_view is not None else []
                  )
              ],
+             # T40-b: те же счётчики, что write_duplicate_results кладёт в
+             # test-user-dedup.json (единый источник — duplicate_results).
+             "recreate_guard": {
+                 "blocked": sum(
+                     1 for result in duplicate_results if result.recreate_guard
+                 ),
+                 "escalated": sum(
+                     1 for result in duplicate_results if result.escalation
+                 ),
+             },
+             "verified_resolved": sum(
+                 1
+                 for result in duplicate_results
+                 if result.verified_fix and not result.recreate_guard
+             ),
+             "guard_comments": guard_comments,
          },
          "findings_artifact": {"path": str(findings_path)}},
         ensure_ascii=False,
