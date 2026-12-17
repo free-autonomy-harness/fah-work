@@ -2003,25 +2003,44 @@ def requirements_source(
     spec_ref: str = "main",
     spec_gh: GitHub | None = None,
 ) -> tuple[str, str]:
-    """Источник требований: SPEC.md проекта, иначе изначальное ишью.
+    """Источник требований: состояние учредительного issue решает SPEC.md vs issue.
 
-    Жизненный цикл (A2): пока ишью открыто — ревью от ишью; после вердикта done
-    требования живут в SPEC.md target-репо, и надзор идёт от спецификации.
-    SPEC.md читается target-клиентом (spec_gh), если он передан: issue-токен
-    имеет доступ только к issue-репо и на target получает 403.
-    Возвращает (текст требований, описание источника).
+    §2.8: учредительное issue читается issue-токеном (``gh``); ``SPEC.md``
+    target-репо читается ТОЛЬКО target-scoped ``spec_gh`` (TARGET_TOKEN) —
+    issue-токен имеет доступ только к issue-репо и на target получает 403.
+    Нет токена или ошибка чтения → ``SPEC.md`` недоступен: fail-soft в
+    issue-требования, прогон не падает.
+
+    Жизненный цикл (A2): пока ишью открыто (родитель-umbrella с открытыми
+    детьми) — ревью от живого ишью, SPEC.md лишь устаревший снимок и не
+    читается. После вердикта done ишью закрыто → надзор от SPEC.md, если он
+    доступен. Возвращает (текст требований, описание источника).
     """
-    if spec_repo:
-        spec_client = spec_gh or gh
-        spec = spec_client.get_file(spec_repo, "SPEC.md", spec_ref)
-        if spec:
-            return spec, f"SPEC.md из {spec_repo}@{spec_ref} (надзор после done)"
     issue_data = gh.get_issue(issue_repo, issue)
     # Пока ишью открыто, харнес дописывает в тело run-сводку: ревьюеру она
     # нужна не больше, чем агенту, — ревьюим постановку задачи, а не состояние
     # прогона.
     text = f"# {issue_data.get('title')}\n\n{strip_run_summary(str(issue_data.get('body') or ''))}"
-    return text, f"issue {issue_repo}#{issue}"
+    issue_source = f"issue {issue_repo}#{issue}"
+    if not spec_repo:
+        return text, issue_source
+    # Состояние из API читается как факт; без подтверждённого closed ишью
+    # считается открытым (issue authoritative) — fail-safe, не наоборот.
+    if str(issue_data.get("state") or "").lower() != "closed":
+        return text, f"{issue_source} (open)"
+    if spec_gh is None:
+        return text, f"{issue_source} (SPEC.md unavailable: no TARGET_TOKEN)"
+    try:
+        spec = spec_gh.get_file(spec_repo, "SPEC.md", spec_ref)
+    except Exception as exc:  # noqa: BLE001 - fail-soft: ревью идёт от issue
+        print(
+            f"[test-user] SPEC.md unavailable: {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return text, f"{issue_source} (SPEC.md unavailable: error)"
+    if not spec:
+        return text, f"{issue_source} (SPEC.md unavailable: error)"
+    return spec, f"SPEC.md из {spec_repo}@{spec_ref} (founding issue closed)"
 
 
 def _write_run_artifacts(
@@ -2175,8 +2194,8 @@ def main(argv: list[str] | None = None) -> int:
     # для чтения спецификации нужен отдельный target-клиент. Он же позже
     # используется для SPEC PR при вердикте done.
     target_gh = GitHub(target_token) if target_token else None
-    # Жизненный цикл: SPEC.md (если уже есть) → надзор от спецификации;
-    # иначе — от изначального ишью.
+    # Жизненный цикл: учредительное ишью открыто → ревью от ишью; закрыто
+    # (done) и SPEC.md доступен target-токеном → надзор от спецификации (§2.8).
     issue_text, requirements_from = requirements_source(
         core, issue_repo=args.issue_repo, issue=args.issue, spec_repo=args.spec_repo,
         spec_ref=args.spec_branch, spec_gh=target_gh,
