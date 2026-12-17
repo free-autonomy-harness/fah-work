@@ -1539,6 +1539,484 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         return rc, json.loads(output.getvalue())
 
 
+class RepoRenameNormalizationTest(unittest.TestCase):
+    """B T38: rename normalization of parent markers (spec §4, TC1–TC16).
+
+    Fixtures fix live facts read from GitHub before coding (spec U1):
+    ``fah-core#180``/``#182`` are closed ``harness:done`` legacy issues whose
+    parent marker still names the old repository —
+    ``Родитель: free-autonomy-harness/harness-core#48`` (full old name, not
+    the short form) — and ``#244``/``#286`` are marked records with key
+    ``fain.project.resolve_dependency_guard`` carrying the old
+    (``...harness-core#25``) and the new (``...fah-core#25``) marker.
+    """
+
+    FAH_CORE = "free-autonomy-harness/fah-core"
+    OLD_CORE = "free-autonomy-harness/harness-core"
+
+    def test_tc1_real_180_182_legacy_closed_done_old_full_name_marker(self) -> None:
+        # Live shape of fah-core#180/#182: legacy (no request marker), closed
+        # + harness:done, parent marker with the old full repo name.  Before
+        # the fix both records were dropped by the scope gate (tuple equality
+        # against the current name failed) and the same requests were
+        # recreated as new issues.
+        issues = [
+            legacy_issue(
+                180,
+                "[console] Добавить кнопку «Создать репозиторий» на карточку ишью",
+                state="closed",
+                completed=True,
+                body=(
+                    "Задача от тестирующего юзера (автономное ревью проекта).\n\n"
+                    "Родитель: free-autonomy-harness/harness-core#48\n\n"
+                    "## Что сделать\n\n"
+                    "Реализовать кнопку с выбором target и полем ввода названия репо\n\n"
+                    "## Done when\n\n- [ ] Кнопка создаёт репозиторий\n"
+                ),
+            ),
+            legacy_issue(
+                182,
+                "[console] Реализовать GitHub OAuth вход и личную хронику",
+                state="closed",
+                completed=True,
+                body=(
+                    "Задача от тестирующего юзера (автономное ревью проекта).\n\n"
+                    "Родитель: free-autonomy-harness/harness-core#48\n\n"
+                    "## Что сделать\n\nРеализовать GitHub OAuth вход\n\n"
+                    "## Done when\n\n- [ ] Вход работает\n"
+                ),
+            ),
+        ]
+        view = tur.reconcile_request_ledger(
+            issues, repo=self.FAH_CORE, alias="console",
+            parent_issue=48, parent_repo=self.FAH_CORE,
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [180, 182])
+        self.assertTrue(all(record.legacy for record in view.comparable))
+        self.assertEqual(
+            [record.witness_class for record in view.comparable],
+            ["closed_done", "closed_done"],
+        )
+        self.assertTrue(all(record.parent == 48 for record in view.comparable))
+
+    def test_tc2_live_244_286_marked_shape_with_old_and_new_markers(self) -> None:
+        # Live shape v3 with the real key and real parent markers: #286
+        # closed_done carries the new name, #244 closed rejected still carries
+        # the old name.  The witness order and C4 parent recovery (25 for both)
+        # must hold; nothing becomes unresolved.
+        done_286 = marked_issue(
+            286,
+            "[fain] Исправить блокировку package.json/package-lock.json",
+            "Исправить блокировку package.json/package-lock.json",
+            key="fain.project.resolve_dependency_guard",
+            alias="fain", state="closed",
+            labels=["harness:done", "allow-deps", "target:fain"],
+            state_reason="completed",
+        )
+        done_286["body"] += "\nРодитель: free-autonomy-harness/fah-core#25\n"
+        rejected_244 = marked_issue(
+            244,
+            "[fain] Разрешить проблему с зависимостями (package-lock.json)",
+            "Разрешить проблему с зависимостями (package-lock.json)",
+            key="fain.project.resolve_dependency_guard",
+            alias="fain", state="closed",
+            labels=["harness:backlog", "target:fain"],
+            state_reason="not_planned",
+        )
+        rejected_244["body"] += "\nРодитель: free-autonomy-harness/harness-core#25\n"
+        view = tur.reconcile_request_ledger(
+            [done_286, rejected_244], repo=self.FAH_CORE, alias="fain",
+            parent_issue=25, parent_repo=self.FAH_CORE,
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [286, 244])
+        # C4 recovery on the marked record with the old-name marker.
+        self.assertEqual([record.parent for record in view.comparable], [25, 25])
+        candidate = tur.request_identity(
+            {
+                "key": "fain.project.resolve_dependency_guard",
+                "title": "Совсем другой запрос",
+                "details": "other",
+            },
+            alias="fain", title="[fain] Совсем другой запрос",
+        )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.primary.issue, 286)
+        self.assertEqual([record.issue for record in witness.also], [244])
+        self.assertEqual(witness.reason, "closed_done")
+        self.assertEqual(witness.match, "key")
+        self.assertEqual(witness.witness_class, "closed_done")
+
+    def test_tc3_case_insensitive_markers_and_parent_repo(self) -> None:
+        issues = [
+            legacy_issue(
+                180, "[console] Case upper", state="closed", completed=True,
+                body="Родитель: HARNESS-CORE#48",
+            ),
+            legacy_issue(
+                182, "[console] Case mixed", state="closed", completed=True,
+                body="Родитель: Harness-Core#48",
+            ),
+        ]
+        view = tur.reconcile_request_ledger(
+            issues, repo=self.FAH_CORE, alias="console",
+            parent_issue=48, parent_repo="Free-Autonomy-Harness/FAH-Core",
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [180, 182])
+        self.assertTrue(all(record.parent == 48 for record in view.comparable))
+        candidate = tur.request_identity(
+            {"key": "console.candidate", "title": "[console] Case upper", "details": "y"},
+            alias="console", title="[console] Case upper",
+        )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.primary.issue, 180)
+        self.assertEqual(witness.match, "title")
+
+    def test_tc4_transitive_chain_resolves(self) -> None:
+        table = {"o/a": "o/b", "o/b": "o/c"}
+        with mock.patch.dict(tur.REPO_RENAMES, table):
+            self.assertEqual(tur.canonical_repo("o/a"), "o/c")
+            self.assertEqual(tur.canonical_repo("o/b"), "o/c")
+            issue = legacy_issue(
+                70, "[fain] Child", alias="fain", state="closed", completed=True,
+                body="Родитель: o/a#25",
+            )
+            view = tur.reconcile_request_ledger(
+                [issue], repo="o/c", alias="fain",
+                parent_issue=25, parent_repo="o/c",
+            )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [70])
+        self.assertEqual(view.comparable[0].parent, 25)
+        self.assertEqual(view.comparable[0].witness_class, "closed_done")
+
+    def test_tc5_chain_deeper_than_max_stops_deterministically(self) -> None:
+        # Seven links (n0→…→n7) exceed MAX_RENAME_DEPTH=5: the resolution
+        # stops on the last resolved value, without an exception or a hang,
+        # and repeated calls return the same value.
+        chain = {f"o/n{index}": f"o/n{index + 1}" for index in range(7)}
+        with mock.patch.dict(tur.REPO_RENAMES, chain):
+            first = tur.canonical_repo("o/n0")
+            for _ in range(10):
+                self.assertEqual(tur.canonical_repo("o/n0"), first)
+        self.assertEqual(first, "o/n5")
+
+    def test_tc6_cycle_stops_deterministically(self) -> None:
+        with mock.patch.dict(tur.REPO_RENAMES, {"o/a": "o/b", "o/b": "o/a"}):
+            first_a = tur.canonical_repo("o/a")
+            first_b = tur.canonical_repo("o/b")
+            for _ in range(10):
+                self.assertEqual(tur.canonical_repo("o/a"), first_a)
+                self.assertEqual(tur.canonical_repo("o/b"), first_b)
+            self.assertFalse(tur.same_repo("o/a", "o/unrelated", current="o/a"))
+        # Deterministic stop on the last resolved value: back where it started.
+        self.assertEqual(first_a, "o/a")
+        self.assertEqual(first_b, "o/b")
+
+    def test_tc7_unknown_rename_is_identity_and_out_of_scope(self) -> None:
+        # The table only adds knowledge: an unknown name resolves to itself
+        # and must never produce a false parent match.
+        self.assertEqual(tur.canonical_repo("o/other"), "o/other")
+        self.assertFalse(tur.same_repo("o/other", "o/core", current="o/core"))
+        issue = legacy_issue(
+            70, "[console] Foreign marker", alias="console",
+            body="Родитель: o/other#48",
+        )
+        view = tur.reconcile_request_ledger(
+            [issue], repo="o/core", alias="console",
+            parent_issue=48, parent_repo="o/core",
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual(view.comparable, [])
+
+    def test_tc8_empty_alias_marked_record_with_old_marker_is_in_scope(self) -> None:
+        # C3 fix: with an empty alias a marked record joins the scope through
+        # the run's parent marker; the old short name in the marker no longer
+        # drops the record, while a foreign marker stays excluded.
+        included = marked_issue(
+            35, "[console] Old marker", "details",
+            key="create_repository", alias="",
+        )
+        included["body"] += "\nРодитель: harness-core#48\n"
+        foreign = marked_issue(
+            36, "[console] Foreign marker", "details",
+            key="otherproj.manage_keys", alias="",
+        )
+        foreign["body"] += "\nРодитель: o/core#999\n"
+        view = tur.reconcile_request_ledger(
+            [included, foreign], repo=self.FAH_CORE, alias="",
+            parent_issue=48, parent_repo=self.FAH_CORE,
+        )
+        self.assertEqual([record.issue for record in view.comparable], [35])
+        self.assertEqual([record.issue for record in view.unresolved], [35])
+        self.assertEqual(view.comparable[0].parent, 48)
+
+    def test_tc9_legacy_64_without_marker_still_witness_after_rename(self) -> None:
+        # #64 is a separate legacy form: closed done, no parent marker,
+        # target:<alias> only; rename normalization must not touch it.
+        issue_64 = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+            completed=True,
+        )
+        view = tur.reconcile_request_ledger(
+            [issue_64], repo=self.FAH_CORE, alias="console",
+            parent_issue=48, parent_repo=self.FAH_CORE,
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [64])
+        self.assertEqual(view.comparable[0].parent, 0)
+        candidate_236 = tur.request_identity(
+            {
+                "key": "console.create_repository",
+                "title": "Реализовать кнопку «Создать репозиторий» на карточке ишью",
+                "details": "Добавить действие на карточке issue",
+            },
+            alias="console",
+            title="[console] Реализовать кнопку «Создать репозиторий» на карточке ишью",
+        )
+        duplicate = tur.find_duplicate_request(candidate_236, view.comparable)
+        self.assertIsNotNone(duplicate)
+        self.assertEqual(duplicate[0].issue, 64)
+        self.assertEqual(duplicate[1], "legacy_key")
+
+    def test_tc10_closed_rejected_with_old_marker_stays_rejected_witness(self) -> None:
+        # Rename normalization never "fixes" a status: a closed rejected
+        # record with the old marker stays resolved+not completed, suppresses
+        # as closed_rejected, and is not reopened or recreated.
+        rejected = marked_issue(
+            244,
+            "[fain] Разрешить проблему с зависимостями (package-lock.json)",
+            "Разрешить проблему с зависимостями",
+            key="fain.project.resolve_dependency_guard",
+            alias="fain", state="closed",
+            labels=["harness:backlog", "target:fain"],
+            state_reason="not_planned",
+        )
+        rejected["body"] += "\nРодитель: free-autonomy-harness/harness-core#25\n"
+        view = tur.reconcile_request_ledger(
+            [rejected], repo=self.FAH_CORE, alias="fain",
+            parent_issue=25, parent_repo=self.FAH_CORE,
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [244])
+        record = view.comparable[0]
+        self.assertEqual(record.state, "closed")
+        self.assertEqual(record.state_reason, "not_planned")
+        self.assertTrue(record.resolved)
+        self.assertFalse(record.completed)
+        self.assertTrue(record.rejected)
+        self.assertEqual(record.witness_class, "closed_rejected")
+        self.assertEqual(record.parent, 25)
+        self.assertEqual(view.retries, [])
+        candidate = tur.request_identity(
+            {
+                "key": "fain.project.resolve_dependency_guard",
+                "title": "Другой запрос",
+                "details": "x",
+            },
+            alias="fain", title="[fain] Другой запрос",
+        )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.reason, "closed_rejected")
+        self.assertEqual(witness.match, "key")
+        self.assertEqual(witness.witness_class, "closed_rejected")
+
+    def test_tc11_record_parent_recovered_from_old_short_marker(self) -> None:
+        # C4 fix: the parent link is restored in the data (was 0 before).
+        issue = legacy_issue(
+            180,
+            "[console] Добавить кнопку «Создать репозиторий» на карточку ишью",
+            state="closed",
+            completed=True,
+            body="Задача от тестирующего юзера.\n\nРодитель: harness-core#48",
+        )
+        view = tur.reconcile_request_ledger(
+            [issue], repo=self.FAH_CORE, alias="console",
+            parent_issue=48, parent_repo=self.FAH_CORE,
+        )
+        record = view.comparable[0]
+        self.assertEqual(record.parent, 48)
+        entry = record.ledger_entry()
+        self.assertEqual(entry["parent"], 48)
+        self.assertEqual(entry["repo"], self.FAH_CORE)
+        self.assertEqual(entry["issue"], 180)
+
+    def test_tc12_cross_repo_same_number_is_not_the_parent(self) -> None:
+        # The rename table must not map unrelated repositories.
+        self.assertEqual(tur.canonical_repo("o/other"), "o/other")
+        self.assertFalse(tur.same_repo("o/other", "o/core", current="o/core"))
+        # Existing test_15 semantic: a same-numbered issue listed from
+        # another repo is not the parent umbrella and stays in scope.
+        issue = legacy_issue(48, "[fain] Реальный запрос в другом репо", alias="fain")
+        self.assertTrue(
+            tur.legacy_in_scope(
+                issue, alias="fain", parent_issue=48,
+                parent_repo="o/core", repo="o/other",
+            )
+        )
+        view = tur.reconcile_request_ledger(
+            [issue], repo="o/other", alias="fain",
+            parent_issue=48, parent_repo="o/core",
+        )
+        self.assertEqual([record.issue for record in view.unresolved], [48])
+        self.assertEqual(view.unresolved[0].parent, 0)
+        # A marker naming the other repo's same number is not a parent match:
+        # the record is out of scope and no parent is attributed.
+        marker_issue = legacy_issue(
+            70, "[fain] Маркер чужого репо", alias="fain",
+            body="Родитель: o/other#48",
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                marker_issue, alias="fain", parent_issue=48,
+                parent_repo="o/core", repo="o/core",
+            )
+        )
+        view = tur.reconcile_request_ledger(
+            [marker_issue], repo="o/core", alias="fain",
+            parent_issue=48, parent_repo="o/core",
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual(view.comparable, [])
+
+    def test_tc13_parent_repo_in_other_case_and_full_form(self) -> None:
+        # C1–C4 comparisons survive a differently-cased parent_repo; no case
+        # surprises in the exclusion or the parent recovery.
+        issue = legacy_issue(
+            180,
+            "[console] Добавить кнопку «Создать репозиторий» на карточку ишью",
+            state="closed",
+            completed=True,
+            body="Родитель: free-autonomy-harness/harness-core#48",
+        )
+        view = tur.reconcile_request_ledger(
+            [issue], repo=self.FAH_CORE, alias="console",
+            parent_issue=48, parent_repo="FREE-AUTONOMY-HARNESS/FAH-CORE",
+        )
+        self.assertEqual(view.unresolved, [])
+        self.assertEqual([record.issue for record in view.comparable], [180])
+        self.assertEqual(view.comparable[0].parent, 48)
+        self.assertEqual(view.comparable[0].witness_class, "closed_done")
+
+    def test_tc14_marked_non_legacy_with_old_marker_no_alias_scope_regressions(
+        self,
+    ) -> None:
+        # §2.7 with an empty alias: a non-legacy marked record joins via the
+        # rename-normalized parent marker, a scopeless key stays in, a
+        # foreign key-scope without a marker stays out.
+        old_marker = marked_issue(
+            40, "[fain] Old marker", "details",
+            key="fain.project.resolve_dependency_guard", alias="",
+        )
+        old_marker["body"] += "\nРодитель: free-autonomy-harness/harness-core#25\n"
+        scopeless = marked_issue(41, "Scopeless", "details", key="manage_keys", alias="")
+        foreign = marked_issue(
+            42, "[other] Foreign", "details",
+            key="otherproj.create_repository", alias="",
+        )
+        view = tur.reconcile_request_ledger(
+            [old_marker, scopeless, foreign], repo=self.FAH_CORE, alias="",
+            parent_issue=25, parent_repo=self.FAH_CORE,
+        )
+        self.assertEqual([record.issue for record in view.comparable], [40, 41])
+        self.assertTrue(all(not record.legacy for record in view.comparable))
+        self.assertEqual(view.comparable[0].parent, 25)
+        self.assertEqual([record.issue for record in view.unresolved], [40, 41])
+
+    def test_tc15_duplicate_result_v2_shape_against_old_marker_witness(self) -> None:
+        # T38 adds no fields to the dedup artifact: suppressing against a
+        # closed_done witness carrying the old marker yields exactly the v2
+        # field set with the same values as before.
+        witness_issue = marked_issue(
+            286, "[fain] Fix lock", "new details",
+            key="fain.project.resolve_dependency_guard",
+            alias="fain", state="closed",
+            labels=["harness:done", "target:fain"],
+            state_reason="completed",
+        )
+        witness_issue["body"] += "\nРодитель: free-autonomy-harness/harness-core#25\n"
+        view = tur.reconcile_request_ledger(
+            [witness_issue], repo=self.FAH_CORE, alias="fain",
+            parent_issue=25, parent_repo=self.FAH_CORE,
+        )
+        candidate = tur.request_identity(
+            {
+                "key": "fain.project.resolve_dependency_guard",
+                "title": "Другой запрос",
+                "details": "x",
+            },
+            alias="fain", title="[fain] Другой запрос",
+        )
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        result = tur.DuplicateResult.from_witness(witness, key=candidate.key)
+        self.assertEqual(list(result.as_dict()), [
+            "key", "reason", "match", "witness_class", "duplicate_of",
+            "also", "state", "state_reason", "completed", "url", "retry",
+        ])
+        self.assertEqual(result.as_dict(), {
+            "key": "fain.project.resolve_dependency_guard",
+            "reason": "closed_done",
+            "match": "key",
+            "witness_class": "closed_done",
+            "duplicate_of": "free-autonomy-harness/fah-core#286",
+            "also": [],
+            "state": "closed",
+            "state_reason": "completed",
+            "completed": True,
+            "url": "https://github.com/free-autonomy-harness/fah-core/issues/286",
+            "retry": False,
+        })
+
+    def test_tc16_canonical_repo_is_deterministic_and_pure(self) -> None:
+        # 100 repeated calls on the TC4–TC6 inputs (plus real-table entries)
+        # give byte-identical results; the function mutates no state.
+        snapshot = dict(tur.REPO_RENAMES)
+        table = {
+            **{f"o/n{index}": f"o/n{index + 1}" for index in range(7)},
+            "o/a": "o/b",
+            "o/b": "o/c",
+            "o/c1": "o/c2",
+            "o/c2": "o/c1",
+        }
+        inputs = [
+            "o/a", "o/n0", "o/c1", "o/c2",
+            "harness-core", "FREE-AUTONOMY-HARNESS/HARNESS-CORE", "", "   ",
+        ]
+        with mock.patch.dict(tur.REPO_RENAMES, table):
+            expected = {
+                value: tur.canonical_repo(value, current=self.FAH_CORE)
+                for value in inputs
+            }
+            for _ in range(100):
+                for value in inputs:
+                    self.assertEqual(
+                        tur.canonical_repo(value, current=self.FAH_CORE),
+                        expected[value],
+                    )
+                self.assertTrue(
+                    tur.same_repo("harness-core", self.FAH_CORE, current=self.FAH_CORE)
+                )
+                self.assertFalse(
+                    tur.same_repo("o/other", self.FAH_CORE, current=self.FAH_CORE)
+                )
+        self.assertEqual(tur.REPO_RENAMES, snapshot)
+        self.assertEqual(expected["o/a"], "o/c")
+        self.assertEqual(expected["o/n0"], "o/n5")
+        self.assertEqual(expected["o/c1"], "o/c1")
+        self.assertEqual(expected["harness-core"], self.FAH_CORE)
+        self.assertEqual(expected["FREE-AUTONOMY-HARNESS/HARNESS-CORE"], self.FAH_CORE)
+        self.assertEqual(expected[""], "")
+        self.assertEqual(expected["   "], "")
+
+
 class GitHubPaginationTest(unittest.TestCase):
     def test_state_all_is_paginated(self) -> None:
         calls: list[str] = []

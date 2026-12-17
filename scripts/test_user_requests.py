@@ -311,6 +311,74 @@ def issue_parent(body: str) -> tuple[str, int] | None:
     return match.group(1), int(match.group(2))
 
 
+# Repository renames (old → current), confirmed from live issue bodies and
+# the live repositories themselves: fah-core#180/#182/#244 carry parent
+# markers with the old name ("Родитель: free-autonomy-harness/harness-core#48"
+# / "#25") after the 2026-12-14 harness-core→fah-core rename, and the
+# harness-work→fah-work rename happened in the same window.  Keys are stored
+# lower-case and cover both the short and the full old name; lookup is
+# case-insensitive.  Unknown names resolve to themselves (identity): the
+# table only adds knowledge, never invents it.  Data-driven — new renames
+# are ordinary PRs extending this table.
+REPO_RENAMES: dict[str, str] = {
+    "harness-core": "fah-core",
+    "free-autonomy-harness/harness-core": "free-autonomy-harness/fah-core",
+    "harness-work": "fah-work",
+    "free-autonomy-harness/harness-work": "free-autonomy-harness/fah-work",
+}
+MAX_RENAME_DEPTH = 5
+
+
+def _canonical_repo_key(name: str) -> str:
+    """Case-insensitive lookup key for :data:`REPO_RENAMES`."""
+    return str(name or "").strip().casefold()
+
+
+def canonical_repo(name: str, *, current: str = "") -> str:
+    """Resolve a repository name through :data:`REPO_RENAMES`.
+
+    Pure deterministic function: no I/O, no network, no global state.
+    Unknown names resolve to themselves (identity); a rename chain is
+    followed transitively up to ``MAX_RENAME_DEPTH`` replacements, and a
+    depth overflow or a cycle deterministically stops on the last resolved
+    value (no exception, no loop, no mutation).  A bare result is attached
+    to the org of ``current`` when ``current`` is fully qualified: a short
+    historical name belongs to the same org, which was not renamed.
+    """
+    text = str(name or "").strip()
+    if not text:
+        return ""
+    resolved = text
+    seen: set[str] = set()
+    steps = 0
+    while steps < MAX_RENAME_DEPTH:
+        key = _canonical_repo_key(resolved)
+        if key in seen:
+            # Cycle: deterministic stop on the last resolved value.
+            break
+        seen.add(key)
+        replacement = REPO_RENAMES.get(key)
+        if replacement is None:
+            break
+        resolved = replacement
+        steps += 1
+    if "/" not in resolved and "/" in str(current or ""):
+        resolved = f"{current.split('/', 1)[0]}/{resolved}"
+    return resolved
+
+
+def same_repo(a: str, b: str, *, current: str = "") -> bool:
+    """Single comparison point for repository names.
+
+    Canonicalizes both sides (rename resolution plus bare-name org
+    attachment against ``current``) and compares case-insensitively, so
+    parent markers written before a rename still match the current name.
+    """
+    return _canonical_repo_key(
+        canonical_repo(a, current=current)
+    ) == _canonical_repo_key(canonical_repo(b, current=current))
+
+
 def extract_legacy_details(body: str) -> str:
     """Extract the known details section of a legacy issue body.
 
@@ -334,8 +402,10 @@ def legacy_in_scope(
 
     With a project alias, ``target:<alias>`` is required.  A parent marker is
     optional for old console tasks such as #64, but when present it must name
-    the current parent exactly.  Without an alias there is no target label to
-    scope by, so only an exact parent match is safe.
+    the current parent, up to rename normalization: markers written before a
+    repository rename (e.g. ``free-autonomy-harness/harness-core#48`` for the
+    renamed ``fah-core``) still match, case-insensitively.  Without an alias
+    there is no target label to scope by, so only a parent match is safe.
 
     The parent umbrella itself and ``harness:project`` project cards are
     never requests: they may carry ``target:<alias>`` and no parent marker,
@@ -351,11 +421,19 @@ def legacy_in_scope(
         number = parent_number = 0
     if parent_number and number == parent_number:
         # ``repo`` is the repo the issues were listed from; when both repos
-        # are known, a same-numbered issue in another repo is not the parent.
-        if not repo or not parent_repo or repo.lower() == parent_repo.lower():
+        # are known, a same-numbered issue in another repo is not the parent
+        # (rename-aware: an issue under the parent's old repo name is still
+        # the parent itself).
+        if not repo or not parent_repo or same_repo(
+            repo, parent_repo, current=parent_repo
+        ):
             return False
     parent = issue_parent(str(issue.get("body") or ""))
-    parent_matches = parent == (parent_repo, parent_number)
+    parent_matches = (
+        parent is not None
+        and same_repo(parent[0], parent_repo, current=parent_repo)
+        and int(parent[1]) == parent_number
+    )
     if alias:
         if f"target:{alias}".lower() not in labels:
             return False
@@ -530,13 +608,17 @@ def reconcile_request_ledger(
                     continue
             else:
                 # Пустой alias не значит «совпадает всё» (§2.7): marked-запись
-                # включается только при точном parent-маркере текущего прогона
-                # (существующее сравнение как есть, без rename-нормализации
-                # S0). Без маркера — только пустой key-scope (key без «.»)
-                # или scope текущего repo.
+                # включается только при parent-маркере текущего прогона,
+                # нормализованном по переименованиям (старое имя репо в
+                # маркере не выбрасывает запись из scope). Без маркера —
+                # только пустой key-scope (key без «.») или scope текущего
+                # repo.
                 parent_marker = issue_parent(body)
                 if parent_marker is not None:
-                    if parent_marker != (parent_repo, parent_issue):
+                    if not (
+                        same_repo(parent_marker[0], parent_repo, current=parent_repo)
+                        and parent_marker[1] == parent_issue
+                    ):
                         continue
                 else:
                     key_scope = (
@@ -546,7 +628,11 @@ def reconcile_request_ledger(
                     if key_scope and key_scope != repo_scope:
                         continue
         parent = issue_parent(body)
-        parent_number = parent[1] if parent and parent[0] == parent_repo else 0
+        parent_number = (
+            parent[1]
+            if parent and same_repo(parent[0], parent_repo, current=parent_repo)
+            else 0
+        )
         state = str(issue.get("state") or "").strip().lower()
         state_reason = str(issue.get("state_reason") or "").strip().lower()
         labels = {label.lower() for label in issue_labels(issue)}
