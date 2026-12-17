@@ -2556,6 +2556,80 @@ class RecreateGuardTest(unittest.TestCase):
         ).as_dict()
         self.assertEqual(data["evidence"], [disposition.evidence[0]])
 
+    def test_tc20_closed_without_done_never_carries_verified_fix(self) -> None:
+        # T56 п.2 / §2.3: closed without harness:done is unresolved even when
+        # a bot merge comment with a backticked SHA sits right next to it.
+        rejected = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        witness, disposition = self.classify(
+            rejected, comments_by_ref={"o/core#244": [merged_comment()]}
+        )
+        self.assertEqual(disposition.action, "block")
+        self.assertEqual(disposition.reason, tur.UNRESOLVED_CLOSED_REASON)
+        self.assertTrue(disposition.recreate_guard)
+        self.assertTrue(disposition.escalation)
+        self.assertEqual(disposition.verified_fix, "")
+        self.assertEqual(disposition.verified_kind, "")
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        self.assertNotIn("verified_fix", data)
+        self.assertNotIn("verified_kind", data)
+        self.assertEqual(
+            data["evidence"],
+            [{"ref": "o/core#244", "done": "no", "proof": "closed_without_done"}],
+        )
+
+    def test_tc21_open_retry_stays_v3_witness_without_guard(self) -> None:
+        # §1.4/§2.3: only closed+harness:retry is a retry event. An open
+        # record carrying the label (or reopened) stays a canonical witness:
+        # v3 suppress, recreate-guard not engaged.
+        for state_reason in ("reopened", ""):
+            issue = marked_issue(
+                18, "[console] Existing", "same",
+                key="console.create_repository", labels=["harness:retry"],
+                state_reason=state_reason,
+            )
+            view = recreate_view(issue)
+            self.assertEqual(view.retries, [])
+            witness, disposition = tur.select_witness_with_disposition(
+                recreate_candidate(), view.comparable + view.retries
+            )
+            self.assertIsNotNone(witness)
+            self.assertEqual(witness.witness_class, "open")
+            self.assertEqual(disposition.action, "suppress")
+            self.assertFalse(disposition.recreate_guard)
+            self.assertFalse(disposition.escalation)
+        # Closed+harness:retry is the retry event: not a witness, no guard.
+        retry = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:retry"], state_reason="not_planned",
+        )
+        view = recreate_view(retry)
+        self.assertEqual([record.issue for record in view.retries], [244])
+        witness, disposition = tur.select_witness_with_disposition(
+            recreate_candidate(), view.comparable + view.retries
+        )
+        self.assertIsNone(witness)
+        self.assertEqual(disposition.action, "allow")
+        self.assertFalse(disposition.recreate_guard)
+
+    def test_tc22_prose_hex_is_not_a_merge_sha(self) -> None:
+        # T56 п.1: only the backticked token of the merge line counts; a
+        # hex-like word in prose (no PR line) is never a merge SHA.
+        self.assertEqual(
+            tur.extract_verified_fix([
+                bot_comment(
+                    "## Harness: готово\n\nКоммит `deadbeef1234` влит в main."
+                )
+            ]),
+            ("", ""),
+        )
+
 
 class GitHubPaginationTest(unittest.TestCase):
     def test_state_all_is_paginated(self) -> None:

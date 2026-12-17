@@ -941,19 +941,6 @@ class Disposition:
     def create_blocked(self) -> bool:
         return self.action == "block"
 
-    def as_dict(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
-            "action": self.action,
-            "reason": self.reason,
-            "recreate_guard": self.recreate_guard,
-            "verified_fix": self.verified_fix,
-            "verified_kind": self.verified_kind,
-            "escalation": self.escalation,
-        }
-        if self.evidence:
-            data["evidence"] = [dict(item) for item in self.evidence]
-        return data
-
 
 def _comment_login(comment: dict[str, Any]) -> str:
     user = comment.get("user")
@@ -1032,6 +1019,10 @@ def disposition_for(
       unresolved -> ``block`` + recreate-guard (the label is not proof);
     - closed with ``harness:done`` and ``verified_fix``: ``allow_regress``.
 
+    ``verified_fix``/``verified_kind`` are carried only by the resolved
+    ``allow_regress`` outcome: a blocked witness never emits proof, even when
+    a SHA-like bot comment was parsed next to it (the matrix §2.3 is explicit:
+    a closed request without ``harness:done`` is unresolved regardless).
     The classification is deterministic and independent of any desired
     verdict: no fix found means a finding, not suppression.
     """
@@ -1046,8 +1037,6 @@ def disposition_for(
             reason=UNRESOLVED_CLOSED_REASON,
             recreate_guard=True,
             escalation=True,
-            verified_fix=verified_fix,
-            verified_kind=verified_kind,
         )
     return Disposition(
         action="allow_regress",
@@ -1060,19 +1049,17 @@ def disposition_for(
 def _block_evidence(
     record: RequestRecord,
     *,
-    verified_fix: str,
-    verified_kind: str,
     comments_fetched: bool,
 ) -> dict[str, str]:
     """Brief conservative evidence for one closed witness that blocks.
 
     Names only what was checked and its outcome: never comment bodies,
-    titles or other free text from GitHub.
+    titles or other free text from GitHub.  A blocking record has no live
+    proof by definition (``disposition_for``: done + proof is never a
+    block), so the proof field is one of the three unresolved outcomes.
     """
     if not record.completed:
         proof = "closed_without_done"
-    elif verified_fix:
-        proof = f"live_proof:{verified_kind}" if verified_kind else "live_proof"
     elif comments_fetched:
         proof = "done_without_live_proof"
     else:
@@ -1116,9 +1103,9 @@ def select_witness_with_disposition(
     comments_map = comments_by_ref or {}
     dispositions: list[Disposition] = []
     evidence: list[dict[str, str]] = []
+    # The primary is closed, so every matched record is closed too: an open
+    # match has tier priority 0 and would have won the ordering above.
     for record in (witness.primary, *witness.also):
-        if record.state != "closed":
-            continue
         comments = comments_map.get(record.ref)
         verified_fix, verified_kind = extract_verified_fix(
             comments or (),
@@ -1137,15 +1124,11 @@ def select_witness_with_disposition(
             evidence.append(
                 _block_evidence(
                     record,
-                    verified_fix=verified_fix,
-                    verified_kind=verified_kind,
                     comments_fetched=record.ref in comments_map
                     and comments is not None,
                 )
             )
         dispositions.append(disposition)
-    if not dispositions:
-        return witness, Disposition(action="suppress", reason=witness.reason)
     best = max(dispositions, key=_disposition_rank)
     if best.create_blocked and evidence:
         best = replace(best, evidence=tuple(evidence))
