@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import contextlib
+import copy
+import dataclasses
 import io
 import json
 import os
@@ -608,6 +610,41 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             title="[console] Candidate",
         )
         self.assertIsNone(tur.find_duplicate_request(candidate, view.comparable))
+
+    def test_identity_details_hash_covers_text_beyond_max_text_chars(self) -> None:
+        # Identity hashes must see the whole text: semantic helpers clip to
+        # MAX_TEXT_CHARS, but a tail difference past that limit still has to
+        # produce different fingerprints and never a duplicate.
+        prefix = "x" * tur.MAX_TEXT_CHARS
+        first = tur.request_identity(
+            {"key": "console.first", "title": "First", "details": prefix + "AAAA"},
+            alias="console",
+            title="[console] First",
+        )
+        second = tur.request_identity(
+            {"key": "console.second", "title": "Second", "details": prefix + "BBBB"},
+            alias="console",
+            title="[console] Second",
+        )
+        self.assertNotEqual(first.details_sha256, second.details_sha256)
+        self.assertNotEqual(
+            tur.fingerprint(prefix + "AAAA"),
+            tur.fingerprint(prefix + "BBBB"),
+        )
+        record = tur.RequestRecord(
+            repo="o/core",
+            issue=1,
+            parent=0,
+            identity=first,
+            state="open",
+            completed=False,
+            legacy=False,
+            source={},
+        )
+        self.assertIsNone(tur.find_duplicate_request(second, [record]))
+        # The semantic fingerprint still bounds its own excerpts.
+        semantic = _semantic_fp("huge", prefix + "AAAA")
+        self.assertLessEqual(len(semantic.tokens), tur.MAX_TOKENS)
 
     def test_real_64_vs_236_legacy_titles_match(self) -> None:
         issue_64 = legacy_issue(
@@ -2106,6 +2143,515 @@ class WorkflowContractTest(unittest.TestCase):
             if pattern.search(path.read_text(encoding="utf-8"))
         ]
         self.assertEqual(offenders, [])
+
+
+# ---------------------------------------------------------------------------
+# Semantic ledger, phase 0 (U1-U23)
+# ---------------------------------------------------------------------------
+
+
+def _semantic_fp(
+    title: str = "",
+    details: str = "",
+    body: str = "",
+    alias: str = "",
+    parent: int | None = None,
+) -> tur.Fingerprint:
+    value = tur.fingerprint(title, details, body, alias, parent)
+    assert isinstance(value, tur.Fingerprint), value
+    return value
+
+
+def _semantic_witness(
+    number: int,
+    title: str = "",
+    details: str = "",
+    body: str = "",
+    alias: str = "",
+    closure: str = "open",
+) -> tur.SemanticWitness:
+    return tur.SemanticWitness(
+        _semantic_fp(title, details, body, alias),
+        closure=closure,
+        number=number,
+    )
+
+
+class SemanticLedgerPhase0Test(unittest.TestCase):
+    """U1-U21: pure semantic matcher from the phase-0 specification."""
+
+    def test_u01_normalize_text_ru_en(self) -> None:
+        self.assertEqual(tur.normalize_text("Ёлка, ПРИВЕТ!"), "елка привет")
+        self.assertEqual(tur.normalize_text("Hello   WORLD"), "hello world")
+        self.assertEqual(tur.normalize_text("Тест-Юзер: v2.0"), "тест юзер v2 0")
+        self.assertEqual(tur.normalize_text(None), "")
+
+    def test_u02_content_tokens(self) -> None:
+        tokens = tur.content_tokens("Нужно добавить кнопку и кнопку в консоль")
+        self.assertEqual(len(tokens), len(set(tokens)))
+        self.assertIn("кнопку", tokens)
+        self.assertNotIn("и", tokens)
+        self.assertEqual(tur.content_tokens("the the and"), ())
+        self.assertEqual(tur.content_tokens("x"), ())
+
+    def test_u03_extract_areas_ru_en(self) -> None:
+        self.assertEqual(
+            tur.extract_areas("консоль"),
+            tur.extract_areas("console dashboard"),
+        )
+        self.assertEqual(("keys",), tur.extract_areas("ключи"))
+        self.assertIn("tests", tur.extract_areas("тесты"))
+        self.assertIn("tests", tur.extract_areas("pytest coverage"))
+        self.assertEqual((), tur.extract_areas("совершенно нейтральный текст"))
+
+    def test_u04_extract_files(self) -> None:
+        self.assertEqual(
+            ("scripts/test_user.py",),
+            tur.extract_files("скрипт `scripts/test_user.py`"),
+        )
+        self.assertEqual(
+            ("a.py", "b/c.md"),
+            tur.extract_files("b/c.md and a.py and a.py"),
+        )
+        self.assertEqual((), tur.extract_files("https://example.com/x.py"))
+
+    def test_u05_extract_deps(self) -> None:
+        self.assertEqual(
+            ("playwright", "requests"),
+            tur.extract_deps("pip install playwright; import requests"),
+        )
+        self.assertIn("fastapi", tur.extract_deps("fastapi==0.110.0"))
+        self.assertIn("django", tur.extract_deps("from django.db import models"))
+
+    def test_u06_extract_versions(self) -> None:
+        pairs = dict(tur.extract_versions("python 3.12 и playwright==1.40.0"))
+        self.assertEqual(pairs["python"], "3.12")
+        self.assertEqual(pairs["playwright"], "1.40.0")
+        self.assertIn(("", "2.1"), tur.extract_versions("релиз v2.1"))
+        self.assertEqual(
+            tur.extract_versions("python 3.12"),
+            (("python", "3.12"),),
+        )
+
+    def test_u07_fingerprint_fields(self) -> None:
+        fp = _semantic_fp(
+            "[harness] P3.1: добавить Ledger",
+            "детали",
+            "тело scripts/x.py",
+            "harness",
+            7,
+        )
+        self.assertEqual(fp.title, "добавить ledger")
+        self.assertEqual(fp.project, "harness")
+        self.assertEqual(fp.parent, 7)
+        self.assertIn("ledger", fp.areas)
+        self.assertIn("scripts/x.py", fp.files)
+        self.assertEqual(fp.tokens, tuple(dict.fromkeys(fp.tokens)))
+        legacy = tur.fingerprint("same")
+        self.assertTrue(isinstance(legacy, str) and legacy.startswith("sha256:"))
+
+    def test_u08_veto_different_project(self) -> None:
+        candidate = _semantic_fp("add ledger", "одинаковый текст", alias="harness-work")
+        witness = _semantic_witness(1, "add ledger", "одинаковый текст", alias="fain")
+        self.assertEqual(tur.score(candidate, witness).veto, "project")
+        same = _semantic_witness(2, "add ledger", "одинаковый текст", alias="harness-work")
+        self.assertEqual(tur.score(candidate, same).veto, "")
+
+    def test_u09_veto_disjoint_areas_files_deps(self) -> None:
+        self.assertEqual(
+            tur.score(
+                _semantic_fp("request", "console fix"),
+                _semantic_witness(1, "request", "deploy fix"),
+            ).veto,
+            "areas",
+        )
+        self.assertEqual(
+            tur.score(
+                _semantic_fp("x", "scripts/a.py"),
+                _semantic_witness(2, "x", "scripts/b.py"),
+            ).veto,
+            "files",
+        )
+        self.assertEqual(
+            tur.score(
+                _semantic_fp("x", "import requests"),
+                _semantic_witness(3, "x", "import playwright"),
+            ).veto,
+            "deps",
+        )
+        self.assertEqual(
+            tur.score(
+                _semantic_fp("x", "console"),
+                _semantic_witness(4, "x", "console dashboard"),
+            ).veto,
+            "",
+        )
+
+    def test_u10_veto_newer_candidate_version(self) -> None:
+        witness = _semantic_witness(1, "bug", "python 3.12")
+        self.assertEqual(tur.score(_semantic_fp("bug", "python 3.13"), witness).veto, "version")
+        self.assertEqual(tur.score(_semantic_fp("bug", "python 3.11"), witness).veto, "")
+        self.assertEqual(tur.score(_semantic_fp("bug", "python 3.12"), witness).veto, "")
+
+    def test_version_similarity_groups_versions_by_component_name(self) -> None:
+        # A flat name -> version dict keeps only the last version, so the
+        # 3.11 mention disappears and this pair would wrongly score 1.0.
+        match = tur.score(
+            _semantic_fp("bug", "py 3.12 py 3.11"),
+            _semantic_witness(1, "bug", "py 3.12"),
+        )
+        self.assertEqual(dict(match.components).get("versions"), 0.0)
+        different = tur.score(
+            _semantic_fp("bug", "py 3.12"),
+            _semantic_witness(2, "bug", "py 3.11"),
+        )
+        self.assertEqual(dict(different.components).get("versions"), 0.0)
+        same = tur.score(
+            _semantic_fp("bug", "py 3.12"),
+            _semantic_witness(3, "bug", "py 3.12"),
+        )
+        self.assertEqual(dict(same.components).get("versions"), 1.0)
+
+    def test_u11_veto_regression_against_completed(self) -> None:
+        candidate = _semantic_fp("снова не работает логин", "регресс")
+        completed = _semantic_witness(5, "не работает логин", "фикс", closure="completed")
+        still_open = _semantic_witness(6, "не работает логин", "фикс", closure="open")
+        self.assertEqual(tur.score(candidate, completed).veto, "regression")
+        self.assertEqual(tur.score(candidate, still_open).veto, "")
+
+    def test_u12_veto_self_and_parent(self) -> None:
+        self_issue = dataclasses.replace(_semantic_fp("ledger fix", "x"), number=10)
+        self.assertEqual(
+            tur.score(self_issue, _semantic_witness(10, "ledger fix", "x")).veto,
+            "self",
+        )
+        child = _semantic_fp("ledger fix", "x", parent=20)
+        self.assertEqual(
+            tur.score(child, _semantic_witness(20, "ledger fix", "x")).veto,
+            "parent",
+        )
+
+    def test_u13_closure_completed(self) -> None:
+        closed = {"state": "closed"}
+        self.assertEqual(
+            tur.classify_closure(
+                {**closed, "labels": [{"name": "Harness:Done"}]}, []
+            ).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure(closed, [{"body": "## Harness: готово"}]).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {**closed, "pull_request": {"merged_at": "2026-01-01"}}, []
+            ).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure(closed, [{"body": "merge ok"}]).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure(closed, [{"body": "PR #4 merged"}]).kind,
+            "completed",
+        )
+
+    def test_u14_closure_not_planned_and_duplicate(self) -> None:
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "state_reason": "not_planned"}).kind,
+            "not_planned",
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "labels": [{"name": "wontfix"}]}
+            ).kind,
+            "not_planned",
+        )
+        duplicate = tur.classify_closure(
+            {"state": "closed"}, [{"body": "Duplicate of #12"}]
+        )
+        self.assertEqual(duplicate.kind, "not_planned")
+        self.assertEqual(duplicate.canonical, 12)
+        self.assertEqual(duplicate, "not_planned")
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed"}, [{"body": "this is not a duplicate"}]
+            ).kind,
+            "unknown",
+        )
+        # completed has priority over not_planned
+        self.assertEqual(
+            tur.classify_closure(
+                {
+                    "state": "closed",
+                    "state_reason": "not_planned",
+                    "labels": ["harness:done"],
+                }
+            ).kind,
+            "completed",
+        )
+
+    def test_labels_given_as_a_string_or_dict_are_not_iterated(self) -> None:
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "labels": "harness:done"}).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "labels": {"name": "Harness:Done"}}
+            ).kind,
+            "completed",
+        )
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "labels": "wontfix"}).kind,
+            "not_planned",
+        )
+
+    def test_u15_closure_weak_completed_unknown_open(self) -> None:
+        self.assertEqual(
+            tur.classify_closure({"state": "closed", "state_reason": "completed"}).kind,
+            "weak_completed",
+        )
+        self.assertEqual(
+            tur.classify_closure({"state": "closed"}, [{"body": "готово"}]).kind,
+            "weak_completed",
+        )
+        self.assertEqual(tur.classify_closure({"state": "closed"}).kind, "unknown")
+        self.assertEqual(tur.classify_closure({"state": "open"}).kind, "open")
+        # «Done when» в теле задачи не является слабым признаком завершения.
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "body": "## Done when\n\n- [ ] всё готово"}
+            ).kind,
+            "unknown",
+        )
+        self.assertEqual(
+            tur.classify_closure(
+                {"state": "closed", "state_reason": "completed"},
+                [{"body": "не исправлено"}],
+            ).kind,
+            "unknown",
+        )
+
+    def test_u16_closure_comment_error_degrades(self) -> None:
+        class Boom:
+            def __str__(self) -> str:
+                raise RuntimeError("boom")
+
+        self.assertEqual(tur.classify_closure({"state": "closed"}, object()).kind, "unknown")
+        self.assertEqual(tur.classify_closure({"state": "closed"}, 42).kind, "unknown")
+        result = tur.classify_closure(
+            {"state": "closed", "state_reason": "completed"}, [Boom()]
+        )
+        self.assertEqual(result.kind, "weak_completed")
+        self.assertEqual(tur.classify_closure(None, None).kind, "unknown")
+
+    def test_u17_threshold_boundaries(self) -> None:
+        self.assertAlmostEqual(tur.threshold_for("open"), 0.72)
+        self.assertAlmostEqual(tur.threshold_for("completed"), 0.80)
+        self.assertAlmostEqual(tur.threshold_for("not_planned"), 0.78)
+        self.assertAlmostEqual(tur.threshold_for("weak_completed"), 0.86)
+        self.assertAlmostEqual(tur.threshold_for("unknown"), 0.90)
+        self.assertAlmostEqual(tur.threshold_for("bogus"), 0.90)
+        self.assertAlmostEqual(tur.threshold_for("open", 0.2), 0.14)
+
+        candidate = _semantic_fp("совсем другой заголовок")
+        witness = _semantic_witness(1, "add ledger")
+        config = tur.DedupConfig(mode="enforce")
+        with mock.patch.object(tur, "score", return_value=tur.MatchScore(total=0.72)):
+            self.assertEqual(tur.decide(candidate, [witness], config).action, "skip")
+        with mock.patch.object(tur, "score", return_value=tur.MatchScore(total=0.7199)):
+            self.assertEqual(tur.decide(candidate, [witness], config).action, "create")
+
+    def test_u18_weights_renormalization_specificity(self) -> None:
+        with_areas = tur.score(
+            _semantic_fp("console ledger", "dedup"),
+            _semantic_witness(1, "console ledger", "dedup"),
+        )
+        self.assertIn("areas", [name for name, _ in with_areas.weights])
+        self.assertAlmostEqual(sum(w for _, w in with_areas.weights), 1.0, places=3)
+
+        without_areas = tur.score(
+            _semantic_fp("alpha beta gamma", "delta epsilon"),
+            _semantic_witness(2, "alpha beta gamma", "delta epsilon"),
+        )
+        self.assertNotIn("areas", [name for name, _ in without_areas.weights])
+        self.assertAlmostEqual(sum(w for _, w in without_areas.weights), 1.0, places=3)
+        self.assertAlmostEqual(without_areas.total, 1.0)
+
+        generic = tur.score(
+            _semantic_fp("не работает", "ошибка"),
+            _semantic_witness(3, "полностью сломан экспорт отчётов в csv", "длинное описание"),
+        )
+        self.assertLessEqual(generic.total, 0.5)
+        self.assertEqual(generic.note, "specificity")
+        self.assertEqual(
+            tur.score(
+                _semantic_fp("экспорт отчётов"),
+                _semantic_witness(4, "экспорт отчётов", "другое"),
+            ).note,
+            "",
+        )
+
+    def test_u19_margin_and_exact_title(self) -> None:
+        candidate = _semantic_fp("add ledger")
+        completed = _semantic_witness(1, "add ledger", closure="completed")
+        not_planned = _semantic_witness(2, "add ledger", closure="not_planned")
+        config = tur.DedupConfig(mode="enforce")
+
+        scores = {1: 0.90, 2: 0.85}
+        with mock.patch.object(
+            tur, "score", side_effect=lambda c, w: tur.MatchScore(total=scores[w.number])
+        ):
+            ambiguous = tur.decide(candidate, [completed, not_planned], config)
+        self.assertEqual(ambiguous.action, "create")
+        self.assertIn("ambiguous_margin", ambiguous.reasons)
+
+        scores = {1: 0.90, 2: 0.80}
+        with mock.patch.object(
+            tur, "score", side_effect=lambda c, w: tur.MatchScore(total=scores[w.number])
+        ):
+            clear = tur.decide(candidate, [completed, not_planned], config)
+        self.assertEqual(clear.action, "link")
+        self.assertEqual(clear.matched_number, 1)
+
+        exact = _semantic_fp("уникальный заголовок про ledger")
+        same_title = _semantic_witness(
+            7, "уникальный заголовок про ledger", "совсем другие детали",
+            closure="completed",
+        )
+        with mock.patch.object(tur, "score", return_value=tur.MatchScore(total=0.10)):
+            bypass = tur.decide(exact, [same_title], config)
+        self.assertEqual(bypass.action, "link")
+        self.assertIn("exact_title", bypass.reasons)
+
+        with mock.patch.object(
+            tur, "score", return_value=tur.MatchScore(total=0.99, veto="project")
+        ):
+            vetoed = tur.decide(exact, [same_title], config)
+        self.assertEqual(vetoed.action, "create")
+
+    def test_u20_dedup_config_from_env(self) -> None:
+        config = tur.DedupConfig.from_env({})
+        self.assertEqual(
+            (config.mode, config.threshold, config.lookback_days),
+            ("shadow", 0.78, 365),
+        )
+        custom = tur.DedupConfig.from_env(
+            {
+                "HARNESS_TEST_USER_DEDUP": "ENFORCE",
+                "HARNESS_TEST_USER_DEDUP_THRESHOLD": "0,9",
+                "HARNESS_TEST_USER_DEDUP_LOOKBACK_DAYS": "30",
+            }
+        )
+        self.assertEqual(
+            (custom.mode, custom.threshold, custom.lookback_days),
+            ("enforce", 0.9, 30),
+        )
+        with self.assertWarns(RuntimeWarning):
+            bad_mode = tur.DedupConfig.from_env({"HARNESS_TEST_USER_DEDUP": "nope"})
+        self.assertEqual(bad_mode.mode, "shadow")
+        with self.assertWarns(RuntimeWarning):
+            bad_threshold = tur.DedupConfig.from_env(
+                {"HARNESS_TEST_USER_DEDUP_THRESHOLD": "2"}
+            )
+        self.assertEqual(bad_threshold.threshold, 0.78)
+        with self.assertWarns(RuntimeWarning):
+            bad_lookback = tur.DedupConfig.from_env(
+                {"HARNESS_TEST_USER_DEDUP_LOOKBACK_DAYS": "-1"}
+            )
+        self.assertEqual(bad_lookback.lookback_days, 365)
+        off = tur.DedupConfig.from_env({"HARNESS_TEST_USER_DEDUP": "off"})
+        self.assertEqual(off.mode, "off")
+        with self.assertRaises(TypeError):
+            tur.DedupConfig.from_env(None)  # type: ignore[arg-type]
+
+    def test_u21_determinism_no_mutation_and_limits(self) -> None:
+        issue = {
+            "state": "closed",
+            "labels": [{"name": "harness:done"}],
+            "body": "PR #1 merged",
+        }
+        comments = [{"body": "done"}]
+        issue_before = copy.deepcopy(issue)
+        comments_before = copy.deepcopy(comments)
+        self.assertEqual(
+            tur.classify_closure(issue, comments),
+            tur.classify_closure(issue, comments),
+        )
+        self.assertEqual(issue, issue_before)
+        self.assertEqual(comments, comments_before)
+
+        candidate = _semantic_fp("add ledger", "console dedup")
+        witnesses = [
+            _semantic_witness(1, "add ledger", "console dedup", closure="open"),
+            _semantic_witness(2, "add ledger", "console dedup", closure="completed"),
+            _semantic_witness(3, "other", "deploy", closure="unknown"),
+        ]
+        witnesses_before = copy.deepcopy(witnesses)
+        config = tur.DedupConfig(mode="enforce")
+        first = tur.decide(candidate, witnesses, config)
+        second = tur.decide(candidate, list(reversed(witnesses)), config)
+        self.assertEqual(first, second)
+        self.assertEqual(witnesses, witnesses_before)
+
+        huge = "scripts/x.py " + ("очень длинное тело " * 5000)
+        fp_huge = _semantic_fp("huge", huge, huge, "harness", 1)
+        self.assertLessEqual(len(fp_huge.tokens), tur.MAX_TOKENS)
+        self.assertLessEqual(len(fp_huge.files), tur.MAX_FILES)
+        self.assertIn("scripts/x.py", fp_huge.files)
+        self.assertLessEqual(
+            len(tur.normalize_text(huge, limit=tur.MAX_TEXT_CHARS)),
+            tur.MAX_TEXT_CHARS,
+        )
+        # Without an explicit limit the identity contract keeps the full text.
+        self.assertGreater(len(tur.normalize_text(huge)), tur.MAX_TEXT_CHARS)
+
+        log = tur.render_decision_log(candidate, first, limit=3)
+        self.assertEqual(log, tur.render_decision_log(candidate, first, limit=3))
+        self.assertLessEqual(len(log), tur.MAX_LOG_CHARS)
+        self.assertIn("test-user ledger", log)
+
+    def test_u22_dedup_env_contract_is_m1_and_not_mutated(self) -> None:
+        environ = {
+            "HARNESS_TEST_USER_DEDUP": "enforce",
+            "HARNESS_TEST_USER_DEDUP_THRESHOLD": "0.9",
+            "HARNESS_TEST_USER_DEDUP_LOOKBACK_DAYS": "30",
+        }
+        snapshot = dict(environ)
+        config = tur.DedupConfig.from_env(environ)
+        self.assertEqual(
+            (config.mode, config.threshold, config.lookback_days, config.margin),
+            ("enforce", 0.9, 30, tur.MARGIN),
+        )
+        self.assertEqual(environ, snapshot)
+        # The m1 contract reads ``HARNESS_TEST_USER_DEDUP`` for the mode.
+        self.assertEqual(
+            tur.DedupConfig.from_env({"HARNESS_TEST_USER_DEDUP_MODE": "enforce"}).mode,
+            "shadow",
+        )
+
+    def test_u23_render_decision_log_compact_and_private(self) -> None:
+        candidate = _semantic_fp("alpha beta", "very secret details")
+        witnesses = [
+            _semantic_witness(1, "alpha beta", "other"),
+            _semantic_witness(2, "alpha beta", "other", closure="completed"),
+        ]
+        decision = tur.decide(candidate, witnesses)
+        text = tur.render_decision_log(candidate, decision)
+        self.assertEqual(text, tur.render_decision_log(candidate, decision))
+        self.assertIn("test-user ledger", text)
+        self.assertIn(decision.action, text)
+        self.assertNotIn("secret", text)
+        self.assertLessEqual(len(text), tur.MAX_LOG_CHARS)
+        no_alternatives = tur.render_decision_log(candidate, decision, limit=0)
+        self.assertFalse(
+            [line for line in no_alternatives.splitlines() if line.startswith("  #")]
+        )
+        with self.assertRaises(TypeError):
+            tur.render_decision_log("not a fingerprint", decision)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":
