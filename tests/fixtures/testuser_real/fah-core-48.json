@@ -1,0 +1,20 @@
+{
+  "number": 48,
+  "title": "[console] Bootstrap free-autonomy-harness/harness-console: репозиторий к работе",
+  "body": "## Что сделать\nРепозиторий создан автоматически (target: console, template: vite).\nTarget-репозиторий (код, PR, SPEC): free-autonomy-harness/harness-console\nСоздать минимальное Vite-приложение с нуля:\n- `package.json` со скриптами `typecheck`, `test`, `build`;\n- lockfile, закоммиченный вместе с `package.json`;\n- минимальный тест и `README.md`;\n- base path `/harness-console/` (Vite `base`: страница будет доступна по этому пути).\n\nВажно: `.github/workflows/**` не создавать — guard это запрещает; deploy-workflow доставит доверенный `core / scaffold` после первого зелёного PR.\n\n## Done when\n- [ ] `npm ci`, `npm run typecheck`, `npm test`, `npm run build` проходят без ошибок\n- [ ] Production HTML в `dist` не ссылается на `/src/main.tsx`, пути ассетов учитывают base path `/harness-console/`\n- [ ] В `package.json` есть devDependency `@playwright/test` и lockfile закоммичен — иначе внешний профиль node-app падает (fail-closed)\n\nLive URL после scaffold: https://free-autonomy-harness.github.io/harness-console/\n\n\n## Дополнение владельца (2026-12-09, обязательно)\n\n- Вход в консоль через GitHub (OAuth): логин по GitHub-аккаунту, личная\n  хроника и права — по юзеру. Без паролей.\n- Из карточки ишью в консоли — кнопка «Создать репозиторий»: выбор target\n  и ввод названия репо прямо там (создание через тот же механизм, что\n  `core / repo-new`), после создания репо сразу появляется в консоли.\n\n<!-- harness-summary v1 -->\n## Harness: текущее состояние\n- Продолжение: **2**\n- Завершено: **да ✅**\n- Сабагентов за итерацию: **2**\n- Следующий шаг: Bootstrap-область Done-when закрыта. Следующие итерации (вне Done-when этого патча, требуют доверенного бэкенда, не заглушать): 1) вход через GitHub OAuth с личной хроникой и правами по юзеру; 2) кнопка «Создать репозиторий» из карточки ишью (выбор target + название репо) через механизм core / repo-\n- План: package.json со скриптами typecheck/test/test:coverage/build и devDeps vite type | package-lock.json сгенерирован npm install и лежит в корне рядом с package.json | vite.config.ts с base /harness-console/ и tsconfig.json strict | index.html + src/main.tsx + src/App.tsx + src/config.ts минимальное React-прилож | src/config.test.ts минимальный vitest-тест base path | .gitignore node_modules/ dist/ coverage/ | README.md дополнен разделом разработки без изменения существующего текста\n<!-- /harness-summary -->\n",
+  "state": "open",
+  "state_reason": "reopened",
+  "labels": [
+    {
+      "name": "allow-deps"
+    },
+    {
+      "name": "target:console"
+    },
+    {
+      "name": "harness:project"
+    }
+  ],
+  "created_at": "2026-12-09T09:32:19Z",
+  "html_url": "https://github.com/free-autonomy-harness/fah-core/issues/48"
+}
