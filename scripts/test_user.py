@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from test_user_requests import (
     LedgerView,
     RequestIdentity,
     append_created_request,
+    normalize_text,
     queued_duplicate_reason,
     reconcile_request_ledger,
     request_identity,
@@ -477,21 +479,157 @@ def finding_dispositions(
     *,
     rename_pairs: Iterable[Any] = (),
 ) -> list[dict[str, Any]]:
-    """Дисклеймеры фактов по broken/missing: только непустые, ничего не удаляя."""
+    """Дисклеймеры фактов по broken/missing: только непустые, ничего не удаляя.
+
+    ``source`` — какой проверкой получен дисклеймер (``live_url`` — §2.2,
+    ``repo`` — §2.4); он нужен аннотированию для точного бейджа/причины
+    (``[unverified: URL unreachable]`` vs ``[unverified: repo …]``).
+    """
     out: list[dict[str, Any]] = []
     for kind in ("broken", "missing"):
         for text in verdict.get(kind) or []:
             value = str(text)
-            disposition = live_url_finding_disposition(
+            url_disposition = live_url_finding_disposition(
                 value, facts, rename_pairs=rename_pairs
-            ) or repo_finding_disposition(
+            )
+            if url_disposition:
+                out.append(
+                    {
+                        "kind": kind,
+                        "text": value,
+                        "disposition": url_disposition,
+                        "source": "live_url",
+                    }
+                )
+                continue
+            repo_disposition = repo_finding_disposition(
                 value, (facts or {}).get("repo_exists")  # type: ignore[arg-type]
             )
-            if disposition:
+            if repo_disposition:
                 out.append(
-                    {"kind": kind, "text": value, "disposition": disposition}
+                    {
+                        "kind": kind,
+                        "text": value,
+                        "disposition": repo_disposition,
+                        "source": "repo",
+                    }
                 )
     return out
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Элемент аннотированного списка находок (TESTUSER_ACCURACY §1.2).
+
+    Единственный источник счётчиков (§2.6): фильтр не удаляет элементы, он
+    только проставляет ``status``/``reason``/``witness``/``badge``; человек
+    видит каждую находку (§2.5).
+    """
+
+    id: str        # стабильный: "broken-1", "missing-2", "task-1" (порядок исходного списка)
+    kind: str      # "broken" | "missing" | "task"
+    text: str      # исходный текст находки (как в вердикте LLM)
+    status: str    # см. TESTUSER_ACCURACY §1.2 / спека T37 §2.2
+    reason: str = ""
+    witness: str = ""   # "owner/repo#N" (только task)
+    badge: str = ""     # что рисуется в комментарии
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "text": self.text,
+            "status": self.status,
+            "reason": self.reason,
+            "witness": self.witness,
+            "badge": self.badge,
+        }
+
+
+def badge_for(status: str, reason: str = "", witness: str = "") -> str:
+    """Бейдж находки для человеческого комментария (словарь §2.5 дословно).
+
+    ``[would create]``/``[create blocked]`` — с пробелом, как в спеке (U2:
+    расхождение рендера с артефактным ``status`` недопустимо).
+    ``related_to_existing_repo`` — бейдж, а не статус (§2.4): статус остаётся
+    ``confirmed``, причина различает их.
+    """
+    if status == "confirmed":
+        if reason == "related_to_existing_repo":
+            return "[related to existing repo]"
+        return "[confirmed]"
+    if status == "unverified":
+        return f"[unverified: {reason}]" if reason else "[unverified]"
+    if status == "contradicted":
+        if reason == "existing repo":
+            return "[contradicted: existing repo]"
+        return "[contradicted by live 200]"
+    if status == "historical_url":
+        return "[historical URL]"
+    if status == "dropped":
+        return f"[dropped: {reason}]" if reason else "[dropped]"
+    if status == "duplicate":
+        number = witness.rsplit("#", 1)[-1] if "#" in witness else ""
+        return f"[duplicate of #{number}]" if number else "[duplicate]"
+    if status == "duplicate_repeat":
+        # Точный повтор показанной находки (§2.5): остаётся в списке с бейджем,
+        # ни в одном счётчике не считается.
+        return "[duplicate repeat]"
+    if status in ("created", "would_create"):
+        if reason == "harness:retry":
+            return "[retry]"
+        return "[created]" if status == "created" else "[would create]"
+    if status == "create_blocked":
+        return "[create blocked]"
+    return ""
+
+
+def _coerce_finding(item: Finding | Mapping[str, Any]) -> Finding:
+    """Finding как есть; mapping (артефактная форма) → Finding с бейджем."""
+    if isinstance(item, Finding):
+        return item
+    status = str(item.get("status") or "")
+    reason = str(item.get("reason") or "")
+    witness = str(item.get("witness") or "")
+    badge = str(item.get("badge") or "") or badge_for(status, reason, witness)
+    return Finding(
+        id=str(item.get("id") or ""),
+        kind=str(item.get("kind") or ""),
+        text=str(item.get("text") or ""),
+        status=status,
+        reason=reason,
+        witness=witness,
+        badge=badge,
+    )
+
+
+def finding_counts(
+    findings: Iterable[Finding | Mapping[str, Any]],
+) -> dict[str, int]:
+    """Единственная функция счётчиков (§2.6): все числа выводятся из статусов.
+
+    ``open_duplicate`` не является подавлением и сюда не попадает вообще:
+    это не статус находки-кандидата (§2.3 правило 5).
+    """
+    items = [_coerce_finding(item) for item in findings]
+    return {
+        "mismatches": sum(
+            1
+            for item in items
+            if item.status == "confirmed" and item.kind in ("broken", "missing")
+        ),
+        "tasks_created": sum(1 for item in items if item.status == "created"),
+        "would_create": sum(1 for item in items if item.status == "would_create"),
+        "duplicates_suppressed": sum(
+            1 for item in items if item.status == "duplicate"
+        ),
+        "dropped": sum(
+            1
+            for item in items
+            if item.status in ("contradicted", "historical_url", "dropped")
+        ),
+        "unverified": sum(1 for item in items if item.status == "unverified"),
+    }
 
 
 def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
@@ -801,8 +939,27 @@ def parse_verdict(raw: str) -> dict[str, Any]:
 VERDICT_COMMENT_MARKER = "<!-- harness-test-user v1 -->"
 
 
-def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path]) -> str:
-    """Комментарий в ишью: вердикт глазами пользователя + находки."""
+def render_comment(
+    verdict: dict[str, Any],
+    *,
+    live_url: str,
+    shots: list[Path],
+    findings: Iterable[Finding] | None = None,
+    counts: Mapping[str, int] | None = None,
+    retries: Iterable[str] = (),
+    duplicates: Iterable[Mapping[str, Any]] = (),
+) -> str:
+    """Комментарий в ишью: вердикт глазами пользователя + находки.
+
+    Аннотированный режим (``findings`` передан, даже пустым): печатаются
+    ВСЕ находки — без обрезки ``[:12]`` (§2.5), каждая с бейджем; task-блоки
+    с witness-ссылкой; подавление видно построчно (§2.3-visibility); блок
+    ``### Сводка прогона`` со счётчиками (§4.5). Счётчики — из
+    ``finding_counts`` (единственный источник, §2.6).
+
+    Совместимый режим (``findings`` не передан) — прежние секции из
+    вердикта, тоже без обрезки.
+    """
     head = {
         "done": "✅ Тестовый пользователь: результат соответствует изначальному ишью",
         "continue": "⚠️ Тестовый пользователь: у изначального ишью остались пробелы",
@@ -818,19 +975,91 @@ def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path])
         )
     lines.append(f"- Проверено на живом URL: {live_url}")
     lines.append(f"- Скриншотов проанализировано: {len(shots)}")
-    for key, title in (("good", "Работает хорошо"), ("broken", "Сломано/раздражает"),
-                       ("missing", "Не хватает относительно ишью")):
-        items = verdict.get(key) or []
-        if items:
-            lines += [f"", f"### {title}"] + [f"- {item}" for item in items[:12]]
-    tasks = verdict.get("tasks") or []
-    if tasks:
-        lines += ["", "### Предложения задач"]
-        for task in tasks[:12]:
-            priority = str(task.get("priority") or "medium")
-            lines.append(
-                f"- **{task['title']}** ({priority}): {str(task.get('details') or '').strip()[:400]}"
-            )
+    if findings is None:
+        for key, title in (("good", "Работает хорошо"), ("broken", "Сломано/раздражает"),
+                           ("missing", "Не хватает относительно ишью")):
+            items = verdict.get(key) or []
+            if items:
+                lines += [f"", f"### {title}"] + [f"- {item}" for item in items]
+        tasks = verdict.get("tasks") or []
+        if tasks:
+            lines += ["", "### Предложения задач"]
+            for task in tasks:
+                priority = str(task.get("priority") or "medium")
+                lines.append(
+                    f"- **{task['title']}** ({priority}): {str(task.get('details') or '').strip()[:400]}"
+                )
+    else:
+        findings_list = [_coerce_finding(item) for item in findings]
+        if counts is None:
+            counts = finding_counts(findings_list)
+        good = verdict.get("good") or []
+        if good:
+            lines += ["", "### Работает хорошо"] + [f"- {item}" for item in good]
+        for kind, title in (("broken", "Сломано/раздражает"),
+                            ("missing", "Не хватает относительно ишью")):
+            items = [item for item in findings_list if item.kind == kind]
+            if items:
+                lines += ["", f"### {title}"]
+                lines += [
+                    f"- {item.text} {item.badge}".rstrip() for item in items
+                ]
+        task_findings = [item for item in findings_list if item.kind == "task"]
+        raw_tasks = list(verdict.get("tasks") or [])
+        if task_findings:
+            lines += ["", "### Предложения задач"]
+            duplicate_data = {
+                str(item.get("duplicate_of") or ""): item for item in duplicates
+            }
+            for position, finding in enumerate(task_findings):
+                task = raw_tasks[position] if position < len(raw_tasks) else {}
+                priority = str(task.get("priority") or "medium")
+                details = str(task.get("details") or "").strip()[:400]
+                line = f"- **{finding.text}** ({priority}): {details}"
+                if finding.badge:
+                    line += f" {finding.badge}"
+                if finding.status == "duplicate" and finding.witness:
+                    line += f" → {finding.witness}"
+                lines.append(line)
+                if finding.status == "duplicate" and finding.witness:
+                    data = duplicate_data.get(finding.witness)
+                    if data:
+                        lines.append(
+                            f"- Подавлено как дубль: **{finding.text}** → "
+                            f"{finding.witness} (state={data.get('state') or ''}, "
+                            f"state_reason={data.get('state_reason') or ''}, "
+                            f"completed={str(bool(data.get('completed'))).lower()}, "
+                            f"retry={str(bool(data.get('retry'))).lower()}, "
+                            f"{data.get('url') or ''})"
+                        )
+                    else:
+                        lines.append(
+                            f"- Подавлено как дубль: **{finding.text}** → "
+                            f"{finding.witness}"
+                        )
+        lines += ["", "### Сводка прогона"]
+        lines += [
+            f"- Расхождений: {int(counts.get('mismatches', 0))}",  # type: ignore[union-attr]
+            f"- Новых задач: {int(counts.get('tasks_created', 0))}",  # type: ignore[union-attr]
+            f"- Подавлено дублей: {int(counts.get('duplicates_suppressed', 0))}",  # type: ignore[union-attr]
+            f"- Отброшено: {int(counts.get('dropped', 0))}",  # type: ignore[union-attr]
+            f"- Не проверено: {int(counts.get('unverified', 0))}",  # type: ignore[union-attr]
+        ]
+        suppressed_refs: list[str] = []
+        for finding in task_findings:
+            if (
+                finding.status == "duplicate"
+                and finding.witness
+                and finding.witness not in suppressed_refs
+            ):
+                suppressed_refs.append(finding.witness)
+        if suppressed_refs:
+            lines.append(f"- Подавлено: {', '.join(suppressed_refs)}")
+        # Retry — только closed+harness:retry (§2.3): open+label и reopened
+        # отражаются как retry=true в witness-данных, но не как событие.
+        for ref in retries:
+            lines.append(f"- Retry: {ref} (harness:retry)")
+        lines.append(f"- URL: {live_url}")
     lines += [
         "",
         VERDICT_COMMENT_MARKER,
@@ -895,6 +1124,8 @@ def render_diary_note(
     issue: int,
     queued_count: int,
     date_iso: str,
+    counts: Mapping[str, int] | None = None,
+    retries: Iterable[str] = (),
 ) -> str:
     """Короткая сводка вердикта для дневника (A3).
 
@@ -903,18 +1134,32 @@ def render_diary_note(
     произошло с живыми проектами, не открывая каждый ишью.
 
     Формат — список `- Ключ: значение`: ключи фиксированы, чтобы дайджест
-    мог их разобрать (`parse_test_user_fields`).
+    мог их разобрать (`parse_test_user_fields`). Подписи «Расхождений» и
+    «Новых задач» не переименовываются (§2.6); новые строки добавляются
+    после «Новых задач» (§4.4): «Подавлено дублей / Отброшено / Не
+    проверено». «Расхождений» = только confirmed-находки (§2.6), «Новых
+    задач» = только успешные POST. Retry-строки — только для closed +
+    ``harness:retry`` (§2.3); open+label и reopened в ``retries[]`` не
+    попадают и здесь не печатаются.
     """
     token = str(verdict.get("verdict") or "")
-    broken = len(verdict.get("broken") or []) + len(verdict.get("missing") or [])
+    counters = counts or {}
+    raw_mismatches = len(verdict.get("broken") or []) + len(verdict.get("missing") or [])
     lines = [
         DIARY_MARKER,
         "",
         f"- Проект: {alias or '—'}",
         f"- Вердикт: {VERDICT_LABELS.get(token, token or '—')}",
         f"- Дата: {date_iso}",
-        f"- Расхождений: {broken}",
-        f"- Новых задач: {queued_count}",
+        f"- Расхождений: {int(counters.get('mismatches', raw_mismatches))}",
+        f"- Новых задач: {int(counters.get('tasks_created', queued_count))}",
+        f"- Подавлено дублей: {int(counters.get('duplicates_suppressed', 0))}",
+        f"- Отброшено: {int(counters.get('dropped', 0))}",
+        f"- Не проверено: {int(counters.get('unverified', 0))}",
+    ]
+    for ref in retries:
+        lines.append(f"- Retry: {ref} (harness:retry)")
+    lines += [
         f"- Живой URL: {live_url}",
         f"- Ишью: https://github.com/{issue_repo}/issues/{issue}",
     ]
@@ -1154,14 +1399,299 @@ def create_spec_pr(
     }
 
 
+def queued_task_title(task: Mapping[str, Any], *, alias: str = "") -> str:
+    """Заголовок задачи: проект в префиксе, иначе dispatch не знает target.
+
+    Единая формула для annotate_findings и построения queued[] — identity
+    кандидата вычисляется из того же (обрезанного) заголовка, что уходит
+    в POST.
+    """
+    prefix = f"[{alias}]" if alias else "[test-user]"
+    return f"{prefix} {str(task.get('title') or '')[:120]}"
+
+
+def queued_task_labels(alias: str = "") -> list[str]:
+    """Лейблы создаваемой задачи: очередь + target проекта."""
+    labels = ["harness:backlog"]
+    if alias:
+        labels.append(f"target:{alias}")
+    return labels
+
+
 def pick_queued_tasks(verdict: dict[str, Any]) -> list[dict[str, Any]]:
-    """Кап автономии: за прогон в очередь уходит максимум MAX_TASKS_PER_RUN."""
+    """Сырой список tasks по приоритету, БЕЗ обрезки (T37 §2.6).
+
+    Кап автономии переехал в :func:`annotate_findings`: MAX_TASKS_PER_RUN
+    применяется ТОЛЬКО после дедупа к кандидатам, реально претендующим
+    на создание, иначе дубли съедают кап и следующая задача теряется.
+    """
     priority_order = {"high": 0, "medium": 1, "low": 2}
-    tasks = sorted(
+    return sorted(
         verdict.get("tasks") or [],
         key=lambda t: priority_order.get(str(t.get("priority") or "medium"), 1),
     )
-    return tasks[: max(0, min(MAX_TASKS_PER_RUN, len(tasks)))]
+
+
+def annotate_findings(
+    verdict: Mapping[str, Any],
+    ledger_view: LedgerView | None,
+    *,
+    dry_run: bool,
+    dispositions: Iterable[Mapping[str, Any]] = (),
+    alias: str = "",
+    create_issue_cb: Any = None,
+    results_by_index: dict[int, DuplicateResult] | None = None,
+) -> list[Finding]:
+    """Аннотированный список всех находок вердикта (T37 §2.3, порядок фаз).
+
+    1. broken/missing в исходном порядке: статус из ``finding_dispositions``
+       (переиспользование, не дублирование) или ``confirmed``; точные повторы
+       (нормализованный текст в пределах kind) — первый сохраняет статус,
+       остальные ``duplicate_repeat``.
+    2. tasks — ВСЕ сырые (обрезки cap здесь больше нет): точные повторы
+       (та же подпись key/title/details) после первого — ``duplicate_repeat``;
+       остальные ``select_witness`` → ``duplicate`` (witness из primary) /
+       кандидат.
+    3. Cap ПОСЛЕ дедупа к кандидатам: создание идёт по приоритету
+       high→medium→low, затем стабильный исходный порядок; слот капа
+       занимает только реально создаваемая задача; в пределах cap:
+       POST → ``created`` | dry-run → ``would_create``; сверх cap —
+       ``create_blocked`` (``task cap reached``); reconcile-ошибка
+       (``ledger_view is None``) — ``create_blocked`` без POST для всех
+       tasks; живой прогон без колбэка — ``create_blocked``
+       (``create unavailable``). Точный повтор уже созданной в этом
+       прогоне задачи вторым POST не уходит: живой колбэк ведёт
+       comparable (→ ``duplicate``), иначе — ``duplicate_repeat``.
+
+    ``create_issue_cb(index, task, identity, title, labels)`` вызывается
+    только в живом прогоне для задач в пределах cap (POST + связка с
+    родителем); в dry-run ни одна запись не выполняется и колбэк не
+    вызывается. ``results_by_index`` — out-параметр: подавления кандидатов
+    (``DuplicateResult``) по индексу сырой задачи, чтобы dedup-артефакт и
+    queued[] строились из того же решения, что и статусы находок.
+
+    Ни один элемент не удаляется; broken/missing никогда не получают
+    статус ``duplicate`` (только ``duplicate_repeat`` для точных повторов).
+    """
+    findings: list[Finding] = []
+
+    # --- Фаза 1: broken/missing в исходном порядке -------------------------
+    disposition_queues: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for item in dispositions:
+        key = (str(item.get("kind") or ""), str(item.get("text") or ""))
+        disposition_queues.setdefault(key, []).append(item)
+
+    seen_normalized: set[tuple[str, str]] = set()
+    for kind in ("broken", "missing"):
+        for position, text in enumerate(verdict.get(kind) or []):
+            value = str(text)
+            queue = disposition_queues.get((kind, value))
+            matched = queue.pop(0) if queue else None
+            source = str((matched or {}).get("source") or "")
+            disposition = str((matched or {}).get("disposition") or "")
+            status = "confirmed"
+            reason = ""
+            if disposition == "unverified":
+                status = "unverified"
+                reason = (
+                    "URL unreachable" if source == "live_url"
+                    else "repo existence unknown"
+                )
+            elif disposition == "contradicted":
+                status = "contradicted"
+                reason = "live 200" if source == "live_url" else "existing repo"
+            elif disposition == "historical_url":
+                status = "historical_url"
+            elif disposition == "related_to_existing_repo":
+                # Бейдж, а не статус (§2.4): находка остаётся видимой.
+                reason = "related_to_existing_repo"
+            normalized = (kind, normalize_text(value))
+            if normalized in seen_normalized:
+                # Точный повтор: первый сохраняет статус, остальные —
+                # duplicate_repeat (§2.5); ни в одном счётчике не считается.
+                status = "duplicate_repeat"
+                reason = ""
+            else:
+                seen_normalized.add(normalized)
+            findings.append(
+                Finding(
+                    id=f"{kind}-{position + 1}",
+                    kind=kind,
+                    text=value,
+                    status=status,
+                    reason=reason,
+                    badge=badge_for(status, reason),
+                )
+            )
+
+    # --- Фаза 2/3: tasks — повторы, дедуп, затем cap к кандидатам ---------
+    raw_tasks = list(verdict.get("tasks") or [])
+    task_findings: list[Finding | None] = [None] * len(raw_tasks)
+    candidates: list[tuple[int, dict[str, Any], RequestIdentity, str, list[str]]] = []
+    # Подписи задач в исходном порядке: точный повтор (§2.5) сохраняет первый
+    # статус, а сам получает duplicate_repeat и не занимает слот капа.
+    # Подпись — по СЫРЫМ полям задачи (явный key, нормализованные
+    # title/details), не по RequestIdentity: у identity без details
+    # details_sha256 = fingerprint("None"), и предикат _match_kind склеил бы
+    # разные задачи без деталей.
+    seen_task_signatures: list[tuple[str, str, str]] = []
+
+    def _signature(task: Mapping[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(task.get("key") or ""),
+            normalize_text(str(task.get("title") or "")),
+            normalize_text(str(task.get("details") or "")),
+        )
+
+    def _same_signature(
+        a: tuple[str, str, str], b: tuple[str, str, str]
+    ) -> bool:
+        return any(x and x == y for x, y in zip(a, b))
+
+    for index, task in enumerate(raw_tasks):
+        text = str(task.get("title") or "")
+        finding_id = f"task-{index + 1}"
+        signature = _signature(task)
+        if any(_same_signature(signature, seen) for seen in seen_task_signatures):
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="duplicate_repeat",
+                badge=badge_for("duplicate_repeat"),
+            )
+            continue
+        seen_task_signatures.append(signature)
+        if ledger_view is None:
+            # Reconcile-ошибка: create запрещён (fail-closed), без POST (§2.7).
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="create_blocked",
+                reason="reconcile failed",
+                badge=badge_for("create_blocked"),
+            )
+            continue
+        title = queued_task_title(task, alias=alias)
+        labels = queued_task_labels(alias)
+        identity = request_identity(task, alias=alias, title=title)
+        witness = select_witness(identity, ledger_view.comparable)
+        if witness is not None:
+            if results_by_index is not None:
+                results_by_index[index] = DuplicateResult.from_witness(
+                    witness, key=identity.key
+                )
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="duplicate",
+                reason=witness.reason,
+                witness=witness.primary.ref,
+                badge=badge_for("duplicate", witness=witness.primary.ref),
+            )
+            continue
+        candidates.append((index, task, identity, title, labels))
+
+    # Cap после дедупа (§2.6): кандидаты идут по приоритету (high→medium→low,
+    # затем стабильный исходный порядок — как раньше сортировал
+    # pick_queued_tasks), слоты капа занимают только реально создаваемые.
+    # Точные повторы уже отсеяны выше (duplicate_repeat), поэтому второй POST
+    # за один прогон не уходит даже там, где колбэк не ведёт comparable
+    # (фейки/dry-run). Перед созданием кандидат перепроверяется живым
+    # witness'ом: колбэк добавляет созданную задачу в ledger_view.comparable,
+    # и совпадение по key/title/details не должно уйти вторым POST.
+    priority_order = {"high": 0, "medium": 1, "low": 2}
+    ranked = sorted(
+        candidates,
+        key=lambda item: (
+            priority_order.get(str(item[1].get("priority") or "medium"), 1),
+            item[0],
+        ),
+    )
+    cap = max(0, int(MAX_TASKS_PER_RUN))
+    slots_used = 0
+
+    for index, task, identity, title, labels in ranked:
+        text = str(task.get("title") or "")
+        finding_id = f"task-{index + 1}"
+        late_witness = (
+            select_witness(identity, ledger_view.comparable)
+            if ledger_view is not None
+            else None
+        )
+        if late_witness is not None:
+            if results_by_index is not None:
+                results_by_index[index] = DuplicateResult.from_witness(
+                    late_witness, key=identity.key
+                )
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="duplicate",
+                reason=late_witness.reason,
+                witness=late_witness.primary.ref,
+                badge=badge_for("duplicate", witness=late_witness.primary.ref),
+            )
+            continue
+        if slots_used >= cap:
+            # Overflow не теряется молча (§2.6): элемент остаётся в списке.
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="create_blocked",
+                reason="task cap reached",
+                badge=badge_for("create_blocked"),
+            )
+            continue
+        if dry_run:
+            status = "would_create"
+        elif create_issue_cb is None:
+            # Fail-closed (§0 п.4): без колбэка POST не выполнялся —
+            # «created» врать нельзя, прогон не падаем.
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="create_blocked",
+                reason="create unavailable",
+                badge=badge_for("create_blocked"),
+            )
+            continue
+        else:
+            create_issue_cb(index, task, identity, title, labels)
+            status = "created"
+        slots_used += 1
+        # Closed+harness:retry — не witness (запись создаётся заново), но
+        # повтор помечается бейджем [retry] со ссылкой на retry-запись.
+        reason = ""
+        witness_ref = ""
+        retry_match = next(
+            (
+                record
+                for record in (ledger_view.retries if ledger_view is not None else [])
+                if record.identity.key == identity.key
+            ),
+            None,
+        )
+        if retry_match is not None:
+            reason = "harness:retry"
+            witness_ref = retry_match.ref
+        task_findings[index] = Finding(
+            id=finding_id,
+            kind="task",
+            text=text,
+            status=status,
+            reason=reason,
+            witness=witness_ref,
+            badge=badge_for(status, reason, witness_ref),
+        )
+
+    findings.extend(item for item in task_findings if item is not None)
+    return findings
 
 
 class GitHub:
@@ -1502,18 +2032,26 @@ def _write_run_artifacts(
     ledger_error: str = "",
     duplicate_results: Iterable[DuplicateResult] = (),
     dry_run: bool = False,
-    findings: Any = None,
-) -> tuple[Path, Path]:
-    """Ledger + dedup artifacts прогона; идемпотентная перезапись.
+    findings: Iterable[Finding] = (),
+    counts: Mapping[str, int] | None = None,
+    run_error: str = "",
+) -> tuple[Path, Path, Path]:
+    """Ledger + dedup + findings artifacts прогона; идемпотентная перезапись.
 
     Вызывается в ``finally`` вокруг LLM-вызова (reconcile уже прошёл, поэтому
     при падении LLM артефакты на месте) и штатно в конце main поверх
     предварительных. При ошибке reconcile ledger пишется в error-форме
     (``reconciled: false``, ``requests: []``) — та же форма, что раньше
-    писалась только в конце. ``findings`` — заглушка S5: аннотированный
-    findings-artifact появится в следующем срезе, сейчас файл не пишется.
+    писалась только в конце.
+
+    Единственный writer всех трёх файлов: ``test-user-findings.json`` —
+    аннотированный список находок (§4.3/§5) с ``counts`` из
+    :func:`finding_counts`; при отсутствующем вердикте (падение LLM в
+    ``finally``) — пустая форма с ``error`` (U3). Тексты находок — те же,
+    что печатает публичный комментарий: новой экспозиции нет (§2.4).
     """
-    _ = findings  # findings-заглушка среза C: отдельной записи пока нет
+    findings_list = [_coerce_finding(item) for item in (findings or ())]
+    error = ledger_error or run_error
     ledger_path = out_dir / "test-user-ledger.json"
     dedup_path = out_dir / "test-user-dedup.json"
     # Ledger — rebuilt artifact, не committed state. При ошибке reconciliation
@@ -1562,7 +2100,35 @@ def _write_run_artifacts(
             f"[test-user] request dedup: cannot write {dedup_path}: {exc}",
             file=sys.stderr,
         )
-    return ledger_path, dedup_path
+
+    findings_path = out_dir / "test-user-findings.json"
+    try:
+        payload: dict[str, Any] = {
+            "version": 1,
+            "repo": parent_repo,
+            "dry_run": bool(dry_run),
+            "reconciled": ledger_view is not None,
+            "error": error,
+            "findings": [item.as_dict() for item in findings_list],
+            "counts": (
+                dict(counts)
+                if counts is not None
+                else finding_counts(findings_list)
+            ),
+        }
+        findings_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = findings_path.with_suffix(findings_path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(findings_path)
+    except OSError as exc:
+        print(
+            f"[test-user] findings artifact: cannot write {findings_path}: {exc}",
+            file=sys.stderr,
+        )
+    return ledger_path, dedup_path, findings_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1711,7 +2277,9 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         # Артефакты пишутся всегда (даже при исключении LLM): reconcile
         # уже прошёл выше, в finally — предварительная запись, штатная
-        # перезапись в конце main идемпотентна.
+        # перезапись в конце main идемпотентна. При падении LLM
+        # findings-артефакт остаётся в пустой форме с error (U3).
+        in_flight = sys.exc_info()[1]
         _write_run_artifacts(
             args.out_dir,
             parent_repo=parent_repo,
@@ -1719,6 +2287,12 @@ def main(argv: list[str] | None = None) -> int:
             ledger_error=ledger_error,
             duplicate_results=duplicate_results,
             dry_run=args.dry_run,
+            findings=(),
+            run_error=(
+                f"{type(in_flight).__name__}: {in_flight}"
+                if in_flight is not None
+                else ""
+            ),
         )
     print(f"[test-user] review model used: {model_used}", file=sys.stderr)
     (args.out_dir / "verdict-raw.txt").write_text(raw, encoding="utf-8")
@@ -1727,11 +2301,204 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    comment = render_comment(verdict, live_url=args.live_url, shots=shots)
-    queued: list[dict[str, Any]] = []
+    # Дисклеймеры фактов (§2.2/§2.4) считаются один раз и переиспользуются
+    # аннотированием; живой URL/repo_exists те же, что и до LLM.
+    dispositions = finding_dispositions(verdict, run_facts, rename_pairs=rename_pairs)
+    results_by_index: dict[int, DuplicateResult] = {}
+    created_results: dict[int, dict[str, Any]] = {}
     spec_result: dict[str, Any] | None = None
-    # Reconcile, ledger_view/ledger_error и open-duplicate результаты уже
-    # готовы выше (до LLM, §2.7); duplicate_results здесь только пополняется.
+
+    def create_task_issue(
+        index: int,
+        task: dict[str, Any],
+        identity: RequestIdentity,
+        title: str,
+        labels: list[str],
+    ) -> dict[str, Any]:
+        """Доверенная запись задачи: POST → ledger → саб-ишью → родитель.
+
+        Сначала GitHub, только потом локальный ledger: POST не должен
+        опережать durable source of truth. A4: открытая задача становится
+        саб-ишью родителя; родитель живёт, пока есть открытые дети.
+        """
+        created = core.create_issue(
+            parent_repo,
+            title,
+            body=task_body(
+                task,
+                parent_issue=args.issue,
+                parent_repo=parent_repo,
+                identity=identity,
+            ),
+            labels=labels,
+        )
+        append_created_request(
+            ledger_view,
+            created,
+            identity,
+            parent_issue=args.issue,
+        )
+        # A4: линкуется внутренний числовой id issue (поле "id"), а не его
+        # номер; любой resolved duplicate остаётся immutable witness — сюда
+        # попадают только что созданные open-задачи.
+        child_id = created.get("id")
+        linked = False
+        if child_id:
+            linked = core.add_sub_issue(
+                parent_repo, args.issue, child_id
+            ) is not None
+        reopened = False
+        if linked:
+            reopened = reopen_parent_for_child(core, parent_repo, args.issue)
+        print(
+            f"[test-user] task created: {parent_repo}#{created.get('number')} "
+            f"({title!r})",
+            file=sys.stderr,
+        )
+        created_results[index] = {
+            "number": created.get("number"),
+            "key": identity.key,
+            "sub_issue_linked": linked,
+            "parent_reopened": reopened,
+        }
+        return created_results[index]
+
+    # Annotate/dedup ВСЕХ находок (§2.6): cap применяется внутри, ПОСЛЕ
+    # дедупа; overflow получает create_blocked("task cap reached").
+    findings = annotate_findings(
+        verdict,
+        ledger_view,
+        dry_run=args.dry_run,
+        dispositions=dispositions,
+        alias=args.target_alias,
+        create_issue_cb=None if args.dry_run else create_task_issue,
+        results_by_index=results_by_index,
+    )
+    counts = finding_counts(findings)
+    # Подавления кандидатов — в raw-порядке задач, поверх open-duplicate
+    # результатов reconcile; тот же источник решений, что и статусы.
+    duplicate_results.extend(
+        results_by_index[index] for index in sorted(results_by_index)
+    )
+    retry_refs = [
+        record.ref for record in ledger_view.retries
+    ] if ledger_view is not None else []
+
+    comment = render_comment(
+        verdict,
+        live_url=args.live_url,
+        shots=shots,
+        findings=findings,
+        counts=counts,
+        retries=retry_refs,
+        duplicates=[
+            result.as_dict()
+            for result in duplicate_results
+            if result.reason != "open_duplicate"
+        ],
+    )
+    queued: list[dict[str, Any]] = []
+    raw_tasks = list(verdict.get("tasks") or [])
+    task_findings = [item for item in findings if item.kind == "task"]
+
+    # queued[] строится из findings (T37 §3.1): compat-поля v3 сохраняются,
+    # create_blocked_reason добавляется; счётчики считаются из статусов.
+    for index, task in enumerate(raw_tasks):
+        if index >= len(task_findings):
+            break
+        finding = task_findings[index]
+        result = results_by_index.get(index)
+        created_info = created_results.get(index) or {}
+        entry: dict[str, Any] = {
+            "number": None,
+            "title": task["title"],
+            "key": "",
+            "sub_issue_linked": False,
+            "parent_reopened": False,
+            "duplicate": False,
+            "duplicate_reason": "",
+            "duplicate_of": "",
+            "completed": False,
+            "resolved": False,
+            "state": "",
+            "state_reason": "",
+            "witness_url": "",
+            "retry": False,
+            "create_blocked": False,
+            "create_blocked_reason": "",
+            # L8/T37: в живом прогоне поле истинно у созданных, в dry-run —
+            # у would_create; у duplicate/create_blocked всегда ложно.
+            "would_create": finding.status in ("created", "would_create"),
+            "dry_run": args.dry_run,
+        }
+        if finding.status == "duplicate" and result is not None:
+            entry.update(
+                number=int(result.duplicate_of.rsplit("#", 1)[-1] or 0) or None,
+                key=result.key,
+                duplicate=True,
+                # duplicate_reason остаётся match-kind (§1.4); v3-tier reason
+                # живёт в finding.reason и dedup-артефакте.
+                duplicate_reason=(
+                    "legacy_key" if result.reason == "legacy_key" else result.match
+                ),
+                duplicate_of=result.duplicate_of,
+                completed=result.completed,
+                resolved=result.state == "closed",
+                state=result.state,
+                state_reason=result.state_reason,
+                witness_url=result.url,
+                retry=result.retry,
+            )
+            # Открытый witness линкуется как саб-ишью родителя; любой
+            # resolved (closed — done или rejected) duplicate остаётся
+            # immutable witness и не перелинковывается: гвард только на
+            # resolved, не на completed (иначе закрытый not_planned был бы
+            # перелинкован). В dry-run GitHub только читается.
+            witness_record = next(
+                (
+                    record
+                    for record in (
+                        ledger_view.comparable if ledger_view is not None else []
+                    )
+                    if record.ref == result.duplicate_of
+                ),
+                None,
+            )
+            if (
+                not args.dry_run
+                and witness_record is not None
+                and not witness_record.resolved
+                and int(witness_record.source.get("id") or 0)
+            ):
+                entry["sub_issue_linked"] = core.add_sub_issue(
+                    parent_repo,
+                    args.issue,
+                    int(witness_record.source.get("id") or 0),
+                ) is not None
+                if entry["sub_issue_linked"]:
+                    entry["parent_reopened"] = reopen_parent_for_child(
+                        core, parent_repo, args.issue
+                    )
+        elif finding.status == "created":
+            entry.update(
+                number=created_info.get("number"),
+                key=str(created_info.get("key") or ""),
+                sub_issue_linked=bool(created_info.get("sub_issue_linked")),
+                parent_reopened=bool(created_info.get("parent_reopened")),
+                state="open",
+            )
+        elif finding.status == "create_blocked":
+            entry.update(
+                create_blocked=True,
+                create_blocked_reason=finding.reason,
+            )
+        if not entry["key"]:
+            entry["key"] = request_identity(
+                task,
+                alias=args.target_alias,
+                title=queued_task_title(task, alias=args.target_alias),
+            ).key
+        queued.append(entry)
 
     if not args.dry_run:
         # Полный вердикт в учредительное issue: по нему core-карточка
@@ -1745,132 +2512,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"[test-user] полный вердикт на #{args.issue} уже опубликован — пропуск",
                 file=sys.stderr,
             )
-
-    for task in pick_queued_tasks(verdict):
-        # Заголовок и лейбл должны называть ПРОЕКТ, а не «test-user»:
-        # dispatch берёт target из лейбла target:<alias> (иначе из
-        # заголовка), и «test-user» не разрешается в манифест проекта —
-        # задача падала с «Неизвестный target».
-        prefix = f"[{args.target_alias}]" if args.target_alias else "[test-user]"
-        task_labels = ["harness:backlog"]
-        if args.target_alias:
-            task_labels.append(f"target:{args.target_alias}")
-        title = f"{prefix} {task['title'][:120]}"
-        identity = request_identity(
-            task,
-            alias=args.target_alias,
-            title=title,
-        )
-        if ledger_view is None:
-            queued.append({
-                "number": None,
-                "title": task["title"],
-                "key": identity.key,
-                "sub_issue_linked": False,
-                "parent_reopened": False,
-                "duplicate": False,
-                "duplicate_reason": "",
-                "duplicate_of": "",
-                "completed": False,
-                "resolved": False,
-                "state": "",
-                "state_reason": "",
-                "witness_url": "",
-                "retry": False,
-                "create_blocked": True,
-                "would_create": False,
-                "dry_run": args.dry_run,
-            })
-            continue
-
-        witness = select_witness(identity, ledger_view.comparable)
-        completed = False
-        resolved = False
-        witness_state = ""
-        witness_state_reason = ""
-        witness_url = ""
-        witness_retry = False
-        duplicate_reason = ""
-        duplicate_of = ""
-        created: dict[str, Any] = {}
-        if witness is not None:
-            record = witness.primary
-            created = record.source
-            completed = record.completed
-            resolved = record.resolved
-            witness_state = record.state
-            witness_state_reason = record.state_reason
-            witness_url = record.url
-            witness_retry = record.retry
-            duplicate_reason = queued_duplicate_reason(witness)
-            duplicate_of = record.ref
-            duplicate_results.append(DuplicateResult.from_witness(
-                witness, key=identity.key,
-            ))
-            print(
-                f"[test-user] task already exists: {parent_repo}#{record.issue} "
-                f"(duplicate by {witness.reason}: {title!r} — not creating)",
-                file=sys.stderr,
-            )
-        elif not args.dry_run:
-            # Сначала GitHub, только потом локальный ledger: POST не должен
-            # опережать durable source of truth.
-            created = core.create_issue(
-                parent_repo,
-                title,
-                body=task_body(
-                    task,
-                    parent_issue=args.issue,
-                    parent_repo=parent_repo,
-                    identity=identity,
-                ),
-                labels=task_labels,
-            )
-            append_created_request(
-                ledger_view,
-                created,
-                identity,
-                parent_issue=args.issue,
-            )
-        # A4: открытая задача становится саб-ишью родителя. Любой resolved
-        # (closed — done или rejected) duplicate остаётся immutable witness
-        # и не перелинковывается: гвард только на resolved, не на completed
-        # (иначе закрытый not_planned был бы перелинкован). В dry-run этот
-        # контур полностью выключен: GitHub только читается.
-        child_id = created.get("id")
-        linked = False
-        if not args.dry_run and child_id and not resolved:
-            linked = core.add_sub_issue(
-                parent_repo, args.issue, child_id
-            ) is not None
-        reopened = False
-        if linked:
-            # A4 (FSM): родитель живёт, пока есть открытые саб-ишью.
-            # Если родитель был закрыт (harness:done), переоткрываем его
-            # и снимаем лейбл done — иначе дерево задач противоречиво:
-            # открытый ребёнок под закрытым родителем.
-            reopened = reopen_parent_for_child(core, parent_repo, args.issue)
-        queued.append({
-            "number": created.get("number"),
-            "title": task["title"],
-            "key": identity.key,
-            "sub_issue_linked": linked,
-            "parent_reopened": reopened,
-            "duplicate": witness is not None,
-            "duplicate_reason": duplicate_reason,
-            "duplicate_of": duplicate_of,
-            "completed": completed,
-            "resolved": resolved,
-            "state": witness_state or ("open" if created and witness is None and not args.dry_run else ""),
-            "state_reason": witness_state_reason,
-            "witness_url": witness_url,
-            "retry": witness_retry,
-            "create_blocked": False,
-            # L8: в dry-run это «было бы создано», в живом прогоне — создано:
-            # в обоих случаях ровно когда дубля нет.
-            "would_create": witness is None,
-            "dry_run": args.dry_run,
-        })
 
     if not args.dry_run:
         # Вердикт done: ишью закрывается оператором/пайплайном, а требования
@@ -1940,12 +2581,13 @@ def main(argv: list[str] | None = None) -> int:
                         alias=alias,
                         issue_repo=args.issue_repo,
                         issue=args.issue,
-                        # M12: только реально созданные задачи; duplicate/
-                        # completed/create_blocked в счётчик не идут.
-                        queued_count=sum(
-                            1 for item in queued if item.get("would_create")
-                        ),
+                        # M12/T37: только реально созданные задачи (успешные
+                        # POST); duplicate/completed/create_blocked в счётчик
+                        # не идут; Retry — только closed+harness:retry.
+                        queued_count=counts["tasks_created"],
                         date_iso=date_iso,
+                        counts=counts,
+                        retries=retry_refs,
                     ),
                 )
             else:
@@ -1956,14 +2598,16 @@ def main(argv: list[str] | None = None) -> int:
 
     # Штатная запись артефактов в конце: идемпотентная перезапись
     # предварительной записи из finally вокруг LLM-вызова (теперь с полными
-    # duplicate_results после task-цикла).
-    ledger_path, dedup_path = _write_run_artifacts(
+    # duplicate_results после annotate-флоу и с аннотированными находками).
+    ledger_path, dedup_path, findings_path = _write_run_artifacts(
         args.out_dir,
         parent_repo=parent_repo,
         ledger_view=ledger_view,
         ledger_error=ledger_error,
         duplicate_results=duplicate_results,
         dry_run=args.dry_run,
+        findings=findings,
+        counts=counts,
     )
 
     # Финальные факты: URL уже из находок вердикта, классификация без фетча;
@@ -2001,9 +2645,11 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(
         {"verdict": verdict["verdict"], "queued": queued, "spec": spec_result,
          "facts": final_facts,
-         "finding_dispositions": finding_dispositions(
-             verdict, final_facts, rename_pairs=rename_pairs
-         ),
+         # T37: единый аннотированный список и его счётчики — в stdout
+         # вместе с дисклеймерами (список мал и уже публичен в комментарии).
+         "finding_dispositions": dispositions,
+         "counts": counts,
+         "findings": [item.as_dict() for item in findings],
          "comment_chars": len(comment), "screenshots": len(shots),
          "ledger": {
              "path": str(ledger_path),
@@ -2020,7 +2666,8 @@ def main(argv: list[str] | None = None) -> int:
                      if ledger_view is not None else []
                  )
              ],
-         }},
+         },
+         "findings_artifact": {"path": str(findings_path)}},
         ensure_ascii=False,
     ))
     return 0
