@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""Browser-driven multi-step test-user (T39).
+
+Автономный браузерный цикл «глазами тестового пользователя»: наблюдение
+(screenshot + state) -> модель выбирает следующий allowed action -> исполнитель
+делает действие -> новая observation. Каждый шаг даёт артефакт: screenshot,
+машинно-читаемая строка JSONL-трассы, result/error class.
+
+Границы безопасности:
+- allowlist действий: click/scroll/back/stop (+ безопасный goto/read);
+- target allowlist: только URL-префиксы fain Pages (default), переопределяется
+  ``--allow-prefix``; URL вне списка не открывается, fail-closed;
+- неизвестное/secret/destructive действие не исполняется никогда: явная ошибка
+  класса ``action`` (policy), без попытки выполнить;
+- cookies/localStorage/заголовки/токены не читаются и не пишутся: API драйвера
+  их не отдаёт; URL в артефактах записываются без query/fragment;
+- весь текст артефактов прогоняется через ``redact()`` как в остальном
+  test-user;
+- GitHub не трогается вообще: никаких issue/PR/dispatch. Этот модуль только
+  browser evidence; recreate/dedup остаются задачам T38/T40.
+
+Машинная таксономия ошибок (``error.class``), не превращается в тихий skip:
+- ``transport``  — сеть/HTTP-статус/таймаут провайдера (включая отсутствие
+  NVIDIA_API_KEY: провайдер недостижим);
+- ``model``      — ответ получен, но решение не извлекается (пусто/не JSON/
+  нарушена схема решения);
+- ``non_stream`` — нарушение целостности ответа: стрим закончился без
+  finish_reason, битый chunk, тело не JSON;
+- ``action``     — политика allowlist (fail-closed), отсутствие browser
+  runtime, ошибки исполнителя (элемент не найден, навигация, screenshot).
+
+Артефакты (в ``--out-dir``, рядом с ledger/dedup/findings):
+- ``test-user-browser-trace.jsonl`` — по строке на шаг;
+- ``test-user-browser-manifest.json`` — итог сессии;
+- ``browser-steps/step-NNN.png`` — скриншот каждого шага.
+
+Exit code: 0 — чистый stop/max_steps; 2 — любая ошибка (класс в артефактах).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from redact import redact
+
+NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+DEFAULT_MODEL = os.environ.get(
+    "HARNESS_BROWSER_MODEL",
+    os.environ.get("HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+)
+# Текущий живой URL проекта fain (core/targets/fain.yml). Исторические/renamed
+# URL в allowlist не попадают: расхождение по ссылке допустимо только для
+# текущего URL.
+DEFAULT_ALLOWED_PREFIXES = ("https://free-autonomy-harness.github.io/fain/",)
+
+ALLOWED_ACTIONS = ("click", "scroll", "back", "stop", "goto")
+ERROR_CLASSES = ("transport", "model", "non_stream", "action")
+DEFAULT_MAX_STEPS = 8
+DEFAULT_STEP_SCROLL = 600
+MAX_DECISION_TOKENS = 1024
+MAX_SCREENSHOT_DATA_URL = 3_500_000  # как в test_user: тяжёлое не прикрепляем
+MAX_TEXT_CAPTURE = 1500
+MAX_ELEMENTS = 30
+SELECTOR_MAX_LEN = 300
+TRACE_NAME = "test-user-browser-trace.jsonl"
+MANIFEST_NAME = "test-user-browser-manifest.json"
+STEPS_DIR = "browser-steps"
+ISSUE_CREATION_NOTE = "none (browser evidence only; recreate/dedup owned by T38/T40)"
+
+# Подсказки credential/destructive в селекторах/целях: даже поверх закрытого
+# allowlist действий (нет type/submit/fill) блокируем явные намёки.
+BLOCKED_TARGET_RE = re.compile(
+    r"password|passwd|пароль|логин|login|sign[- ]?in|sign[- ]?up|регистрац"
+    r"|card|cvv|payment|checkout|оплат|token|secret|api[-_ ]?key|credential"
+    r"|delete|удалить|logout|выйти",
+    re.I,
+)
+
+
+class BrowserUserError(Exception):
+    """Машинно-классифицированная ошибка шага/сессии test-user-browser."""
+
+    def __init__(self, error_class: str, message: str, *, source: str = "executor") -> None:
+        if error_class not in ERROR_CLASSES:
+            raise ValueError(f"unknown error class: {error_class!r}")
+        super().__init__(message)
+        self.error_class = error_class
+        self.source = source
+        self.message = message
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "class": self.error_class,
+            "source": self.source,
+            "message": scrub(str(self.message))[:400],
+        }
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# Значения секретов в тексте артефактов: env-redact() дополняется паттернами на
+# типовые носители (API-ключи, Authorization, token=/secret=…). Ложные
+# срабатывания на странице-свидетельстве допустимы: пере-краска безопаснее утечки.
+SECRET_LIKE_RE = re.compile(
+    r"(?:nvapi-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,}"
+    r"|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
+    r"|[Aa]uthorization\s*[:=]?\s*[A-Za-z0-9._-]{8,}"
+    r"|[Bb]earer\s+[A-Za-z0-9._-]{8,}"
+    r"|(?i:api[-_]?key|token|secret|password|passwd|пароль)\s*[:=]"
+    r"\s*[\"']?[A-Za-z0-9._-]{8,})"
+)
+
+
+def scrub(text: str) -> str:
+    """redact() по env-значениям + паттерны токенов в самом тексте."""
+    return SECRET_LIKE_RE.sub("***", redact(text))
+
+
+def normalize_prefix(prefix: str) -> str:
+    """Префикс allowlist: https-URL с завершающим «/» (иначе /fainX совпадёт)."""
+    prefix = prefix.strip()
+    if not prefix.startswith("https://"):
+        raise BrowserUserError(
+            "action", f"allowlist prefix must be an https URL: {prefix!r}", source="policy"
+        )
+    return prefix if prefix.endswith("/") else prefix + "/"
+
+
+def record_url(url: str) -> str:
+    """URL для артефактов: scheme://host/path без query/fragment.
+
+    Query бывает несёт токены (…?token=…) — в артефакты не попадает никогда.
+    """
+    parts = urlsplit(str(url or ""))
+    if parts.scheme not in ("http", "https"):
+        return str(url or "")
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def url_allowed(url: str, prefixes: Sequence[str]) -> bool:
+    low = record_url(url).lower()
+    return bool(low) and any(low.startswith(p.lower()) for p in prefixes)
+
+
+def redact_obj(obj: Any) -> Any:
+    """Рекурсивный scrub строк в структуре артефакта."""
+    if isinstance(obj, str):
+        return scrub(obj)
+    if isinstance(obj, dict):
+        return {str(k): redact_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_obj(v) for v in obj]
+    return obj
+
+
+# ---------------------------------------------------------------------------
+# Browser abstraction: тестируется без реального Chrome (моки в тестах),
+# production-адаптер — Playwright, fail-closed без runtime.
+# ---------------------------------------------------------------------------
+
+
+class BrowserDriver:
+    """Минимальная абстракция браузера.
+
+    Реализации возвращают state-наблюдение (url/title/scroll/elements/digest)
+    и НЕ дают доступа к cookies/localStorage/заголовкам: секреты не читаются
+    в принципе. Все методы могут бросить только BrowserUserError.
+    """
+
+    def goto(self, url: str) -> dict[str, Any]:  # pragma: no cover - интерфейс
+        raise NotImplementedError
+
+    def click(self, selector: str) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def scroll(self, amount: int) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def back(self) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def screenshot_png(self) -> bytes:  # pragma: no cover
+        raise NotImplementedError
+
+    def close(self) -> None:  # pragma: no cover
+        raise NotImplementedError
+
+
+class PlaywrightDriver(BrowserDriver):
+    """Production-адаптер: headless Chromium через playwright (sync API).
+
+    Playwright уже ставится в workflow test-user; отдельных зависимостей модуль
+    не добавляет. Нет runtime (импорт/launch) — fail-closed: BrowserUserError
+    класса action, никаких частичных действий.
+    """
+
+    def __init__(self, *, headless: bool = True, timeout_s: float = 30.0) -> None:
+        self._timeout_s = timeout_s
+        self._pw: Any = None
+        self._browser: Any = None
+        self._page: Any = None
+        self._start(headless)
+
+    @staticmethod
+    def _import_sync_api() -> Any:
+        from playwright.sync_api import sync_playwright  # тяжёлое — только здесь
+
+        return sync_playwright
+
+    def _start(self, headless: bool) -> None:
+        try:
+            sync_playwright = self._import_sync_api()
+        except ImportError as exc:
+            raise BrowserUserError(
+                "action",
+                f"browser runtime unavailable: playwright is not installed ({exc})",
+            ) from exc
+        try:
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.launch(headless=headless)
+            self._page = self._browser.new_page()
+            self._page.set_default_timeout(int(self._timeout_s * 1000))
+        except Exception as exc:  # noqa: BLE001 — любой launch-сбой = fail-closed
+            self.close()
+            raise BrowserUserError("action", f"browser launch failed: {exc}") from exc
+
+    def _state(self) -> dict[str, Any]:
+        page = self._page
+        try:
+            scroll_y = int(page.evaluate("window.scrollY || 0"))
+            scroll_max = int(
+                page.evaluate(
+                    "Math.max(0, document.documentElement.scrollHeight - window.innerHeight)"
+                )
+            )
+            elements = page.eval_on_selector_all(
+                "a[href], button",
+                "els => els.slice(0, %d).map(el => ({"
+                " tag: el.tagName.toLowerCase(),"
+                " text: (el.innerText || el.value || '').trim().slice(0, 80),"
+                " href: el.getAttribute('href') || ''"
+                "}))" % MAX_ELEMENTS,
+            )
+            digest = str(page.evaluate("document.body ? document.body.innerText : ''"))
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserUserError("action", f"state read failed: {exc}") from exc
+        return {
+            "url": record_url(page.url),
+            "title": str(page.title() or "")[:200],
+            "scroll_y": scroll_y,
+            "scroll_max_y": scroll_max,
+            "elements": [
+                {
+                    "tag": str(e.get("tag") or "")[:10],
+                    "text": str(e.get("text") or "")[:80],
+                    "href": str(e.get("href") or "")[:200],
+                }
+                for e in (elements or [])
+            ],
+            "digest": digest[:MAX_TEXT_CAPTURE],
+        }
+
+    def goto(self, url: str) -> dict[str, Any]:
+        try:
+            self._page.goto(
+                url, timeout=int(self._timeout_s * 1000), wait_until="domcontentloaded"
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserUserError("action", f"goto failed: {exc}") from exc
+        return self._state()
+
+    def click(self, selector: str) -> dict[str, Any]:
+        try:
+            self._page.click(selector, timeout=int(self._timeout_s * 1000))
+            try:
+                self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001 — клик состоялся, загрузка может длиться
+                pass
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserUserError("action", f"click failed: {exc}") from exc
+        return self._state()
+
+    def scroll(self, amount: int) -> dict[str, Any]:
+        try:
+            self._page.evaluate(f"window.scrollBy(0, {int(amount)})")
+            self._page.wait_for_timeout(300)
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserUserError("action", f"scroll failed: {exc}") from exc
+        return self._state()
+
+    def back(self) -> dict[str, Any]:
+        try:
+            self._page.go_back(timeout=int(self._timeout_s * 1000))
+            try:
+                self._page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserUserError("action", f"back failed: {exc}") from exc
+        return self._state()
+
+    def screenshot_png(self) -> bytes:
+        try:
+            return self._page.screenshot()
+        except Exception as exc:  # noqa: BLE001
+            raise BrowserUserError("action", f"screenshot failed: {exc}") from exc
+
+    def close(self) -> None:
+        try:
+            if self._browser is not None:
+                self._browser.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        self._page = None
+
+
+# ---------------------------------------------------------------------------
+# Модель-мозг: observation -> решение (allowed action).
+# ---------------------------------------------------------------------------
+
+
+def _public_obs(obs: dict[str, Any]) -> dict[str, Any]:
+    """Наблюдение для артефактов: без digest-простыни, URL без query."""
+    elements = []
+    for e in (obs.get("elements") or [])[:MAX_ELEMENTS]:
+        href = str(e.get("href") or "")
+        elements.append(
+            {
+                "tag": str(e.get("tag") or "")[:10],
+                "text": str(e.get("text") or "")[:80],
+                "href": record_url(href) if href.startswith("http") else "",
+            }
+        )
+    return {
+        "url": record_url(str(obs.get("url") or "")),
+        "title": str(obs.get("title") or "")[:200],
+        "scroll_y": obs.get("scroll_y"),
+        "scroll_max_y": obs.get("scroll_max_y"),
+        "elements": elements,
+        "digest_head": str(obs.get("digest") or "")[:400],
+    }
+
+
+def decision_prompt(obs: dict[str, Any], prefixes: Sequence[str]) -> str:
+    pub = _public_obs(obs)
+    element_lines = "\n".join(
+        f"- {e['tag']}: {e['text']!r}" + (f" -> {e['href']}" if e["href"] else "")
+        for e in pub["elements"]
+    ) or "(интерактивных элементов не видно)"
+    return (
+        "Ты — тестовый пользователь статического сайта (только чтение, "
+        "инспекция качества глазами пользователя).\n"
+        "Ты видишь текущее состояние страницы (state) и скриншот.\n\n"
+        f"URL: {pub['url']}\n"
+        f"Title: {pub['title']}\n"
+        f"Scroll: {pub['scroll_y']}/{pub['scroll_max_y']}\n"
+        f"Элементы:\n{element_lines}\n\n"
+        f"Видимый текст (фрагмент):\n{str(obs.get('digest') or '')[:1200]}\n\n"
+        "Выбери ОДНО следующее действие и верни ТОЛЬКО JSON-объект без markdown:\n"
+        '{"action": "click|scroll|back|stop|goto", '
+        '"target": "...", "reason": "краткое обоснование без секретов"}\n'
+        "- click: target = селектор элемента из списка выше (CSS или text=...);\n"
+        "- scroll: target = число пикселей (например 600) или пусто;\n"
+        "- back: назад по истории браузера;\n"
+        "- stop: завершить осмотр (цель достигнута или безопасных действий нет);\n"
+        "- goto: target = URL, начинающийся строго с одного из разрешённых "
+        f"префиксов: {', '.join(prefixes)}.\n"
+        "Запрещено: логины, пароли, платёжные формы, любые секреты, действия "
+        "вне списка. Если безопасных действий нет — верни stop."
+    )
+
+
+def extract_decision_json(text: str) -> dict[str, Any]:
+    """Первый JSON-объект из ответа модели (терпит ```json-фенсы и прозу)."""
+    if not text or not text.strip():
+        raise BrowserUserError("model", "empty decision content", source="provider")
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text[idx:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    raise BrowserUserError(
+        "model", f"decision is not valid JSON: {text[:200]!r}", source="provider"
+    )
+
+
+def parse_decision(text: str) -> dict[str, str]:
+    """Сырой ответ модели -> нормализованное решение; fail-closed на схеме."""
+    obj = extract_decision_json(text)
+    action = str(obj.get("action") or "").strip().lower()
+    target = str(obj.get("target") or "").strip()
+    reason = str(obj.get("reason") or "").strip()
+    if not action:
+        raise BrowserUserError("model", "decision missing 'action'", source="provider")
+    if action not in ALLOWED_ACTIONS:
+        # fail-closed: неизвестное/небезопасное действие не исполняется никогда
+        raise BrowserUserError(
+            "action",
+            f"disallowed action {action!r} (allowed: {', '.join(ALLOWED_ACTIONS)})",
+            source="policy",
+        )
+    if action in ("click", "goto") and not target:
+        raise BrowserUserError(
+            "model", f"action {action!r} requires a target", source="provider"
+        )
+    if action == "click" and len(target) > SELECTOR_MAX_LEN:
+        raise BrowserUserError(
+            "model", f"click target too long ({len(target)} chars)", source="provider"
+        )
+    if action == "scroll" and target:
+        digits = target.lstrip("-")
+        if not digits.isdigit() or abs(int(target)) > 20000:
+            raise BrowserUserError(
+                "model",
+                f"scroll target must be integer pixels, got {target[:50]!r}",
+                source="provider",
+            )
+    return {"action": action, "target": target, "reason": reason}
+
+
+class DecisionModel:
+    """Модель-мозг цикла: по observation возвращает сырой ответ с решением."""
+
+    def decide(self, observation: dict[str, Any], screenshot_png: bytes | None) -> str:
+        raise NotImplementedError  # pragma: no cover - интерфейс
+
+
+class NvidiaDecisionModel(DecisionModel):
+    """Провайдер NVIDIA (тот же endpoint, что и ревью test-user).
+
+    Ошибки машинно различаются: сеть/HTTP/таймаут -> transport; пустой/не-JSON
+    ответ или нарушение схемы -> model; стрим без finish_reason/битый chunk ->
+    non_stream.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = DEFAULT_MODEL,
+        timeout: int = 120,
+        stream: bool = True,
+        allowed_prefixes: Sequence[str] = DEFAULT_ALLOWED_PREFIXES,
+    ) -> None:
+        if not api_key:
+            raise BrowserUserError(
+                "transport", "provider unavailable: NVIDIA_API_KEY is not set",
+                source="provider",
+            )
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+        self.stream = stream
+        self.prefixes = [normalize_prefix(p) for p in allowed_prefixes]
+        self._vision = ".vl" in model.lower() or "vl-" in model.lower()
+
+    def decide(self, observation: dict[str, Any], screenshot_png: bytes | None) -> str:
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": decision_prompt(observation, self.prefixes)}
+        ]
+        if screenshot_png and self._vision:
+            data_url = "data:image/png;base64," + base64.b64encode(screenshot_png).decode(
+                "ascii"
+            )
+            if len(data_url) <= MAX_SCREENSHOT_DATA_URL:
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+            else:
+                content[0]["text"] += "\n\n(скриншот слишком тяжёлый — оценивай по state)"
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": 0.2,
+            "max_tokens": MAX_DECISION_TOKENS,
+            "stream": self.stream,
+        }
+        req = urllib.request.Request(
+            NVIDIA_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "harness-test-user-browser/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if self.stream:
+                    return self._read_stream(resp)
+                return self._read_full(resp)
+        except BrowserUserError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise BrowserUserError(
+                "transport", f"provider HTTP {exc.code}: {str(exc.reason)[:200]}",
+                source="provider",
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise BrowserUserError(
+                "transport", f"provider connection failed: {exc}", source="provider"
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise BrowserUserError(
+                "non_stream", f"provider response is not JSON: {exc}", source="provider"
+            ) from exc
+
+    def _read_stream(self, resp: Any) -> str:
+        finish: str | None = None
+        parts: list[str] = []
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            body = line[len("data:") :].strip()
+            if body == "[DONE]":
+                break
+            try:
+                obj = json.loads(body)
+            except json.JSONDecodeError as exc:
+                raise BrowserUserError(
+                    "non_stream", f"malformed stream chunk: {exc}", source="provider"
+                ) from exc
+            if not isinstance(obj, dict):
+                continue
+            choices = obj.get("choices") or []
+            choice = choices[0] if choices else {}
+            delta = choice.get("delta") or {}
+            parts.append(str(delta.get("content") or ""))
+            if choice.get("finish_reason"):
+                finish = str(choice["finish_reason"])
+        if finish is None:
+            # Класс Inkling-сбоя 2026-12-17: «stream ended without finish_reason».
+            raise BrowserUserError(
+                "non_stream", "stream ended without finish_reason", source="provider"
+            )
+        return "".join(parts)
+
+    def _read_full(self, resp: Any) -> str:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+        choices = data.get("choices") or [{}]
+        if not choices[0].get("finish_reason"):
+            raise BrowserUserError(
+                "non_stream", "response ended without finish_reason", source="provider"
+            )
+        return str((choices[0].get("message") or {}).get("content") or "")
+
+
+# ---------------------------------------------------------------------------
+# Сессия: bounded decision loop с артефактами на каждый шаг.
+# ---------------------------------------------------------------------------
+
+
+def new_manifest(
+    *,
+    live_url: str,
+    allowed_prefixes: Sequence[str],
+    max_steps: int,
+    model_name: str = "",
+) -> dict[str, Any]:
+    return {
+        "version": 1,
+        "module": "test_user_browser",
+        "live_url": record_url(live_url),
+        "allowed_actions": list(ALLOWED_ACTIONS),
+        "allowed_url_prefixes": list(allowed_prefixes),
+        "max_steps": max_steps,
+        "model": model_name,
+        "steps": 0,
+        "steps_dir": STEPS_DIR,
+        "trace_path": TRACE_NAME,
+        "actions_seen": {},
+        "stopped_reason": "unknown",
+        "ok": False,
+        "error": None,
+        "started_at": _utc_now(),
+        "finished_at": None,
+        "issue_creation": ISSUE_CREATION_NOTE,
+    }
+
+
+def _apply_decision(
+    driver: BrowserDriver, decision: dict[str, str], prefixes: Sequence[str]
+) -> tuple[dict[str, Any], bytes]:
+    """Исполнить решение с политикой allowlist; вернуть (obs, screenshot)."""
+    action = decision["action"]
+    target = decision["target"]
+    if action == "click":
+        if BLOCKED_TARGET_RE.search(target):
+            raise BrowserUserError(
+                "action",
+                f"selector blocked (credential/destructive hint): {target[:120]!r}",
+                source="policy",
+            )
+        obs = driver.click(target)
+    elif action == "goto":
+        if not url_allowed(target, prefixes):
+            raise BrowserUserError(
+                "action",
+                f"target URL outside allowlist: {record_url(target)}",
+                source="policy",
+            )
+        obs = driver.goto(target)
+    elif action == "scroll":
+        obs = driver.scroll(int(target) if target else DEFAULT_STEP_SCROLL)
+    elif action == "back":
+        obs = driver.back()
+    else:  # недостижимо: parse_decision уже отфильтровал
+        raise BrowserUserError(
+            "action", f"unknown action {action!r}", source="policy"
+        )
+    final_url = str(obs.get("url") or "")
+    if not url_allowed(final_url, prefixes):
+        raise BrowserUserError(
+            "action",
+            f"resulting URL outside allowlist: {record_url(final_url)}",
+            source="policy",
+        )
+    return obs, driver.screenshot_png()
+
+
+def run_browser_session(
+    driver: BrowserDriver,
+    model: DecisionModel,
+    out_dir: Path,
+    *,
+    live_url: str,
+    allowed_prefixes: Sequence[str],
+    max_steps: int = DEFAULT_MAX_STEPS,
+    model_name: str = "",
+) -> dict[str, Any]:
+    """Один browser-driven прогон: goto -> (decide -> execute)* -> stop.
+
+    Артефакты пишутся инкрементально: строка трассы — сразу после шага, manifest
+    — в конце (в том числе при ошибке). Ничего не превращается в тихий успех:
+    первая ошибка останавливает сессию с machine-readable классом.
+    """
+    out_dir = Path(out_dir)
+    steps_dir = out_dir / STEPS_DIR
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    prefixes = [normalize_prefix(p) for p in allowed_prefixes]
+    manifest = new_manifest(
+        live_url=live_url, allowed_prefixes=prefixes, max_steps=max_steps,
+        model_name=model_name,
+    )
+    trace_path = out_dir / TRACE_NAME
+    error: dict[str, str] | None = None
+    stopped = "unknown"
+    step_no = 0
+
+    def save_screenshot(n: int, shot: bytes | None) -> dict[str, Any]:
+        if shot is None:
+            return {"screenshot": None, "screenshot_bytes": 0}
+        path = steps_dir / f"step-{n:03d}.png"
+        path.write_bytes(shot)
+        return {"screenshot": f"{STEPS_DIR}/{path.name}", "screenshot_bytes": len(shot)}
+
+    def try_screenshot(n: int) -> dict[str, Any]:
+        try:
+            return save_screenshot(n, driver.screenshot_png())
+        except Exception:  # noqa: BLE001 — скриншот уже не получить, шаг и так с ошибкой
+            return {"screenshot": None, "screenshot_bytes": 0}
+
+    def bump(action: str) -> None:
+        seen: dict[str, int] = manifest["actions_seen"]
+        seen[action] = seen.get(action, 0) + 1
+
+    with trace_path.open("w", encoding="utf-8") as trace_f:
+
+        def write_step(record: dict[str, Any]) -> None:
+            trace_f.write(json.dumps(redact_obj(record), ensure_ascii=False) + "\n")
+            trace_f.flush()
+
+        obs: dict[str, Any] | None = None
+        shot: bytes | None = None
+
+        # Шаг 1: стартовая навигация (безопасное read/goto на allowlist-URL).
+        step_no = 1
+        record: dict[str, Any] = {
+            "step": 1,
+            "ts": _utc_now(),
+            "action": "goto",
+            "target": record_url(live_url),
+            "reason": "session start",
+            "result": "ok",
+            "error": None,
+            "observation": None,
+            "screenshot": None,
+            "screenshot_bytes": 0,
+        }
+        try:
+            if not url_allowed(live_url, prefixes):
+                raise BrowserUserError(
+                    "action",
+                    f"live URL outside allowlist: {record_url(live_url)}",
+                    source="policy",
+                )
+            obs = driver.goto(live_url)
+            final_url = str(obs.get("url") or "")
+            if not url_allowed(final_url, prefixes):
+                raise BrowserUserError(
+                    "action",
+                    f"resulting URL outside allowlist: {record_url(final_url)}",
+                    source="policy",
+                )
+            shot = driver.screenshot_png()
+            record.update(save_screenshot(1, shot))
+            record["observation"] = _public_obs(obs)
+            bump("goto")
+        except BrowserUserError as exc:
+            record["result"] = "error"
+            record["error"] = exc.to_dict()
+            record.update(try_screenshot(1))
+            error = exc.to_dict()
+            stopped = "error"
+            obs = None
+        write_step(record)
+        manifest["steps"] = step_no
+
+        # Decision loop: наблюдение -> решение модели -> исполнение -> артефакт.
+        while error is None and obs is not None:
+            if step_no >= max_steps:
+                stopped = "max_steps_reached"
+                break
+            step_no += 1
+            manifest["steps"] = step_no
+            record = {
+                "step": step_no,
+                "ts": _utc_now(),
+                "action": None,
+                "target": None,
+                "reason": None,
+                "result": "ok",
+                "error": None,
+                "observation": None,
+                "screenshot": None,
+                "screenshot_bytes": 0,
+            }
+            try:
+                raw = model.decide(obs, shot)
+                decision = parse_decision(raw)
+                record["action"] = decision["action"]
+                record["target"] = decision["target"] or None
+                record["reason"] = decision["reason"][:300] or None
+                if decision["action"] == "stop":
+                    record.update(try_screenshot(step_no))
+                    record["observation"] = _public_obs(obs)
+                    bump("stop")
+                    stopped = "model_stop"
+                    write_step(record)
+                    break
+                obs, shot = _apply_decision(driver, decision, prefixes)
+                record.update(save_screenshot(step_no, shot))
+                record["observation"] = _public_obs(obs)
+                bump(decision["action"])
+            except BrowserUserError as exc:
+                record["result"] = "error"
+                record["error"] = exc.to_dict()
+                record.update(try_screenshot(step_no))
+                error = exc.to_dict()
+                stopped = "error"
+            except Exception as exc:  # noqa: BLE001 — незнакомое не маскируем
+                wrapped = BrowserUserError(
+                    "action",
+                    f"unexpected executor error: {type(exc).__name__}: {exc}",
+                )
+                record["result"] = "error"
+                record["error"] = wrapped.to_dict()
+                record.update(try_screenshot(step_no))
+                error = wrapped.to_dict()
+                stopped = "error"
+            write_step(record)
+
+    manifest["stopped_reason"] = stopped
+    manifest["error"] = error
+    manifest["finished_at"] = _utc_now()
+    manifest["ok"] = error is None and stopped in ("model_stop", "max_steps_reached")
+    manifest_path = out_dir / MANIFEST_NAME
+    try:
+        manifest_path.write_text(
+            json.dumps(redact_obj(manifest), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        print(f"[test-user-browser] cannot write {manifest_path}: {exc}", file=sys.stderr)
+    return manifest
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--live-url", required=True, help="Живой URL проекта (Pages)")
+    parser.add_argument("--out-dir", default="out")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=DEFAULT_MAX_STEPS,
+        help="Верхняя граница шагов сессии (>= 2: goto + решения модели)",
+    )
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--allow-prefix",
+        action="append",
+        default=None,
+        help="Разрешённый URL-префикс (повторяемо; default: fain Pages)",
+    )
+    parser.add_argument("--timeout", type=int, default=120, help="Таймаут вызова модели, с")
+    parser.add_argument("--no-stream", action="store_true", help="Не использовать streaming")
+    args = parser.parse_args(argv)
+
+    try:
+        prefixes = [normalize_prefix(p) for p in (args.allow_prefix or DEFAULT_ALLOWED_PREFIXES)]
+    except BrowserUserError as exc:
+        print(f"[test-user-browser] {exc}", file=sys.stderr)
+        return 2
+    if args.max_steps < 2:
+        print("[test-user-browser] --max-steps must be >= 2", file=sys.stderr)
+        return 2
+    if not url_allowed(args.live_url, prefixes):
+        print(
+            f"[test-user-browser] live URL outside allowlist: {record_url(args.live_url)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    out_dir = Path(args.out_dir)
+
+    def fail_manifest(err: dict[str, str]) -> int:
+        # Артефакт обязан существовать даже при полной неудаче (fail-closed,
+        # machine-readable), как finally-артефакты в test_user.
+        manifest = new_manifest(
+            live_url=args.live_url,
+            allowed_prefixes=prefixes,
+            max_steps=args.max_steps,
+            model_name=args.model,
+        )
+        manifest["stopped_reason"] = "error"
+        manifest["error"] = err
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / MANIFEST_NAME).write_text(
+                json.dumps(redact_obj(manifest), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"[test-user-browser] cannot write manifest: {exc}", file=sys.stderr)
+        print(f"[test-user-browser] failed: {err}", file=sys.stderr)
+        return 2
+
+    try:
+        model = NvidiaDecisionModel(
+            os.environ.get("NVIDIA_API_KEY", ""),
+            model=args.model,
+            timeout=args.timeout,
+            stream=not args.no_stream,
+            allowed_prefixes=prefixes,
+        )
+    except BrowserUserError as exc:
+        return fail_manifest(exc.to_dict())
+
+    try:
+        driver = PlaywrightDriver()
+    except BrowserUserError as exc:
+        return fail_manifest(exc.to_dict())
+
+    try:
+        manifest = run_browser_session(
+            driver,
+            model,
+            out_dir,
+            live_url=args.live_url,
+            allowed_prefixes=prefixes,
+            max_steps=args.max_steps,
+            model_name=args.model,
+        )
+    finally:
+        driver.close()
+
+    print(
+        json.dumps(
+            {
+                "ok": manifest["ok"],
+                "stopped_reason": manifest["stopped_reason"],
+                "steps": manifest["steps"],
+                "error": manifest["error"],
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0 if manifest["ok"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
