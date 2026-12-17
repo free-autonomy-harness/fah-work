@@ -259,7 +259,7 @@ class RunChainKeySlotTest(unittest.TestCase):
             env = clean_env(NVIDIA_API_KEY_1="key-one", NVIDIA_API_KEY_2="key-two")
             seen: list[str] = []
 
-            def fake_preflight(route, *, timeout=300):
+            def fake_preflight(route, *, timeout=300, seed=None):
                 seen.append(os.environ.get("NVIDIA_API_KEY", ""))
                 return {"exit": 1, "duration_s": 0.0, "error": "stop here"}
 

@@ -664,7 +664,7 @@ class ChainTest(unittest.TestCase):
             ]
             chain_file.write_text(json.dumps(chain), encoding="utf-8")
 
-            def fake_preflight(route):
+            def fake_preflight(route, *, seed=None):
                 if route["name"] == "down":
                     return {"exit": 503, "error": "NVIDIA API 503"}
                 return {"exit": 0, "error": None}

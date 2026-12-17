@@ -267,6 +267,12 @@ jobs:
           # Upload harness artifact не выполнится и вся работа пропадёт.
           HARNESS_CHAIN_BUDGET_SECONDS: "19800"
           DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
+          # A/B seed-пин: одна переменная на прогон, обе ноги читают одно
+          # значение. Пусто = прежнее поведение (seed не задаётся); мусор
+          # run_chain отклоняет явной ошибкой. Отдельный input не добавляем:
+          # inputs уже 12 при норме ≤10, а пин модели A/B и так живёт в
+          # переменной (HERMES_DISABLED_ROUTES).
+          HERMES_SEED: ${{ vars.HERMES_SEED || '' }}
           # Пусто = тот же пятиступенчатый chain, что и у основного агента.
           # Переменная нужна только для аварийного single-model override.
           HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || '' }}
