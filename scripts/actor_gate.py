@@ -6,14 +6,20 @@
 доступны только оператору (``HARNESS_OPERATOR``). Все остальные акторы
 отклоняются fail-closed ДО создания App-токенов.
 
+Re-run: ``github.actor`` остаётся ИСХОДНЫМ актором запуска, а
+``github.triggering_actor`` - тот, кто перезапустил (доки GitHub). Гейт
+проверяет оба, иначе человек с write-доступом мог бы перезапустить
+бот-прогон и пройти как бот. На первом запуске значения совпадают.
+
 Конфигурация приходит через env (не интерполяцией в run):
-  ACTOR      - ``github.actor`` запустившего (для re-run GitHub подставляет
-               именно того, кто перезапустил, поэтому гейт покрывает и re-run);
-  OPERATOR   - ``vars.HARNESS_OPERATOR`` (логин человека);
-  BOT_ACTOR  - ``vars.HARNESS_BOT_ACTOR`` (для форка) с дефолтом в workflow.
+  ACTOR            - ``github.actor``;
+  TRIGGERING_ACTOR - ``github.triggering_actor`` (кто инициировал этот run);
+  OPERATOR         - ``vars.HARNESS_OPERATOR`` (логин человека);
+  BOT_ACTOR        - ``vars.HARNESS_BOT_ACTOR`` (для форка) с дефолтом в workflow.
 
 Пустые значения не разрешают ничего: не задан OPERATOR - ручные запуски
-заблокированы; не задан BOT_ACTOR - бот не проходит по логину.
+заблокированы; не задан BOT_ACTOR - бот не проходит по логину; не задан
+TRIGGERING_ACTOR - отказ (fail-closed).
 """
 from __future__ import annotations
 
@@ -42,17 +48,25 @@ def actor_allowed(actor: str, *, operator: str = "", bot_actor: str = "") -> boo
 
 def main() -> int:
     actor = os.environ.get("ACTOR", "")
+    triggering_actor = os.environ.get("TRIGGERING_ACTOR", "")
     operator = os.environ.get("OPERATOR", "")
     bot_actor = os.environ.get("BOT_ACTOR", "")
-    if not actor_allowed(actor, operator=operator, bot_actor=bot_actor):
+    # Проверяем оба логина: actor (исходный) и triggering_actor (кто
+    # перезапустил). Достаточно одного чужого - отказ.
+    allowed = all(
+        actor_allowed(who, operator=operator, bot_actor=bot_actor)
+        for who in (actor, triggering_actor)
+    )
+    if not allowed:
         print(
-            f"::error::actor '{actor}' не вправе запускать этот workflow: "
+            f"::error::actor '{actor}' / triggering actor "
+            f"'{triggering_actor}' не вправе запускать этот workflow: "
             f"ожидается harness-бот '{bot_actor or '<не задан>'}' "
             "или HARNESS_OPERATOR",
             file=sys.stderr,
         )
         return 1
-    print(f"actor gate: '{actor}' разрешён")
+    print(f"actor gate: '{actor}' (triggering: '{triggering_actor}') разрешён")
     return 0
 
 

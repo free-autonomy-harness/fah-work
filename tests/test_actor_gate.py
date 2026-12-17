@@ -16,11 +16,14 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "actor_gate.py"
 BOT = "free-autonomy-harness-bot[bot]"
 OPERATOR = "octocat"
-GATE_ENV = ("ACTOR", "OPERATOR", "BOT_ACTOR")
+GATE_ENV = ("ACTOR", "TRIGGERING_ACTOR", "OPERATOR", "BOT_ACTOR")
 
 
 def run_gate(**env: str) -> subprocess.CompletedProcess[str]:
     clean = {key: value for key, value in os.environ.items() if key not in GATE_ENV}
+    # На первом запуске github.triggering_actor равен github.actor; re-run
+    # тесты передают TRIGGERING_ACTOR явно.
+    env.setdefault("TRIGGERING_ACTOR", env.get("ACTOR", ""))
     clean.update(env)
     return subprocess.run(
         [sys.executable, str(SCRIPT)],
@@ -88,6 +91,43 @@ class ActorGateTest(unittest.TestCase):
     def test_operator_of_another_repo_is_not_special(self) -> None:
         """Гейт сравнивает актора с OPERATOR, а не с любым «человеком»."""
         result = run_gate(ACTOR="someone-else", OPERATOR=OPERATOR, BOT_ACTOR=BOT)
+        self.assertEqual(result.returncode, 1)
+
+    # --- re-run: actor остаётся исходным, triggering_actor - новый --------
+
+    def test_rerun_of_bot_run_by_outsider_is_rejected(self) -> None:
+        """Re-run бот-прогона человеком с write: actor=бот, triggering=человек."""
+        result = run_gate(
+            ACTOR=BOT,
+            TRIGGERING_ACTOR="random-user",
+            OPERATOR=OPERATOR,
+            BOT_ACTOR=BOT,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::", result.stderr)
+
+    def test_rerun_of_bot_run_by_operator_is_allowed(self) -> None:
+        result = run_gate(
+            ACTOR=BOT,
+            TRIGGERING_ACTOR=OPERATOR,
+            OPERATOR=OPERATOR,
+            BOT_ACTOR=BOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rerun_by_operator_of_outsider_run_is_rejected(self) -> None:
+        """Проверяются оба логина: оператор не «отмывает» исходного актора."""
+        result = run_gate(
+            ACTOR="random-user",
+            TRIGGERING_ACTOR=OPERATOR,
+            OPERATOR=OPERATOR,
+            BOT_ACTOR=BOT,
+        )
+        self.assertEqual(result.returncode, 1)
+
+    def test_empty_triggering_actor_is_rejected(self) -> None:
+        """triggering_actor не пришёл - fail-closed, даже если actor бот."""
+        result = run_gate(ACTOR=BOT, TRIGGERING_ACTOR="", BOT_ACTOR=BOT)
         self.assertEqual(result.returncode, 1)
 
 

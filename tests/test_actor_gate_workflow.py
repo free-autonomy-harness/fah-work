@@ -17,6 +17,7 @@ WF_DIR = ROOT / ".github" / "workflows"
 GATE_NAME = "Actor gate"
 EXPECTED_ENV = {
     "ACTOR": "${{ github.actor }}",
+    "TRIGGERING_ACTOR": "${{ github.triggering_actor }}",
     "OPERATOR": "${{ vars.HARNESS_OPERATOR }}",
     "BOT_ACTOR": "${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}",
 }
