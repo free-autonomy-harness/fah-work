@@ -16,6 +16,44 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import test_user as tu  # noqa: E402
+import test_user_requests as tur  # noqa: E402
+
+
+def _open_request(
+    number: int,
+    title: str,
+    body: str,
+    *,
+    state: str = "open",
+    labels: list | None = None,
+    state_reason: str = "",
+) -> dict:
+    """Фикстура issue для reconcile_request_ledger (как их отдаёт GitHub)."""
+    return {
+        "id": 9000 + number,
+        "number": number,
+        "title": title,
+        "body": body,
+        "state": state,
+        "state_reason": state_reason,
+        "labels": labels or [],
+    }
+
+
+def _make_ledger(
+    issues: list[dict],
+    *,
+    alias: str = "",
+    parent_repo: str = "o/core",
+    parent_issue: int = 13,
+):
+    return tur.reconcile_request_ledger(
+        issues,
+        repo=parent_repo,
+        alias=alias,
+        parent_issue=parent_issue,
+        parent_repo=parent_repo,
+    )
 
 
 class VerdictParseTest(unittest.TestCase):
@@ -56,7 +94,15 @@ class VerdictParseTest(unittest.TestCase):
 
 
 class CapTest(unittest.TestCase):
-    def test_cap_limits_queued_tasks(self) -> None:
+    """U1 (T37): контракт pick_queued_tasks изменён осознанно.
+
+    Раньше cap обрезал сырой список задач ДО дедупа — дубли съедали
+    MAX_TASKS_PER_RUN и следующая создаваемая задача терялась. Теперь
+    pick_queued_tasks возвращает сырой список по приоритету без обрезки,
+    а cap применяется в annotate_findings ПОСЛЕ дедупа (CountersCapTest).
+    """
+
+    def test_pick_queued_tasks_returns_all_sorted_by_priority(self) -> None:
         verdict = {"tasks": [
             {"title": "низкий", "priority": "low"},
             {"title": "высокий", "priority": "high"},
@@ -68,15 +114,311 @@ class CapTest(unittest.TestCase):
             queued = tu.pick_queued_tasks(verdict)
         finally:
             tu.MAX_TASKS_PER_RUN = old
-        self.assertEqual([t["title"] for t in queued], ["высокий"])
+        # Кап больше не режет сырой список: все задачи доходят до annotate.
+        self.assertEqual(
+            [t["title"] for t in queued], ["высокий", "средний", "низкий"]
+        )
 
-    def test_cap_zero_queues_nothing(self) -> None:
+    def test_cap_zero_does_not_truncate_raw_list(self) -> None:
         old = tu.MAX_TASKS_PER_RUN
         try:
             tu.MAX_TASKS_PER_RUN = 0
-            self.assertEqual(tu.pick_queued_tasks({"tasks": [{"title": "x"}]}), [])
+            self.assertEqual(
+                [t["title"] for t in tu.pick_queued_tasks({"tasks": [{"title": "x"}]})],
+                ["x"],
+            )
         finally:
             tu.MAX_TASKS_PER_RUN = old
+
+
+class FindingsAnnotationTest(unittest.TestCase):
+    """T37 §2: Finding/badge_for/finding_counts/annotate_findings."""
+
+    def test_badges_are_literal_from_spec(self) -> None:
+        """U2: бейджи §2.5 дословно; рендер не расходится со status."""
+        self.assertEqual(tu.badge_for("confirmed"), "[confirmed]")
+        self.assertEqual(
+            tu.badge_for("unverified", "URL unreachable"),
+            "[unverified: URL unreachable]",
+        )
+        self.assertEqual(
+            tu.badge_for("contradicted", "live 200"), "[contradicted by live 200]"
+        )
+        self.assertEqual(tu.badge_for("historical_url"), "[historical URL]")
+        self.assertEqual(
+            tu.badge_for("duplicate", witness="o/core#244"), "[duplicate of #244]"
+        )
+        self.assertEqual(tu.badge_for("created"), "[created]")
+        self.assertEqual(tu.badge_for("would_create"), "[would create]")
+        self.assertEqual(tu.badge_for("create_blocked"), "[create blocked]")
+        # related_to_existing_repo — бейдж, не статус (§2.4)
+        self.assertEqual(
+            tu.badge_for("confirmed", "related_to_existing_repo"),
+            "[related to existing repo]",
+        )
+        # closed+harness:retry: кандидат создаётся заново, но помечен [retry]
+        self.assertEqual(
+            tu.badge_for("created", "harness:retry", "o/core#77"), "[retry]"
+        )
+        self.assertEqual(tu.badge_for("duplicate_repeat"), "[duplicate repeat]")
+
+    def test_finding_counts_derive_from_statuses(self) -> None:
+        """TC12 (unit): единственная функция счётчиков — из статусов §1.2."""
+        findings = [
+            tu.Finding("broken-1", "broken", "a", "confirmed"),
+            tu.Finding("missing-1", "missing", "c", "unverified", reason="URL unreachable"),
+            tu.Finding("missing-2", "missing", "h", "contradicted", reason="live 200"),
+            tu.Finding("missing-3", "missing", "u", "historical_url"),
+            tu.Finding("task-1", "task", "A", "duplicate", witness="o/core#77"),
+            tu.Finding("task-2", "task", "B", "created"),
+            tu.Finding("task-3", "task", "C", "would_create"),
+            tu.Finding("task-4", "task", "D", "create_blocked", reason="task cap reached"),
+        ]
+        self.assertEqual(tu.finding_counts(findings), {
+            "mismatches": 1,
+            "tasks_created": 1,
+            "would_create": 1,
+            "duplicates_suppressed": 1,
+            "dropped": 2,
+            "unverified": 1,
+        })
+
+    def test_broken_and_missing_never_get_duplicate_status(self) -> None:
+        """T14/TC6: точный повтор broken -> duplicate_repeat, не duplicate."""
+        verdict = {
+            "verdict": "continue",
+            "broken": ["кнопка сломана", "Кнопка СЛОМАНА!", "другое"],
+            "missing": ["x", "x"],
+            "tasks": [],
+        }
+        findings = tu.annotate_findings(verdict, None, dry_run=True)
+        repeats = []
+        for finding in findings:
+            if finding.kind in ("broken", "missing"):
+                self.assertNotEqual(finding.status, "duplicate")
+            if finding.status == "duplicate_repeat":
+                repeats.append(finding.text)
+        self.assertEqual(repeats, ["Кнопка СЛОМАНА!", "x"])
+
+    def test_exact_repeats_stay_in_list_and_are_not_counted(self) -> None:
+        """T14/TC1/TC7: 2 одинаковые + 1 разная -> 3 строки, Расхождений: 2."""
+        verdict = {
+            "verdict": "continue",
+            "broken": ["a", "a", "b"],
+            "missing": [],
+            "tasks": [],
+        }
+        findings = tu.annotate_findings(verdict, None, dry_run=True)
+        self.assertEqual([f.id for f in findings], ["broken-1", "broken-2", "broken-3"])
+        self.assertEqual(
+            [f.status for f in findings], ["confirmed", "duplicate_repeat", "confirmed"]
+        )
+        counts = tu.finding_counts(findings)
+        self.assertEqual(counts["mismatches"], 2)
+        self.assertEqual(counts["duplicates_suppressed"], 0)
+
+    def test_dispositions_annotate_status_reason_and_related_badge(self) -> None:
+        """§2.2/§2.4: URL- и repo-дисклеймеры -> статусы; related — бейдж."""
+        verdict = {
+            "verdict": "continue",
+            "broken": ["https://x.test/ лежит"],
+            "missing": [
+                "создать репозиторий",
+                "кнопка создания репозитория",
+                "новая фича",
+            ],
+            "tasks": [],
+        }
+        facts = {
+            "live_url": "https://x.test/",
+            "live_url_status": 200,
+            "repo_exists": True,
+        }
+        dispositions = tu.finding_dispositions(verdict, facts)
+        findings = tu.annotate_findings(
+            verdict, None, dry_run=True, dispositions=dispositions
+        )
+        by_text = {finding.text: finding for finding in findings}
+        self.assertEqual(by_text["https://x.test/ лежит"].status, "contradicted")
+        self.assertEqual(
+            by_text["https://x.test/ лежит"].badge, "[contradicted by live 200]"
+        )
+        self.assertEqual(by_text["создать репозиторий"].status, "contradicted")
+        self.assertEqual(
+            by_text["создать репозиторий"].badge, "[contradicted: existing repo]"
+        )
+        self.assertEqual(by_text["кнопка создания репозитория"].status, "confirmed")
+        self.assertEqual(
+            by_text["кнопка создания репозитория"].badge,
+            "[related to existing repo]",
+        )
+        counts = tu.finding_counts(findings)
+        self.assertEqual(counts["dropped"], 2)
+        # related-находка остаётся confirmed (§2.4) и считается в Расхождений
+        self.assertEqual(counts["mismatches"], 2)
+
+    def test_tasks_annotated_witness_then_cap_after_dedup(self) -> None:
+        """T15/TC4/TC8 (unit): дубль первым не съедает кап; overflow blocked."""
+        ledger = _make_ledger([
+            _open_request(77, "[test-user] Дубль", "Родитель: o/core#13\n\n## Что сделать\nуже есть"),
+        ])
+        verdict = {
+            "verdict": "new_tasks",
+            "tasks": [
+                {"title": "Дубль", "details": "уже есть", "priority": "high"},
+                {"title": "Задача B", "details": "сделать B", "priority": "medium"},
+                {"title": "Задача C", "details": "сделать C", "priority": "low"},
+            ],
+        }
+        results: dict[int, tur.DuplicateResult] = {}
+        created: list[int] = []
+        old = tu.MAX_TASKS_PER_RUN
+        try:
+            tu.MAX_TASKS_PER_RUN = 1
+            findings = tu.annotate_findings(
+                verdict,
+                ledger,
+                dry_run=False,
+                create_issue_cb=lambda index, task, identity, title, labels:
+                    created.append(index),
+                results_by_index=results,
+            )
+        finally:
+            tu.MAX_TASKS_PER_RUN = old
+        task_statuses = [f.status for f in findings if f.kind == "task"]
+        self.assertEqual(task_statuses, ["duplicate", "created", "create_blocked"])
+        self.assertEqual(
+            [f.reason for f in findings if f.kind == "task"][2], "task cap reached"
+        )
+        # cap=1 после дедупа: создан только B (индекс 1)
+        self.assertEqual(created, [1])
+        self.assertEqual(set(results), {0})
+        self.assertEqual(results[0].duplicate_of, "o/core#77")
+
+    def test_retry_candidate_gets_retry_badge_and_still_created(self) -> None:
+        """TC14 (unit): closed+harness:retry — не witness; кандидат [retry]."""
+        ledger = _make_ledger([
+            _open_request(
+                77, "[test-user] Дубль", "Родитель: o/core#13\n\n## Что сделать\nуже есть",
+                state="closed", state_reason="completed",
+                labels=[{"name": "harness:retry"}],
+            ),
+        ])
+        self.assertEqual(len(ledger.retries), 1)
+        self.assertEqual(len(ledger.comparable), 0)
+        verdict = {
+            "verdict": "new_tasks",
+            "tasks": [{"title": "Дубль", "details": "заново", "priority": "high"}],
+        }
+        created: list[int] = []
+        findings = tu.annotate_findings(
+            verdict, ledger, dry_run=False,
+            create_issue_cb=lambda index, *rest: created.append(index),
+        )
+        finding = findings[-1]
+        self.assertEqual(finding.status, "created")
+        self.assertEqual(finding.badge, "[retry]")
+        self.assertEqual(finding.witness, "o/core#77")
+        self.assertEqual(finding.reason, "harness:retry")
+        self.assertEqual(created, [0])
+
+    def test_reconcile_failure_blocks_all_tasks(self) -> None:
+        """§2.7/TC8: ledger None -> create_blocked у всех, cb не зовётся."""
+        verdict = {
+            "verdict": "new_tasks",
+            "tasks": [{"title": "x", "priority": "high"}, {"title": "y"}],
+        }
+        created: list[Any] = []
+        findings = tu.annotate_findings(
+            verdict, None, dry_run=False,
+            create_issue_cb=lambda *args: created.append(args),
+        )
+        self.assertEqual([f.status for f in findings], ["create_blocked", "create_blocked"])
+        self.assertTrue(all(f.reason for f in findings))
+        self.assertEqual(created, [])
+
+    def test_dry_run_would_create_and_no_cb_call(self) -> None:
+        """TC3 (unit): dry-run -> would_create/overflow blocked, ноль записей."""
+        ledger = _make_ledger([])
+        verdict = {
+            "verdict": "new_tasks",
+            "tasks": [
+                {"title": "B", "priority": "high"},
+                {"title": "C", "priority": "low"},
+            ],
+        }
+        old = tu.MAX_TASKS_PER_RUN
+        try:
+            tu.MAX_TASKS_PER_RUN = 1
+
+            def no_create(*args: Any) -> None:
+                raise AssertionError("cb must not run in dry-run")
+
+            findings = tu.annotate_findings(
+                verdict, ledger, dry_run=True, create_issue_cb=no_create
+            )
+        finally:
+            tu.MAX_TASKS_PER_RUN = old
+        task_findings = [f for f in findings if f.kind == "task"]
+        self.assertEqual([f.status for f in task_findings], ["would_create", "create_blocked"])
+        self.assertEqual([f.badge for f in task_findings], ["[would create]", "[create blocked]"])
+
+
+class FindingsArtifactTest(unittest.TestCase):
+    """T37 §5: test-user-findings.json — единственный writer, идемпотентность."""
+
+    def test_single_writer_and_idempotent_bytes(self) -> None:
+        """TC11: оба вызова (finally + конец main) байт-в-байт одинаковы."""
+        findings = [
+            tu.Finding("broken-1", "broken", "a", "confirmed", badge="[confirmed]"),
+            tu.Finding(
+                "task-1", "task", "A", "duplicate", reason="closed_done",
+                witness="o/core#286", badge="[duplicate of #286]",
+            ),
+        ]
+        counts = tu.finding_counts(findings)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            first = tu._write_run_artifacts(
+                out, parent_repo="o/core", ledger_view=None, ledger_error="",
+                duplicate_results=(), dry_run=False, findings=findings, counts=counts,
+            )
+            blob = {p.name: p.read_bytes() for p in sorted(out.glob("*.json"))}
+            second = tu._write_run_artifacts(
+                out, parent_repo="o/core", ledger_view=None, ledger_error="",
+                duplicate_results=(), dry_run=False, findings=findings, counts=counts,
+            )
+            again = {p.name: p.read_bytes() for p in sorted(out.glob("*.json"))}
+        self.assertEqual(blob, again)
+        self.assertEqual(
+            [p.name for p in first],
+            ["test-user-ledger.json", "test-user-dedup.json", "test-user-findings.json"],
+        )
+        self.assertEqual([p.name for p in second], [p.name for p in first])
+        data = json.loads(blob["test-user-findings.json"].decode("utf-8"))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["counts"], counts)
+        self.assertEqual(data["findings"][1]["badge"], "[duplicate of #286]")
+        self.assertEqual(data["findings"][1]["witness"], "o/core#286")
+
+    def test_empty_findings_form_on_run_error(self) -> None:
+        """U3/TC10: вердикта нет -> пустая форма с error, счётчики нули."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            tu._write_run_artifacts(
+                out, parent_repo="o/core", ledger_view=None, ledger_error="",
+                duplicate_results=(), dry_run=False, findings=(),
+                run_error="RuntimeError: llm exploded",
+            )
+            data = json.loads(
+                (out / "test-user-findings.json").read_text(encoding="utf-8")
+            )
+        self.assertEqual(data["findings"], [])
+        self.assertIn("llm exploded", data["error"])
+        self.assertEqual(data["counts"], {
+            "mismatches": 0, "tasks_created": 0, "would_create": 0,
+            "duplicates_suppressed": 0, "dropped": 0, "unverified": 0,
+        })
 
 
 class RenderTest(unittest.TestCase):
@@ -101,6 +443,80 @@ class RenderTest(unittest.TestCase):
         verdict = tu.parse_verdict('{"verdict": "done"}')
         text = tu.render_comment(verdict, live_url="https://x.test/", shots=[])
         self.assertIn("соответствует изначальному ишью", text)
+
+    def test_findings_mode_badges_summary_and_suppression(self) -> None:
+        """T37 §4.5: бейджи, witness-ссылка, строка подавления, сводка."""
+        verdict = tu.parse_verdict(json.dumps({
+            "verdict": "new_tasks",
+            "good": ["ок"],
+            "broken": ["кнопка сломана"],
+            "missing": [],
+            "tasks": [
+                {"title": "Дубль", "details": "уже есть", "priority": "high"},
+                {"title": "Задача B", "details": "сделать", "priority": "medium"},
+            ],
+        }))
+        findings = [
+            tu.Finding("broken-1", "broken", "кнопка сломана", "confirmed", badge="[confirmed]"),
+            tu.Finding("task-1", "task", "Дубль", "duplicate", reason="open_key",
+                       witness="o/core#77", badge="[duplicate of #77]"),
+            tu.Finding("task-2", "task", "Задача B", "created", badge="[created]"),
+        ]
+        text = tu.render_comment(
+            verdict, live_url="https://x.test/", shots=[], findings=findings,
+            counts=tu.finding_counts(findings),
+            duplicates=[{
+                "duplicate_of": "o/core#77", "state": "open", "state_reason": "",
+                "completed": False, "retry": False,
+                "url": "https://github.com/o/core/issues/77",
+            }],
+        )
+        self.assertIn("- кнопка сломана [confirmed]", text)
+        self.assertIn("[duplicate of #77] → o/core#77", text)
+        self.assertIn(
+            "- Подавлено как дубль: **Дубль** → o/core#77 (state=open, "
+            "state_reason=, completed=false, retry=false, "
+            "https://github.com/o/core/issues/77)",
+            text,
+        )
+        self.assertIn("- **Задача B** (medium): сделать [created]", text)
+        self.assertIn("### Сводка прогона", text)
+        self.assertIn("- Расхождений: 1", text)
+        self.assertIn("- Новых задач: 1", text)
+        self.assertIn("- Подавлено дублей: 1", text)
+        self.assertIn("- Отброшено: 0", text)
+        self.assertIn("- Не проверено: 0", text)
+        self.assertIn("- Подавлено: o/core#77", text)
+        self.assertIn("- URL: https://x.test/", text)
+        self.assertNotIn("- Retry:", text)
+
+    def test_findings_mode_prints_all_without_truncation(self) -> None:
+        """TC13: 13+ находок — все напечатаны, без срезки [:12]."""
+        verdict = tu.parse_verdict(json.dumps({
+            "verdict": "continue",
+            "broken": [f"поломка номер {i}" for i in range(13)],
+            "tasks": [],
+        }))
+        findings = tu.annotate_findings(verdict, None, dry_run=True)
+        text = tu.render_comment(
+            verdict, live_url="https://x.test/", shots=[], findings=findings
+        )
+        for i in range(13):
+            self.assertIn(f"- поломка номер {i} [confirmed]", text)
+        self.assertEqual(tu.finding_counts(findings)["mismatches"], 13)
+
+    def test_legacy_mode_without_findings_has_no_badges_or_summary(self) -> None:
+        """Совместимый режим (findings не передан): без бейджей/сводки."""
+        verdict = tu.parse_verdict(json.dumps({
+            "verdict": "continue",
+            "broken": [f"поломка {i}" for i in range(13)],
+            "tasks": [],
+        }))
+        text = tu.render_comment(verdict, live_url="https://x.test/", shots=[])
+        for i in range(13):
+            self.assertIn(f"- поломка {i}", text)
+        self.assertNotIn("### Сводка прогона", text)
+        self.assertNotIn("[confirmed]", text)
 
 
 class TaskBodyTest(unittest.TestCase):
@@ -1176,6 +1592,8 @@ class ReconcileBeforeLlmTest(unittest.TestCase):
                 (Path(tmp) / "test-user-ledger.json").read_text(encoding="utf-8"))
             dedup = json.loads(
                 (Path(tmp) / "test-user-dedup.json").read_text(encoding="utf-8"))
+            findings_artifact = json.loads(
+                (Path(tmp) / "test-user-findings.json").read_text(encoding="utf-8"))
             errors_text = (Path(tmp) / "review-errors.txt").read_text(
                 encoding="utf-8")
         self.assertIn("llm exploded", str(ctx.exception))
@@ -1187,6 +1605,12 @@ class ReconcileBeforeLlmTest(unittest.TestCase):
         self.assertEqual(ledger["requests"], [])
         self.assertTrue(dedup["reconciled"])
         self.assertEqual(dedup["duplicates"], [])
+        # T37/TC10: findings-артефакт тоже записан в finally — пустая форма
+        # с error (U3), create_issue не вызван.
+        self.assertTrue(findings_artifact["reconciled"])
+        self.assertEqual(findings_artifact["findings"], [])
+        self.assertIn("llm exploded", findings_artifact["error"])
+        self.assertEqual(findings_artifact["counts"]["tasks_created"], 0)
         self.assertIn("llm exploded", errors_text)
         self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
 
@@ -1498,6 +1922,49 @@ class DiaryNoteTest(unittest.TestCase):
             tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
         )
 
+    def test_diary_new_counter_lines_after_tasks(self) -> None:
+        """T37 §4.4: Подавлено дублей/Отброшено/Не проверено после «Новых задач»."""
+        verdict = {"verdict": "continue", "broken": ["a"], "missing": ["b", "c"], "tasks": []}
+        counts = {
+            "mismatches": 2, "tasks_created": 1, "would_create": 0,
+            "duplicates_suppressed": 1, "dropped": 1, "unverified": 1,
+        }
+        note = tu.render_diary_note(
+            verdict, live_url="https://example.test/", alias="sandbox",
+            issue_repo="o/core", issue=13, queued_count=0,
+            date_iso="2026-12-17", counts=counts, retries=["o/core#77"],
+        )
+        self.assertIn("- Расхождений: 2", note)  # confirmed, не сырое 3
+        self.assertIn("- Новых задач: 1", note)
+        self.assertIn("- Подавлено дублей: 1", note)
+        self.assertIn("- Отброшено: 1", note)
+        self.assertIn("- Не проверено: 1", note)
+        self.assertIn("- Retry: o/core#77 (harness:retry)", note)
+        # порядок §4.4: новые строки после «Новых задач»
+        self.assertLess(note.index("- Новых задач: 1"), note.index("- Подавлено дублей: 1"))
+        self.assertLess(note.index("- Подавлено дублей: 1"), note.index("- Отброшено: 1"))
+        self.assertLess(note.index("- Отброшено: 1"), note.index("- Не проверено: 1"))
+        self.assertLess(note.index("- Не проверено: 1"), note.index("- Retry: o/core#77"))
+        # без retries строки Retry нет
+        note_no_retry = tu.render_diary_note(
+            verdict, live_url="https://example.test/", alias="sandbox",
+            issue_repo="o/core", issue=13, queued_count=0,
+            date_iso="2026-12-17", counts=counts,
+        )
+        self.assertNotIn("- Retry:", note_no_retry)
+
+    def test_diary_dry_run_zero_created_tasks(self) -> None:
+        """§2.6: dry-run -> Новых задач: 0 при would_create-находках."""
+        verdict = {"verdict": "new_tasks", "broken": [], "missing": [], "tasks": [{"title": "B"}]}
+        note = tu.render_diary_note(
+            verdict, live_url="https://example.test/", alias="sandbox",
+            issue_repo="o/core", issue=13, queued_count=0,
+            date_iso="2026-12-17",
+            counts={"mismatches": 0, "tasks_created": 0, "would_create": 1,
+                    "duplicates_suppressed": 0, "dropped": 0, "unverified": 0},
+        )
+        self.assertIn("- Новых задач: 0", note)
+
     def test_parse_diary_fields_is_exact(self) -> None:
         fields = tu.parse_diary_fields(
             "- Проект: sandbox\n- Дата: 2026-12-04\n- Новых задач: 2\n"
@@ -1529,8 +1996,17 @@ class VerdictCommentDedupTest(unittest.TestCase):
     })
 
     def _comment(self, raw: str | None = None) -> str:
+        # T37: main рендерит вердикт в аннотированном режиме (findings +
+        # счётчики), поэтому дедуп-эталон строится тем же путём.
         verdict = tu.parse_verdict(raw or self.RAW)
-        return tu.render_comment(verdict, live_url="https://x.test/", shots=[])
+        findings = tu.annotate_findings(verdict, None, dry_run=True)
+        return tu.render_comment(
+            verdict,
+            live_url="https://x.test/",
+            shots=[],
+            findings=findings,
+            counts=tu.finding_counts(findings),
+        )
 
     def _run_main(self, gh: FakeGH, raw: str | None = None) -> None:
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -2158,6 +2634,385 @@ class UrlFactsTest(unittest.TestCase):
                 summary["finding_dispositions"][0]["disposition"], expected
             )
             self.assertEqual(summary["finding_dispositions"][0]["text"], text)
+
+
+class CountersCapTest(unittest.TestCase):
+    """T14/T15 end-to-end (§2.5/§2.6): cap после дедупа, счётчики из одного
+    аннотированного списка, подавление видимо, findings-артефакт без секретов."""
+
+    T15_VERDICT = json.dumps({
+        "verdict": "new_tasks",
+        "aligned_with_issue": True,
+        "good": ["ок"],
+        "broken": ["a", "a", "b"],
+        "missing": ["c", "https://x.test/ не открывается"],
+        "tasks": [
+            {"title": "Дубль", "details": "уже есть", "priority": "high"},
+            {"title": "Задача B", "details": "сделать B", "priority": "high"},
+            {"title": "Задача C", "details": "сделать C", "priority": "medium"},
+        ],
+    })
+
+    DUP_ISSUE = {
+        "id": 9077,
+        "number": 77,
+        "title": "[test-user] Дубль",
+        "body": "Родитель: o/core#13\n\n## Что сделать\nуже есть",
+        "state": "open",
+    }
+
+    def _run_main(
+        self,
+        gh: FakeGH,
+        verdict_raw: str,
+        *,
+        dry_run: bool = False,
+        max_tasks: int = 1,
+        extra_args: list[str] | None = None,
+        env_extra: dict[str, str] | None = None,
+    ) -> tuple[int, dict, dict]:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(
+                tu, "collect_screenshots", return_value=[]))
+            # live_url_status=0: находка d с текущим URL -> unverified (§2.2)
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(0, b"")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", return_value=(verdict_raw, "model", [])))
+            stack.enter_context(mock.patch.object(tu, "MAX_TASKS_PER_RUN", max_tasks))
+            stack.enter_context(mock.patch.dict(os.environ, {
+                "NVIDIA_API_KEY": "k", "GH_TOKEN": "t", **(env_extra or {}),
+            }))
+            out = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            rc = tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+                *(["--dry-run"] if dry_run else []),
+                *(extra_args or []),
+            ])
+            summary = json.loads(out.getvalue())
+            artifacts: dict[str, Any] = {}
+            for name in ("test-user-findings.json", "test-user-dedup.json",
+                         "test-user-ledger.json"):
+                path = Path(tmp) / name
+                artifacts[name] = (
+                    json.loads(path.read_text(encoding="utf-8"))
+                    if path.exists() else None
+                )
+        return rc, summary, artifacts
+
+    def _comment(self, gh: FakeGH) -> str:
+        return next(
+            body for body in gh.comment_bodies if tu.VERDICT_COMMENT_MARKER in body
+        )
+
+    def _diary(self, gh: FakeGH) -> str:
+        return next(body for body in gh.comment_bodies if tu.DIARY_MARKER in body)
+
+    def test_t14_three_findings_two_identical_three_lines(self) -> None:
+        """TC1/T14: 3 находки (2 одинаковые) -> 3 строки, Расхождений: 2."""
+        gh = FakeGH()
+        verdict = json.dumps({
+            "verdict": "continue", "broken": ["a", "a", "b"], "missing": [], "tasks": [],
+        })
+        rc, summary, artifacts = self._run_main(gh, verdict)
+        self.assertEqual(rc, 0)
+        broken = [f for f in summary["findings"] if f["kind"] == "broken"]
+        self.assertEqual(len(broken), 3)
+        self.assertEqual(
+            [f["status"] for f in broken], ["confirmed", "duplicate_repeat", "confirmed"]
+        )
+        self.assertEqual(summary["counts"]["mismatches"], 2)
+        comment = self._comment(gh)
+        section = comment.split("### Сломано/раздражает", 1)[1].split("###", 1)[0]
+        items = [line for line in section.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(items), 3)  # ничего не удалено
+        self.assertIn("- Расхождений: 2", comment)
+
+    def test_t15_live_cap_after_dedup_full_matrix(self) -> None:
+        """TC2/T15: MAX_TASKS_PER_RUN=1, dup(A)+create(B)+create(C)."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE)]
+        rc, summary, artifacts = self._run_main(
+            gh, self.T15_VERDICT, max_tasks=1, extra_args=["--diary-issue", "15"],
+        )
+        self.assertEqual(rc, 0)
+        findings = summary["findings"]
+        self.assertEqual(len(findings), 8)  # 3 broken + 2 missing + 3 tasks
+        task_by_id = {f["id"]: f for f in findings if f["kind"] == "task"}
+        self.assertEqual(task_by_id["task-1"]["status"], "duplicate")
+        self.assertEqual(task_by_id["task-1"]["witness"], "o/core#77")
+        self.assertEqual(task_by_id["task-2"]["status"], "created")
+        self.assertEqual(task_by_id["task-3"]["status"], "create_blocked")
+        self.assertEqual(task_by_id["task-3"]["reason"], "task cap reached")
+        missing_by_id = {f["id"]: f for f in findings if f["kind"] == "missing"}
+        self.assertEqual(missing_by_id["missing-2"]["status"], "unverified")
+        # Счётчики (§4.2/§4.3): один источник
+        self.assertEqual(summary["counts"], {
+            "mismatches": 3, "tasks_created": 1, "would_create": 0,
+            "duplicates_suppressed": 1, "dropped": 0, "unverified": 1,
+        })
+        self.assertEqual(
+            artifacts["test-user-findings.json"]["counts"], summary["counts"]
+        )
+        # T15 diary-поля точно такие, parse_diary_fields читает
+        fields = tu.parse_diary_fields(self._diary(gh))
+        self.assertEqual(fields["Расхождений"], "3")
+        self.assertEqual(fields["Новых задач"], "1")
+        self.assertEqual(fields["Подавлено дублей"], "1")
+        self.assertEqual(fields["Не проверено"], "1")
+        # queued: would_create только у B; C create_blocked с причиной
+        queued = summary["queued"]
+        self.assertEqual([q["would_create"] for q in queued], [False, True, False])
+        self.assertTrue(queued[2]["create_blocked"])
+        self.assertEqual(queued[2]["create_blocked_reason"], "task cap reached")
+        # Подавление видно человеку (§2.3-visibility)
+        comment = self._comment(gh)
+        self.assertIn("- Подавлено как дубль: **Дубль** → o/core#77", comment)
+        self.assertIn("(state=open, state_reason=, completed=false, retry=false, ", comment)
+        self.assertIn("### Сводка прогона", comment)
+        self.assertIn("- Подавлено дублей: 1", comment)
+
+    def test_t15_dry_run_would_create_vs_create_blocked(self) -> None:
+        """TC3: dry-run — B=would_create, C=create_blocked, ноль записей."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE)]
+        rc, summary, artifacts = self._run_main(gh, self.T15_VERDICT, dry_run=True)
+        self.assertEqual(rc, 0)
+        task_by_id = {f["id"]: f for f in summary["findings"] if f["kind"] == "task"}
+        self.assertEqual(task_by_id["task-2"]["status"], "would_create")
+        self.assertEqual(task_by_id["task-2"]["badge"], "[would create]")
+        self.assertEqual(task_by_id["task-3"]["status"], "create_blocked")
+        self.assertEqual(task_by_id["task-3"]["reason"], "task cap reached")
+        self.assertEqual(summary["counts"]["tasks_created"], 0)
+        self.assertEqual(summary["counts"]["would_create"], 1)
+        # queued[].would_create истинно только у B
+        self.assertEqual(
+            [q["would_create"] for q in summary["queued"]], [False, True, False]
+        )
+        # «Новых задач: 0» в дневниковой форме из тех же счётчиков
+        note = tu.render_diary_note(
+            tu.parse_verdict(self.T15_VERDICT), live_url="https://x.test/",
+            alias="", issue_repo="o/core", issue=13, queued_count=0,
+            date_iso="2026-12-17", counts=summary["counts"],
+        )
+        self.assertIn("- Новых задач: 0", note)
+        # ноль GitHub-записей
+        self.assertEqual(
+            [c for c in gh.calls if c[0] in ("create_issue", "comment", "add_sub_issue")],
+            [],
+        )
+
+    def test_duplicate_first_does_not_eat_cap(self) -> None:
+        """TC4: дубликат первым — cap=1 всё равно уходит следующей задаче."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE)]
+        verdict = json.dumps({
+            "verdict": "new_tasks",
+            "tasks": [
+                {"title": "Дубль", "details": "уже есть", "priority": "high"},
+                {"title": "Задача B", "details": "сделать B", "priority": "medium"},
+                {"title": "Задача C", "details": "сделать C", "priority": "low"},
+            ],
+        })
+        rc, summary, artifacts = self._run_main(gh, verdict, max_tasks=1)
+        self.assertEqual(rc, 0)
+        self.assertEqual([q["number"] for q in summary["queued"]], [77, 101, None])
+        self.assertEqual(
+            [c for c in gh.calls if c[0] == "create_issue"],
+            [("create_issue", "o/core", "[test-user] Задача B", ("harness:backlog",))],
+        )
+        self.assertEqual(summary["queued"][2]["create_blocked_reason"], "task cap reached")
+
+    def test_open_duplicate_is_not_suppression(self) -> None:
+        """TC5: collapsed open_duplicate — не подавление, счётчик не растёт."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE), {**dict(self.DUP_ISSUE), "id": 9078, "number": 78}]
+        verdict = json.dumps({
+            "verdict": "new_tasks",
+            "tasks": [{"title": "Дубль", "details": "уже есть", "priority": "high"}],
+        })
+        rc, summary, artifacts = self._run_main(gh, verdict, max_tasks=1)
+        self.assertEqual(rc, 0)
+        dedup = artifacts["test-user-dedup.json"]
+        open_dups = [d for d in dedup["duplicates"] if d["reason"] == "open_duplicate"]
+        self.assertEqual([d["duplicate_of"] for d in open_dups], ["o/core#77"])
+        # кандидат подавлен open-canonical #77 — witness-подавление, счётчик 1
+        self.assertEqual(summary["counts"]["duplicates_suppressed"], 1)
+        # facts.witnesses не содержит open_duplicate (правило уже в данных)
+        self.assertEqual(
+            [w["ref"] for w in summary["facts"]["witnesses"]], ["o/core#77"]
+        )
+
+    def test_alias_scope_out_of_scope_records_do_not_suppress(self) -> None:
+        """TC9: вне-scope записи не подавляют; счётчики только по in-scope."""
+        verdict = json.dumps({
+            "verdict": "new_tasks",
+            "tasks": [{"key": "thing", "title": "Thing", "details": "d", "priority": "high"}],
+        })
+
+        def marked(key: str) -> dict:
+            marker = json.dumps(
+                {"key": key, "title": "thing", "title_sha256": "s", "details_sha256": "d"},
+                sort_keys=True,
+            )
+            return {
+                "id": 9020, "number": 20, "title": "[console] Thing",
+                "body": f"<!-- harness-test-user-request v1 {marker} -->\n\nРодитель: o/core#13",
+                "state": "open",
+            }
+
+        gh = FakeGH()
+        gh.open_issues = [marked("other.thing")]
+        rc, summary, artifacts = self._run_main(
+            gh, verdict, max_tasks=1, extra_args=["--target-alias", "console"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [c for c in gh.calls if c[0] == "create_issue"],
+            [("create_issue", "o/core", "[console] Thing",
+              ("harness:backlog", "target:console"))],
+        )
+        self.assertEqual(summary["counts"]["duplicates_suppressed"], 0)
+        # in-scope запись с тем же key подавляет
+        gh2 = FakeGH()
+        gh2.open_issues = [marked("console.thing")]
+        rc2, summary2, artifacts2 = self._run_main(
+            gh2, verdict, max_tasks=1, extra_args=["--target-alias", "console"],
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual([c for c in gh2.calls if c[0] == "create_issue"], [])
+        self.assertEqual(summary2["counts"]["duplicates_suppressed"], 1)
+
+    def test_retry_lines_only_for_closed_harness_retry(self) -> None:
+        """TC14: Retry-строка/[] — только closed+label; open/reopened — нет."""
+        verdict = json.dumps({
+            "verdict": "new_tasks",
+            "tasks": [{"title": "Дубль", "details": "уже есть", "priority": "high"}],
+        })
+        # closed + harness:retry: witness пропущен, задача создана заново
+        gh = FakeGH()
+        gh.open_issues = [
+            {**dict(self.DUP_ISSUE), "state": "closed", "state_reason": "completed",
+             "labels": [{"name": "harness:retry"}]},
+        ]
+        rc, summary, artifacts = self._run_main(
+            gh, verdict, max_tasks=1, extra_args=["--diary-issue", "15"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["counts"]["tasks_created"], 1)
+        self.assertEqual(len(summary["dedup"]["retries"]), 1)
+        self.assertEqual(summary["dedup"]["retries"][0]["issue"], 77)
+        self.assertEqual(summary["dedup"]["retries"][0]["reason"], "harness:retry")
+        self.assertIn("- Retry: o/core#77 (harness:retry)", self._comment(gh))
+        self.assertIn("- Retry: o/core#77 (harness:retry)", self._diary(gh))
+        # open + harness:retry / reopened: retry=true в данных, Retry-строк нет
+        for extra in (
+            {"labels": [{"name": "harness:retry"}]},
+            {"state_reason": "reopened"},
+        ):
+            with self.subTest(open_variant=extra):
+                gh2 = FakeGH()
+                gh2.open_issues = [{**dict(self.DUP_ISSUE), **extra}]
+                rc2, summary2, artifacts2 = self._run_main(
+                    gh2, verdict, max_tasks=1, extra_args=["--diary-issue", "15"],
+                )
+                self.assertEqual(rc2, 0)
+                self.assertEqual(summary2["counts"]["duplicates_suppressed"], 1)
+                self.assertTrue(summary2["queued"][0]["retry"])
+                self.assertEqual(summary2["dedup"]["retries"], [])
+                self.assertNotIn("- Retry:", self._comment(gh2))
+                self.assertNotIn("- Retry:", self._diary(gh2))
+
+    def test_counts_single_source_artifact_summary_diary(self) -> None:
+        """TC12: counts в findings.json == сводке == diary-полям."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE)]
+        rc, summary, artifacts = self._run_main(
+            gh, self.T15_VERDICT, max_tasks=1, extra_args=["--diary-issue", "15"],
+        )
+        artifact_counts = artifacts["test-user-findings.json"]["counts"]
+        self.assertEqual(artifact_counts, summary["counts"])
+        comment = self._comment(gh)
+        summary_block = comment.split("### Сводка прогона", 1)[1]
+        summary_block = summary_block.split("<!-- harness-test-user v1 -->", 1)[0]
+        rendered = tu.parse_diary_fields(summary_block)
+        expected = {
+            "Расхождений": artifact_counts["mismatches"],
+            "Новых задач": artifact_counts["tasks_created"],
+            "Подавлено дублей": artifact_counts["duplicates_suppressed"],
+            "Отброшено": artifact_counts["dropped"],
+            "Не проверено": artifact_counts["unverified"],
+        }
+        for key, value in expected.items():
+            self.assertEqual(rendered[key], str(value), key)
+        diary_rendered = tu.parse_diary_fields(self._diary(gh))
+        for key, value in expected.items():
+            self.assertEqual(diary_rendered[key], str(value), key)
+
+    def test_thirteen_broken_all_printed_with_summary(self) -> None:
+        """TC13: 13 broken — все напечатаны; подавление и сводка на месте."""
+        gh = FakeGH()
+        texts = [f"поломка номер {i}" for i in range(13)]
+        verdict = json.dumps({
+            "verdict": "continue", "broken": texts, "missing": [], "tasks": [],
+        })
+        rc, summary, artifacts = self._run_main(
+            gh, verdict, max_tasks=1, extra_args=["--diary-issue", "15"],
+        )
+        self.assertEqual(rc, 0)
+        comment = self._comment(gh)
+        for text in texts:
+            self.assertIn(f"- {text} [confirmed]", comment)
+        self.assertEqual(len(artifacts["test-user-findings.json"]["findings"]), 13)
+        self.assertIn("### Сводка прогона", comment)
+
+    def test_findings_artifact_matches_comment_and_has_no_secrets(self) -> None:
+        """TC15: без токенов; тексты находок = то, что в публичном комментарии."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE)]
+        rc, summary, artifacts = self._run_main(
+            gh, self.T15_VERDICT, max_tasks=1, extra_args=["--diary-issue", "15"],
+            env_extra={"NVIDIA_API_KEY": "sk-nvidia-secret-token-123",
+                       "GH_TOKEN": "gh-token-secret-value-456"},
+        )
+        self.assertEqual(rc, 0)
+        findings_payload = artifacts["test-user-findings.json"]
+        raw = json.dumps(findings_payload, ensure_ascii=False)
+        self.assertNotIn("sk-nvidia-secret-token-123", raw)
+        self.assertNotIn("gh-token-secret-value-456", raw)
+        comment = self._comment(gh)
+        for finding in findings_payload["findings"]:
+            self.assertIn(finding["text"], comment)
+        # никаких тел issue/транскриптов в findings-артефакте
+        self.assertNotIn("## Что сделать", raw)
+
+    def test_queued_compat_fields_preserved(self) -> None:
+        """TC16: duplicate_reason = match-kind; v3-поля на месте; счётчики из статусов."""
+        gh = FakeGH()
+        gh.open_issues = [dict(self.DUP_ISSUE)]
+        rc, summary, artifacts = self._run_main(gh, self.T15_VERDICT, max_tasks=1)
+        self.assertEqual(rc, 0)
+        queued = summary["queued"]
+        # match-kind: legacy-запись с key-совпадением -> legacy_key
+        # (queued_duplicate_reason), v3-tier reason живёт в findings/dedup.
+        self.assertEqual(queued[0]["duplicate_reason"], "legacy_key")
+        self.assertEqual(queued[0]["state"], "open")
+        self.assertEqual(queued[0]["duplicate_of"], "o/core#77")
+        self.assertTrue(queued[0]["duplicate"])
+        self.assertFalse(queued[0]["resolved"])
+        self.assertEqual(queued[1]["state"], "open")
+        self.assertEqual(queued[1]["key"], queued[1]["key"])
+        self.assertTrue(queued[1]["sub_issue_linked"])
+        self.assertTrue(queued[2]["create_blocked"])
+        # счётчики из статусов, не из queued (queued[].would_create у созданных истинно)
+        self.assertEqual([q["would_create"] for q in queued], [False, True, False])
+        self.assertEqual(summary["counts"]["tasks_created"], 1)
+        self.assertEqual(summary["counts"]["duplicates_suppressed"], 1)
 
 
 if __name__ == "__main__":
