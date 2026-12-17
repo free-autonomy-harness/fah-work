@@ -66,8 +66,10 @@ _DETAILS_RE = re.compile(
 )
 # T40 proof parsing: the merge line of `merge_summary_block` carries the PR
 # URL and the merge SHA in backticks; the SPEC note carries a bare PR number.
+# The merge SHA is only the backticked token: a bare hex token could be the
+# PR number inside the URL (e.g. /pull/1234567).
 _PR_LINE_RE = re.compile(r"(?m)^[ \t]*-[ \t]*PR:[ \t]*(.+)$")
-_MERGE_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+_MERGE_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
 _PR_URL_RE = re.compile(r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/\d+")
 _SPEC_PR_RE = re.compile(r"(?m)^[ \t]*-[ \t]*PR:[ \t]*#(\d+)[ \t]*$")
 
@@ -207,6 +209,9 @@ class DuplicateResult:
     verified_kind: str = ""
     escalation: bool = False
     evidence: tuple[dict[str, str], ...] = ()
+    # Guard decision reason when it differs from the witness tier reason
+    # (block: "unresolved closed duplicate"; allow_regress: "verified_fix").
+    disposition_reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -235,6 +240,8 @@ class DuplicateResult:
             data["escalation"] = True
         if self.evidence:
             data["evidence"] = [dict(item) for item in self.evidence]
+        if self.disposition_reason:
+            data["disposition_reason"] = self.disposition_reason
         return data
 
     @classmethod
@@ -268,6 +275,13 @@ class DuplicateResult:
             verified_kind=disposition.verified_kind if disposition else "",
             escalation=bool(disposition and disposition.escalation),
             evidence=disposition.evidence if disposition else (),
+            # N2: keep the guard reason when it is not already the witness
+            # tier reason; suppress entries stay byte-identical to v3.
+            disposition_reason=(
+                disposition.reason
+                if disposition is not None and disposition.reason != witness.reason
+                else ""
+            ),
         )
 
     @classmethod
@@ -901,7 +915,7 @@ def _merge_sha_from_comment(body: str) -> str:
     if not match:
         return ""
     sha = _MERGE_SHA_RE.search(match.group(1))
-    return sha.group(0) if sha else ""
+    return sha.group(1) if sha else ""
 
 
 def extract_verified_fix(
@@ -915,8 +929,8 @@ def extract_verified_fix(
     Returns ``(verified_fix, verified_kind)``:
 
     - ``merge_sha``: a bot comment carrying ``## Harness: готово`` with a
-      merge line; the first 7-40 char hex token of that line is the merge SHA
-      (as found, not normalized), and ``verified_fix`` is
+      merge line; the backticked 7-40 char hex token of that line is the merge
+      SHA (as found, not normalized), and ``verified_fix`` is
       ``<pr-repo or repo>@<sha>``.
     - ``spec_accepted``: a bot ``render_spec_merge_note`` comment stating the
       SPEC PR really merged (``слит автоматически``); ``verified_fix`` is
@@ -992,6 +1006,33 @@ def disposition_for(
     )
 
 
+def _block_evidence(
+    record: RequestRecord,
+    *,
+    verified_fix: str,
+    verified_kind: str,
+    comments_fetched: bool,
+) -> dict[str, str]:
+    """Brief conservative evidence for one closed witness that blocks.
+
+    Names only what was checked and its outcome: never comment bodies,
+    titles or other free text from GitHub.
+    """
+    if not record.completed:
+        proof = "closed_without_done"
+    elif verified_fix:
+        proof = f"live_proof:{verified_kind}" if verified_kind else "live_proof"
+    elif comments_fetched:
+        proof = "done_without_live_proof"
+    else:
+        proof = "comments_not_fetched"
+    return {
+        "ref": record.ref,
+        "done": "yes" if record.completed else "no",
+        "proof": proof,
+    }
+
+
 _DISPOSITION_RANK = {"allow": 0, "suppress": 1, "allow_regress": 2, "block": 3}
 
 
@@ -1023,25 +1064,41 @@ def select_witness_with_disposition(
         return witness, Disposition(action="suppress", reason=witness.reason)
     comments_map = comments_by_ref or {}
     dispositions: list[Disposition] = []
+    evidence: list[dict[str, str]] = []
     for record in (witness.primary, *witness.also):
         if record.state != "closed":
             continue
+        comments = comments_map.get(record.ref)
         verified_fix, verified_kind = extract_verified_fix(
-            comments_map.get(record.ref, ()),
+            comments or (),
             bot_login=bot_login,
             repo=record.repo,
         )
-        dispositions.append(
-            disposition_for(
-                candidate,
-                record,
-                verified_fix=verified_fix,
-                verified_kind=verified_kind,
-            )
+        disposition = disposition_for(
+            candidate,
+            record,
+            verified_fix=verified_fix,
+            verified_kind=verified_kind,
         )
+        if disposition.create_blocked:
+            # N3: block-path evidence only (resolved/suppress paths stay
+            # empty), one brief entry per witness that blocks.
+            evidence.append(
+                _block_evidence(
+                    record,
+                    verified_fix=verified_fix,
+                    verified_kind=verified_kind,
+                    comments_fetched=record.ref in comments_map
+                    and comments is not None,
+                )
+            )
+        dispositions.append(disposition)
     if not dispositions:
         return witness, Disposition(action="suppress", reason=witness.reason)
-    return witness, max(dispositions, key=_disposition_rank)
+    best = max(dispositions, key=_disposition_rank)
+    if best.create_blocked and evidence:
+        best = replace(best, evidence=tuple(evidence))
+    return witness, best
 
 
 def queued_duplicate_reason(witness: Witness) -> str:
