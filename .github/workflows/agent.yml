@@ -76,6 +76,7 @@ jobs:
       slot: ${{ steps.key-slot.outputs.slot }}
       slots: ${{ steps.key-slot.outputs.slots }}
       budget: ${{ steps.key-slot.outputs.budget }}
+      timeout: ${{ steps.key-slot.outputs.timeout }}
     steps:
       - name: Resolve key slot
         id: key-slot
@@ -94,13 +95,17 @@ jobs:
             SLOT=$((ISSUE_N % SLOTS))
             if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
           fi
-          # Общий бюджет цепочки выводится из лимита job'а: 20 мин запаса на
-          # setup, загрузку артефакта и уборку. GitHub expressions не умеют
-          # арифметику, поэтому считаем здесь.
+          # Лимит job'а и общий бюджет цепочки считаются из одного значения:
+          # этот шаг — единственный, кто читает и валидирует
+          # HARNESS_AGENT_TIMEOUT_MINUTES. timeout уходит в agent.timeout-minutes
+          # (fromJSON строки), budget = лимит минус 20 мин запаса на setup,
+          # загрузку артефакта и уборку. Мусор или значение <= 20 минут не
+          # роняют прогон и не урезают job: они сводятся к штатным 360.
           JOB_MINUTES="${JOB_TIMEOUT_MINUTES:-360}"
           if ! [[ "$JOB_MINUTES" =~ ^[0-9]+$ ]] || [ "$JOB_MINUTES" -le 20 ]; then JOB_MINUTES=360; fi
           echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
           echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
+          echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"
           echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
           echo "slot $SLOT of $SLOTS for issue ${ISSUE}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
 
@@ -112,7 +117,9 @@ jobs:
       group: work-agent-slot-${{ needs.plan.outputs.slot }}
       cancel-in-progress: false
     # На GitHub-hosted лимит всё равно 360; переменная помогает на self-hosted.
-    timeout-minutes: ${{ fromJSON(vars.HARNESS_AGENT_TIMEOUT_MINUTES || '360') }}
+    # Значение уже нормализовано в plan (единственная валидация), поэтому здесь
+    # только fromJSON: timeout-minutes требует число, а output'ы — строки.
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.timeout) }}
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
       # P5.2: одно фактическое значение для Build prompt (features.json)

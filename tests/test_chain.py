@@ -66,12 +66,26 @@ class ChainTest(unittest.TestCase):
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
-        match = re.search(
-            r"timeout-minutes:\s*\$\{\{\s*fromJSON\(vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*'(\d+)'\)",
+        # Один источник значения: plan читает переменную, нормализует её и
+        # отдаёт output; job-level timeout только приводит строку к числу.
+        self.assertIsNotNone(
+            re.search(
+                r"timeout-minutes:\s*\$\{\{\s*fromJSON\(needs\.plan\.outputs\.timeout\)\s*\}\}",
+                workflow,
+            ),
+            "agent.yml: timeout job'а должен брать нормализованный output plan",
+        )
+        self.assertEqual(
+            workflow.count("vars.HARNESS_AGENT_TIMEOUT_MINUTES"),
+            1,
+            "agent.yml: HARNESS_AGENT_TIMEOUT_MINUTES должен читаться только в plan",
+        )
+        default = re.search(
+            r"JOB_TIMEOUT_MINUTES:\s*\$\{\{\s*vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*'(\d+)'\s*\}\}",
             workflow,
         )
-        self.assertIsNotNone(match, "agent.yml: не найден лимит job'а в минутах")
-        job_minutes = int(match.group(1))
+        self.assertIsNotNone(default, "agent.yml: не найден дефолт лимита job'а в минутах")
+        job_minutes = int(default.group(1))
         total = sum(int(r["timeout_seconds"]) for r in chain)
         self.assertLess(
             total / 60,

@@ -206,9 +206,14 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertIn("% SLOTS", script)
         self.assertIn("-eq 0", script)
         self.assertIn("SLOT=$SLOTS", script)
-        # Нормализованный KEY_SLOTS и бюджет цепочки уходят в outputs.
+        # Нормализованный KEY_SLOTS, лимит job'а и бюджет цепочки уходят в outputs.
         self.assertIn('echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"', script)
         self.assertIn('"budget=$(( (JOB_MINUTES - 20) * 60 ))"', script)
+        self.assertEqual(
+            self.doc["jobs"]["plan"]["outputs"]["timeout"],
+            "${{ steps.key-slot.outputs.timeout }}",
+        )
 
     def test_secret_lookup_uses_resolved_slot_and_fails_closed(self) -> None:
         steps = self.doc["jobs"]["agent"]["steps"]
