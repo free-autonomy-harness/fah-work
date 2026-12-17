@@ -35,6 +35,18 @@ DONE_LABEL = "harness:done"
 # duplicate witness, so a fresh request with the same key may be created.
 # Reopening the closed issue is the other explicit retry route.
 RETRY_LABEL = "harness:retry"
+# T40 recreate-guard: a repeated finding matched a closed request that has no
+# live proof of resolution.  Creation is blocked with this exact reason (never
+# silently suppressed) and the run must escalate by a witness comment on the
+# parent review issue.
+UNRESOLVED_CLOSED_REASON = "unresolved closed duplicate"
+DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
+# Markers of the two bot comments that can carry live resolution proof:
+# publish's merge summary ("- PR: <url> (`<merge sha>`)") and the SPEC note
+# ("слит автоматически" only when the SPEC PR really merged).
+HARNESS_DONE_MARKER = "## Harness: готово"
+SPEC_MERGE_NOTE_MARKER = "## SPEC: снимок требований передан в проект"
+SPEC_MERGED_MARKER = "слит автоматически"
 
 _CREATE_TERMS = {
     "add", "create", "creation", "implement", "добавить", "добавим",
@@ -60,6 +72,14 @@ _MARKER_RE = re.compile(
 _DETAILS_RE = re.compile(
     r"(?ms)^##\s+Что сделать[ \t]*\r?\n(.*?)(?=^##\s+(?:Done when|Мета)\b|\Z)"
 )
+# T40 proof parsing: the merge line of `merge_summary_block` carries the PR
+# URL and the merge SHA in backticks; the SPEC note carries a bare PR number.
+# The merge SHA is only the backticked token: a bare hex token could be the
+# PR number inside the URL (e.g. /pull/1234567).
+_PR_LINE_RE = re.compile(r"(?m)^[ \t]*-[ \t]*PR:[ \t]*(.+)$")
+_MERGE_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`")
+_PR_URL_RE = re.compile(r"https?://github\.com/([^/\s]+/[^/\s]+)/pull/\d+")
+_SPEC_PR_RE = re.compile(r"(?m)^[ \t]*-[ \t]*PR:[ \t]*#(\d+)[ \t]*$")
 
 
 def normalize_text(value: str, *, limit: int | None = None) -> str:
@@ -234,9 +254,18 @@ class DuplicateResult:
     completed: bool = False
     url: str = ""
     retry: bool = False
+    # T40 recreate-guard: filled from a Disposition when one was computed.
+    recreate_guard: bool = False
+    verified_fix: str = ""
+    verified_kind: str = ""
+    escalation: bool = False
+    evidence: tuple[dict[str, str], ...] = ()
+    # Guard decision reason when it differs from the witness tier reason
+    # (block: "unresolved closed duplicate"; allow_regress: "verified_fix").
+    disposition_reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "key": self.key,
             "reason": self.reason,
             "match": self.match,
@@ -249,12 +278,36 @@ class DuplicateResult:
             "url": self.url,
             "retry": self.retry,
         }
+        # T40 fields are emitted only when non-default, so the artifact keeps
+        # the v2 shape for every entry without guard data (old consumers see
+        # no change; new consumers read the guard).  DEDUP_VERSION stays 2.
+        if self.recreate_guard:
+            data["recreate_guard"] = True
+        if self.verified_fix:
+            data["verified_fix"] = self.verified_fix
+        if self.verified_kind:
+            data["verified_kind"] = self.verified_kind
+        if self.escalation:
+            data["escalation"] = True
+        if self.evidence:
+            data["evidence"] = [dict(item) for item in self.evidence]
+        if self.disposition_reason:
+            data["disposition_reason"] = self.disposition_reason
+        return data
 
     @classmethod
     def from_witness(
-        cls, witness: Witness, *, key: str
+        cls,
+        witness: Witness,
+        *,
+        key: str,
+        disposition: Disposition | None = None,
     ) -> DuplicateResult:
-        """Dedup entry for a suppressed candidate, from its primary witness."""
+        """Dedup entry for a suppressed/blocked candidate, from its witness.
+
+        ``disposition`` is optional: the v2 call shape (no disposition)
+        keeps the v2 field set unchanged.
+        """
         primary = witness.primary
         return cls(
             key=key,
@@ -268,6 +321,18 @@ class DuplicateResult:
             completed=primary.completed,
             url=primary.url,
             retry=primary.retry,
+            recreate_guard=bool(disposition and disposition.recreate_guard),
+            verified_fix=disposition.verified_fix if disposition else "",
+            verified_kind=disposition.verified_kind if disposition else "",
+            escalation=bool(disposition and disposition.escalation),
+            evidence=disposition.evidence if disposition else (),
+            # N2: keep the guard reason when it is not already the witness
+            # tier reason; suppress entries stay byte-identical to v3.
+            disposition_reason=(
+                disposition.reason
+                if disposition is not None and disposition.reason != witness.reason
+                else ""
+            ),
         )
 
     @classmethod
@@ -849,6 +914,244 @@ def select_witness(
     )
 
 
+@dataclass(frozen=True)
+class Disposition:
+    """T40 classification of a repeated finding against one witness record.
+
+    ``action`` is one of ``allow`` (no witness), ``suppress`` (open duplicate,
+    unchanged v3 rule), ``block`` (recreate-guard: a closed request without
+    live proof of resolution) or ``allow_regress`` (closed *resolved* request:
+    a new issue is allowed as a regression, witness attached).
+
+    ``resolved`` in UVA-4 terms is ``closed and harness:done and
+    verified_fix != ""``: the done label alone is not a proof.  A blocked
+    disposition always carries ``escalation=True``: the absence of a fix is a
+    finding, never a silent suppression.
+    """
+
+    action: str = "allow"
+    reason: str = ""
+    recreate_guard: bool = False
+    verified_fix: str = ""
+    verified_kind: str = ""
+    escalation: bool = False
+    evidence: tuple[dict[str, str], ...] = ()
+
+    @property
+    def create_blocked(self) -> bool:
+        return self.action == "block"
+
+    def as_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "action": self.action,
+            "reason": self.reason,
+            "recreate_guard": self.recreate_guard,
+            "verified_fix": self.verified_fix,
+            "verified_kind": self.verified_kind,
+            "escalation": self.escalation,
+        }
+        if self.evidence:
+            data["evidence"] = [dict(item) for item in self.evidence]
+        return data
+
+
+def _comment_login(comment: dict[str, Any]) -> str:
+    user = comment.get("user")
+    return str(user.get("login") or "") if isinstance(user, dict) else ""
+
+
+def _merge_sha_from_comment(body: str) -> str:
+    """Merge SHA from the ``- PR: <url> (`<sha>`)`` line of a merge summary."""
+    match = _PR_LINE_RE.search(body)
+    if not match:
+        return ""
+    sha = _MERGE_SHA_RE.search(match.group(1))
+    return sha.group(1) if sha else ""
+
+
+def extract_verified_fix(
+    comments: Iterable[dict[str, Any]],
+    *,
+    bot_login: str = DEFAULT_BOT_LOGIN,
+    repo: str = "",
+) -> tuple[str, str]:
+    """Live resolution proof from the witness issue's own bot comments.
+
+    Returns ``(verified_fix, verified_kind)``:
+
+    - ``merge_sha``: a bot comment carrying ``## Harness: готово`` with a
+      merge line; the backticked 7-40 char hex token of that line is the merge
+      SHA (as found, not normalized), and ``verified_fix`` is
+      ``<pr-repo or repo>@<sha>``.
+    - ``spec_accepted``: a bot ``render_spec_merge_note`` comment stating the
+      SPEC PR really merged (``слит автоматически``); ``verified_fix`` is
+      ``<repo>#<pr> (spec merged)``.
+
+    Only comments authored by ``bot_login`` count.  The ``harness:done``
+    label alone, user comments and arbitrary bot comments are *not* proof:
+    the result is ``("", "")`` = "not confirmed".  ``repo`` is an optional
+    fallback when the comment itself does not name the repository.
+    """
+    merge_fix = ""
+    spec_fix = ""
+    for comment in comments or ():
+        if not isinstance(comment, dict) or _comment_login(comment) != bot_login:
+            continue
+        body = str(comment.get("body") or "")
+        if HARNESS_DONE_MARKER in body and not merge_fix:
+            sha = _merge_sha_from_comment(body)
+            if sha:
+                pr_repo_match = _PR_URL_RE.search(body)
+                pr_repo = pr_repo_match.group(1) if pr_repo_match else repo
+                merge_fix = f"{pr_repo}@{sha}" if pr_repo else sha
+        if SPEC_MERGE_NOTE_MARKER in body and not spec_fix:
+            number = _SPEC_PR_RE.search(body)
+            if number and SPEC_MERGED_MARKER in body:
+                pr = number.group(1)
+                spec_fix = f"{repo}#{pr} (spec merged)" if repo else f"#{pr} (spec merged)"
+    if merge_fix:
+        return merge_fix, "merge_sha"
+    if spec_fix:
+        return spec_fix, "spec_accepted"
+    return "", ""
+
+
+def disposition_for(
+    candidate: RequestIdentity,
+    record: RequestRecord,
+    *,
+    verified_fix: str = "",
+    verified_kind: str = "",
+) -> Disposition:
+    """Disposition matrix for a repeated finding matched by ``record``.
+
+    - open record: ``suppress`` (v3 duplicate rule, guard not engaged);
+    - closed retry event: ``allow`` (retry semantics, v3 unchanged);
+    - closed without ``harness:done``: ``block`` + recreate-guard;
+    - closed with ``harness:done`` but no live ``verified_fix``: behaves
+      unresolved -> ``block`` + recreate-guard (the label is not proof);
+    - closed with ``harness:done`` and ``verified_fix``: ``allow_regress``.
+
+    The classification is deterministic and independent of any desired
+    verdict: no fix found means a finding, not suppression.
+    """
+    if record.retry_event:
+        return Disposition(action="allow", reason="retry")
+    if record.state != "closed":
+        match = _match_kind(candidate, record) or "key"
+        return Disposition(action="suppress", reason=_witness_reason(record, match))
+    if not record.completed or not verified_fix:
+        return Disposition(
+            action="block",
+            reason=UNRESOLVED_CLOSED_REASON,
+            recreate_guard=True,
+            escalation=True,
+            verified_fix=verified_fix,
+            verified_kind=verified_kind,
+        )
+    return Disposition(
+        action="allow_regress",
+        reason="verified_fix",
+        verified_fix=verified_fix,
+        verified_kind=verified_kind,
+    )
+
+
+def _block_evidence(
+    record: RequestRecord,
+    *,
+    verified_fix: str,
+    verified_kind: str,
+    comments_fetched: bool,
+) -> dict[str, str]:
+    """Brief conservative evidence for one closed witness that blocks.
+
+    Names only what was checked and its outcome: never comment bodies,
+    titles or other free text from GitHub.
+    """
+    if not record.completed:
+        proof = "closed_without_done"
+    elif verified_fix:
+        proof = f"live_proof:{verified_kind}" if verified_kind else "live_proof"
+    elif comments_fetched:
+        proof = "done_without_live_proof"
+    else:
+        proof = "comments_not_fetched"
+    return {
+        "ref": record.ref,
+        "done": "yes" if record.completed else "no",
+        "proof": proof,
+    }
+
+
+_DISPOSITION_RANK = {"allow": 0, "suppress": 1, "allow_regress": 2, "block": 3}
+
+
+def _disposition_rank(disposition: Disposition) -> int:
+    return _DISPOSITION_RANK.get(disposition.action, 0)
+
+
+def select_witness_with_disposition(
+    candidate: RequestIdentity,
+    records: Iterable[RequestRecord],
+    *,
+    comments_by_ref: Mapping[str, Iterable[dict[str, Any]]] | None = None,
+    bot_login: str = DEFAULT_BOT_LOGIN,
+) -> tuple[Witness | None, Disposition]:
+    """``select_witness`` plus a T40 disposition backed by live proof.
+
+    ``comments_by_ref`` maps ``repo#issue`` to that issue's comments (the
+    bounded fetch belongs to the caller).  A missing entry means "not
+    confirmed" -> fail-closed ``block``, never a silent create.
+
+    For a group of matched closed records the worst guard outcome wins:
+    one unresolved witness blocks even when another witness has proof
+    (conflicting evidence).  An open primary stays a v3 ``suppress``.
+    """
+    witness = select_witness(candidate, records)
+    if witness is None:
+        return None, Disposition(action="allow")
+    if witness.primary.state != "closed":
+        return witness, Disposition(action="suppress", reason=witness.reason)
+    comments_map = comments_by_ref or {}
+    dispositions: list[Disposition] = []
+    evidence: list[dict[str, str]] = []
+    for record in (witness.primary, *witness.also):
+        if record.state != "closed":
+            continue
+        comments = comments_map.get(record.ref)
+        verified_fix, verified_kind = extract_verified_fix(
+            comments or (),
+            bot_login=bot_login,
+            repo=record.repo,
+        )
+        disposition = disposition_for(
+            candidate,
+            record,
+            verified_fix=verified_fix,
+            verified_kind=verified_kind,
+        )
+        if disposition.create_blocked:
+            # N3: block-path evidence only (resolved/suppress paths stay
+            # empty), one brief entry per witness that blocks.
+            evidence.append(
+                _block_evidence(
+                    record,
+                    verified_fix=verified_fix,
+                    verified_kind=verified_kind,
+                    comments_fetched=record.ref in comments_map
+                    and comments is not None,
+                )
+            )
+        dispositions.append(disposition)
+    if not dispositions:
+        return witness, Disposition(action="suppress", reason=witness.reason)
+    best = max(dispositions, key=_disposition_rank)
+    if best.create_blocked and evidence:
+        best = replace(best, evidence=tuple(evidence))
+    return witness, best
+
+
 def queued_duplicate_reason(witness: Witness) -> str:
     """Match-kind label kept in ``queued[].duplicate_reason`` for compatibility.
 
@@ -938,29 +1241,49 @@ def write_duplicate_results(
     reconciled: bool,
     error: str = "",
     retries: Iterable[RequestRecord] = (),
+    counts: dict[str, Any] | None = None,
 ) -> None:
     """Write the compact run-level explanation of suppressed duplicates.
 
     ``retries[]`` lists only closed ``harness:retry`` events (sorted by
     issue number); open retry/reopened records are witnesses, not events.
+
+    T40 keeps ``version`` at 2 (backward compatible): each entry only gains
+    the guard fields when they are set, and the run-level block adds
+    ``recreate_guard`` (blocked/escalated) plus ``verified_resolved``.
+    ``counts`` is an optional T37 counter block passed through verbatim.
+    Serialization is ``sort_keys`` so an unchanged world gives byte-equal
+    artifacts (idempotency).
     """
+    materialized = list(results)
     payload: dict[str, Any] = {
         "version": DEDUP_VERSION,
         "repo": repo,
         "dry_run": bool(dry_run),
         "reconciled": bool(reconciled),
-        "duplicates": [result.as_dict() for result in results],
+        "duplicates": [result.as_dict() for result in materialized],
         "retries": [
             retry_entry(record)
             for record in sorted(retries, key=lambda item: item.issue)
         ],
+        "recreate_guard": {
+            "blocked": sum(1 for result in materialized if result.recreate_guard),
+            "escalated": sum(1 for result in materialized if result.escalation),
+        },
+        "verified_resolved": sum(
+            1
+            for result in materialized
+            if result.verified_fix and not result.recreate_guard
+        ),
     }
+    if counts is not None:
+        payload["counts"] = dict(counts)
     if error:
         payload["error"] = error
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
     temporary.replace(path)

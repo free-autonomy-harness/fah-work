@@ -131,6 +131,65 @@ def legacy_issue(
     }
 
 
+BOT = tur.DEFAULT_BOT_LOGIN
+
+
+def bot_comment(body: str, *, login: str = BOT, id: int = 1) -> dict:
+    return {"id": id, "user": {"login": login}, "body": body}
+
+
+def merged_comment(
+    sha: str = "abcdef123456",
+    *,
+    pr: int = 77,
+    repo: str = "o/core",
+    extra: str = "",
+    login: str = BOT,
+) -> dict:
+    """Bot merge summary in the live ``merge_summary_block`` shape."""
+    body = (
+        "## Harness: готово\n\n"
+        "### Сделано\n\n"
+        f"- Задача: Fix the thing\n"
+        f"- PR: https://github.com/{repo}/pull/{pr} (`{sha}`)\n"
+        "- Маршрут: `coder`\n"
+    )
+    if extra:
+        body += extra
+    return bot_comment(body, login=login)
+
+
+def spec_comment(pr: int = 42, *, merged: bool = True) -> dict:
+    """Bot SPEC note rendered by the live ``render_spec_merge_note``."""
+    spec: dict = {"pr": pr}
+    if merged:
+        spec["merged"] = True
+    else:
+        spec["skipped"] = True
+        spec["reason"] = "SPEC уже совпадает"
+    return bot_comment(tu.render_spec_merge_note(spec))
+
+
+def recreate_candidate(
+    key: str = "console.create_repository",
+    title: str = "[console] Another request",
+    details: str = "other details",
+) -> tur.RequestIdentity:
+    return tur.request_identity(
+        {"key": key, "title": title, "details": details},
+        alias="console",
+        title=title,
+        details=details,
+    )
+
+
+def recreate_view(*issues: dict) -> tur.LedgerView:
+    return tur.reconcile_request_ledger(
+        list(issues), repo="o/core", alias="console",
+        parent_issue=48, parent_repo="o/core",
+    )
+
+
 class RequestLedgerRegressionTest(unittest.TestCase):
     """The twelve audit regressions plus the real #64/#236 case."""
 
@@ -1576,6 +1635,29 @@ class RequestLedgerRegressionTest(unittest.TestCase):
         return rc, json.loads(output.getvalue())
 
 
+    def test_closed_rejected_no_longer_silently_suppresses(self) -> None:
+        # T40 regression: the v3 witness still suppresses, but a match on a
+        # closed-unresolved request is now classified as a recreate-guard
+        # block with escalation instead of a silent suppression.
+        rejected = marked_issue(
+            244, "[console] Rejected", "old details",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        view = recreate_view(rejected)
+        candidate = recreate_candidate()
+        witness = tur.select_witness(candidate, view.comparable)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.reason, "closed_rejected")
+        disposition = tur.disposition_for(candidate, witness.primary)
+        self.assertEqual(disposition.action, "block")
+        self.assertTrue(disposition.create_blocked)
+        self.assertEqual(disposition.reason, tur.UNRESOLVED_CLOSED_REASON)
+        self.assertEqual(disposition.reason, "unresolved closed duplicate")
+        self.assertTrue(disposition.recreate_guard)
+        self.assertTrue(disposition.escalation)
+
+
 class RepoRenameNormalizationTest(unittest.TestCase):
     """B T38: rename normalization of parent markers (spec §4, TC1–TC16).
 
@@ -2052,6 +2134,427 @@ class RepoRenameNormalizationTest(unittest.TestCase):
         self.assertEqual(expected["FREE-AUTONOMY-HARNESS/HARNESS-CORE"], self.FAH_CORE)
         self.assertEqual(expected[""], "")
         self.assertEqual(expected["   "], "")
+
+
+class RecreateGuardTest(unittest.TestCase):
+    """B T40: repeated findings must prove the fix before a recreate.
+
+    Canon: ``TESTUSER_DEDUP_SPEC`` §2.3 matrix and §4 TC1–TC16; UVA-4.
+    ``resolved := closed and harness:done and verified_fix != ""``: a done
+    label without a live artifact behaves as unresolved (block + escalate),
+    never as a silent suppression.  GitHub is a fake, no network.
+    """
+
+    def classify(
+        self,
+        *issues: dict,
+        comments_by_ref: dict | None = None,
+        candidate: tur.RequestIdentity | None = None,
+    ) -> tuple[tur.Witness | None, tur.Disposition]:
+        view = recreate_view(*issues)
+        return tur.select_witness_with_disposition(
+            candidate or recreate_candidate(),
+            view.comparable + view.retries,
+            comments_by_ref=comments_by_ref,
+        )
+
+    def test_tc1_new_finding_allows_create(self) -> None:
+        witness, disposition = self.classify()
+        self.assertIsNone(witness)
+        self.assertEqual(disposition.action, "allow")
+        self.assertFalse(disposition.recreate_guard)
+        self.assertFalse(disposition.escalation)
+
+    def test_tc2_open_duplicate_suppresses_without_guard(self) -> None:
+        issue = marked_issue(
+            18, "[console] Existing", "same", key="console.create_repository"
+        )
+        witness, disposition = self.classify(issue)
+        self.assertIsNotNone(witness)
+        self.assertEqual(witness.witness_class, "open")
+        self.assertEqual(disposition.action, "suppress")
+        self.assertEqual(disposition.reason, "open_key")
+        self.assertFalse(disposition.recreate_guard)
+        self.assertFalse(disposition.escalation)
+
+    def test_tc3_closed_unresolved_blocks_create(self) -> None:
+        issue = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        witness, disposition = self.classify(issue)
+        self.assertEqual(witness.primary.issue, 244)
+        self.assertEqual(disposition.action, "block")
+        self.assertTrue(disposition.create_blocked)
+        self.assertEqual(disposition.reason, tur.UNRESOLVED_CLOSED_REASON)
+        self.assertTrue(disposition.recreate_guard)
+        self.assertTrue(disposition.escalation)
+        result = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        )
+        data = result.as_dict()
+        self.assertTrue(data["recreate_guard"])
+        self.assertTrue(data["escalation"])
+        self.assertNotIn("verified_fix", data)
+
+    def test_tc4_closed_resolved_with_merge_sha_allows_regression(self) -> None:
+        issue = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        witness, disposition = self.classify(
+            issue, comments_by_ref={"o/core#286": [merged_comment()]}
+        )
+        self.assertEqual(disposition.action, "allow_regress")
+        self.assertEqual(disposition.verified_fix, "o/core@abcdef123456")
+        self.assertEqual(disposition.verified_kind, "merge_sha")
+        self.assertFalse(disposition.recreate_guard)
+        self.assertFalse(disposition.escalation)
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        self.assertEqual(data["verified_fix"], "o/core@abcdef123456")
+        self.assertEqual(data["verified_kind"], "merge_sha")
+        self.assertNotIn("recreate_guard", data)
+
+    def test_tc5_done_label_without_live_proof_blocks(self) -> None:
+        issue = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        _, disposition = self.classify(issue, comments_by_ref={"o/core#286": []})
+        self.assertEqual(disposition.action, "block")
+        self.assertEqual(disposition.verified_fix, "")
+        self.assertTrue(disposition.recreate_guard)
+        self.assertTrue(disposition.escalation)
+
+    def test_tc6_done_label_with_only_user_comments_blocks(self) -> None:
+        issue = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        _, disposition = self.classify(
+            issue, comments_by_ref={"o/core#286": [
+                bot_comment(
+                    "## Harness: готово\n- PR: https://github.com/o/core/pull/9 "
+                    "(`abcdef123456`)",
+                    login="bob",
+                )
+            ]}
+        )
+        self.assertEqual(disposition.action, "block")
+        self.assertEqual(disposition.verified_fix, "")
+
+    def test_tc7_spec_acceptance_allows_regression(self) -> None:
+        issue = marked_issue(
+            287, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        _, disposition = self.classify(
+            issue, comments_by_ref={"o/core#287": [spec_comment(42)]}
+        )
+        self.assertEqual(disposition.action, "allow_regress")
+        self.assertEqual(disposition.verified_kind, "spec_accepted")
+        self.assertEqual(disposition.verified_fix, "o/core#42 (spec merged)")
+
+    def test_tc8_stale_or_unfetched_witness_fails_closed(self) -> None:
+        issue = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        # No entry at all (fetch never happened) and an explicit failed fetch.
+        for comments_by_ref in ({}, {"o/core#286": None}):
+            _, disposition = self.classify(
+                issue, comments_by_ref=comments_by_ref
+            )
+            self.assertEqual(disposition.action, "block")
+            self.assertTrue(disposition.recreate_guard)
+            self.assertTrue(disposition.escalation)
+
+    def test_tc9_conflicting_evidence_blocks_with_both_refs(self) -> None:
+        done = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        rejected = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        witness, disposition = self.classify(
+            done, rejected, comments_by_ref={"o/core#286": [merged_comment()]}
+        )
+        self.assertEqual(witness.primary.issue, 286)
+        self.assertEqual([record.issue for record in witness.also], [244])
+        self.assertEqual(disposition.action, "block")
+        self.assertTrue(disposition.recreate_guard)
+        self.assertTrue(disposition.escalation)
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        refs = {data["duplicate_of"], *data["also"]}
+        self.assertEqual(refs, {"o/core#286", "o/core#244"})
+
+    def test_tc10_repeated_run_is_byte_identical(self) -> None:
+        issue = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        witness, disposition = self.classify(issue)
+        result = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / tur.DEDUP_FILENAME
+            payloads = []
+            for _ in range(2):
+                tur.write_duplicate_results(
+                    path, [result],
+                    repo="o/core", dry_run=True, reconciled=True,
+                )
+                payloads.append(path.read_bytes())
+        self.assertEqual(payloads[0], payloads[1])
+        payload = json.loads(payloads[0])
+        self.assertEqual(payload["version"], 2)
+        self.assertEqual(payload["recreate_guard"], {"blocked": 1, "escalated": 1})
+        self.assertEqual(payload["verified_resolved"], 0)
+
+    def test_tc11_cap_block_does_not_increment_recreate_guard(self) -> None:
+        guard = tur.DuplicateResult(
+            key="console.create_repository", reason="closed_rejected",
+            duplicate_of="o/core#244", recreate_guard=True, escalation=True,
+        )
+        # A task dropped by the T37 cap is not a recreate-guard event: only
+        # results carrying recreate_guard are counted, while the guard
+        # classification of an over-cap task is still present in the artifact.
+        cap_blocked = tur.DuplicateResult(
+            key="console.other", reason="task cap reached",
+            duplicate_of="o/core#245",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / tur.DEDUP_FILENAME
+            tur.write_duplicate_results(
+                path, [guard, cap_blocked],
+                repo="o/core", dry_run=False, reconciled=True,
+                counts={"tasks_created": 0, "create_blocked": 1},
+            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["recreate_guard"], {"blocked": 1, "escalated": 1})
+        self.assertEqual(payload["counts"], {"tasks_created": 0, "create_blocked": 1})
+
+    def test_tc12_guard_artifact_has_no_secret_or_body(self) -> None:
+        issue = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        comments = [
+            merged_comment(extra="\nghp_SUPERSECRETTOKEN should never leak\n"),
+            bot_comment("тело issue и transcript не копируются"),
+        ]
+        witness, disposition = self.classify(
+            issue, comments_by_ref={"o/core#286": comments}
+        )
+        rendered = json.dumps(
+            tur.DuplicateResult.from_witness(
+                witness, key="console.create_repository", disposition=disposition
+            ).as_dict(),
+            ensure_ascii=False,
+        )
+        self.assertNotIn("ghp_SUPERSECRETTOKEN", rendered)
+        self.assertNotIn("transcript", rendered)
+        self.assertNotIn('"body"', rendered)
+        self.assertEqual(disposition.evidence, ())
+
+    def test_tc13_no_target_mutation_surface(self) -> None:
+        import inspect
+
+        params = list(
+            inspect.signature(tur.select_witness_with_disposition).parameters
+        )
+        self.assertEqual(
+            params, ["candidate", "records", "comments_by_ref", "bot_login"]
+        )
+        source = Path(tur.__file__).read_text(encoding="utf-8")
+        for forbidden in (
+            "import requests", "import urllib", "import subprocess",
+            "import http.client",
+        ):
+            self.assertNotIn(forbidden, source)
+
+    def test_tc14_retry_event_is_not_witness_nor_guard(self) -> None:
+        retry = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:retry"], state_reason="not_planned",
+        )
+        view = recreate_view(retry)
+        self.assertEqual([record.issue for record in view.retries], [244])
+        witness, disposition = tur.select_witness_with_disposition(
+            recreate_candidate(), view.comparable + view.retries
+        )
+        self.assertIsNone(witness)
+        self.assertEqual(disposition.action, "allow")
+        self.assertFalse(disposition.recreate_guard)
+        direct = tur.disposition_for(recreate_candidate(), view.retries[0])
+        self.assertEqual(direct.action, "allow")
+        self.assertEqual(direct.reason, "retry")
+
+    def test_tc15_legacy_inferred_key_closed_unresolved_blocks(self) -> None:
+        legacy = legacy_issue(
+            64,
+            "P6.2: кнопка «Создать репозиторий» через задачу харнесу",
+            state="closed",
+        )
+        witness, disposition = self.classify(legacy)
+        self.assertEqual(witness.reason, "legacy_key")
+        self.assertEqual(witness.primary.issue, 64)
+        self.assertEqual(disposition.action, "block")
+        self.assertTrue(disposition.recreate_guard)
+        self.assertTrue(disposition.escalation)
+
+    def test_tc16_verified_fix_parser_accepts_only_live_bot_proof(self) -> None:
+        # Merge SHA from the bot merge summary.
+        self.assertEqual(
+            tur.extract_verified_fix([merged_comment("deadbeef1234")]),
+            ("o/core@deadbeef1234", "merge_sha"),
+        )
+        # SPEC acceptance from the real rendered note.
+        self.assertEqual(
+            tur.extract_verified_fix([spec_comment(42)], repo="o/core"),
+            ("o/core#42 (spec merged)", "spec_accepted"),
+        )
+        # User comments, arbitrary bot comments, short fake SHAs and a
+        # done-level note without a PR line are not proof.
+        for comments in (
+            [merged_comment(login="alice")],
+            [bot_comment("- PR: https://github.com/o/core/pull/77 (`abcdef123456`)")],
+            [merged_comment("abc123")],
+            [bot_comment("## Harness: готово\n\nМаршрут: `coder`")],
+            [spec_comment(42, merged=False)],
+            [bot_comment("## SPEC: снимок требований передан в проект\n- PR: #42")],
+        ):
+            self.assertEqual(tur.extract_verified_fix(comments), ("", ""))
+
+    def test_tc17_pr_url_number_is_not_merge_sha(self) -> None:
+        # N1: the PR number in the URL can itself be a 7-char hex token; only
+        # the backticked token on the merge line is a merge SHA.
+        url = "https://github.com/o/core/pull/1234567"
+        self.assertEqual(
+            tur.extract_verified_fix([
+                bot_comment(f"## Harness: готово\n\n- PR: {url}\n- Маршрут: `coder`")
+            ]),
+            ("", ""),
+        )
+        # With a real backticked SHA the URL number must not win.
+        self.assertEqual(
+            tur.extract_verified_fix([
+                bot_comment(
+                    f"## Harness: готово\n\n- PR: {url} (`abcdef123456`)\n"
+                )
+            ]),
+            ("o/core@abcdef123456", "merge_sha"),
+        )
+        # A bare hex token outside backticks is never a merge SHA.
+        self.assertEqual(
+            tur.extract_verified_fix([
+                bot_comment(
+                    "## Harness: готово\n\n- PR: "
+                    f"{url} commit deadbeef1234\n"
+                )
+            ]),
+            ("", ""),
+        )
+
+    def test_tc18_disposition_reason_reaches_artifact(self) -> None:
+        # N2: the guard reason is not the witness tier reason and must be
+        # preserved in the artifact entry.
+        rejected = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        witness, disposition = self.classify(rejected)
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        self.assertEqual(data["reason"], "closed_rejected")
+        self.assertEqual(
+            data["disposition_reason"], tur.UNRESOLVED_CLOSED_REASON
+        )
+        # A resolved witness keeps its own guard reason.
+        done = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        witness, disposition = self.classify(
+            done, comments_by_ref={"o/core#286": [merged_comment()]}
+        )
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        self.assertEqual(data["disposition_reason"], "verified_fix")
+        # The v3 suppress path adds nothing new.
+        open_issue = marked_issue(
+            18, "[console] Existing", "same", key="console.create_repository"
+        )
+        witness, disposition = self.classify(open_issue)
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        self.assertNotIn("disposition_reason", data)
+
+    def test_tc19_block_evidence_names_the_checks(self) -> None:
+        # N3: evidence is filled only on the block path, briefly and without
+        # any free text from GitHub.
+        rejected = marked_issue(
+            244, "[console] Rejected", "old",
+            key="console.create_repository", state="closed",
+            state_reason="not_planned",
+        )
+        _, disposition = self.classify(rejected)
+        self.assertEqual(
+            disposition.evidence,
+            ({"ref": "o/core#244", "done": "no", "proof": "closed_without_done"},),
+        )
+        done = marked_issue(
+            286, "[console] Done", "old",
+            key="console.create_repository", state="closed",
+            labels=["harness:done"], state_reason="completed",
+        )
+        # Comments fetched, but no live proof.
+        _, disposition = self.classify(done, comments_by_ref={"o/core#286": []})
+        self.assertEqual(
+            disposition.evidence,
+            ({"ref": "o/core#286", "done": "yes", "proof": "done_without_live_proof"},),
+        )
+        # Comments never fetched (fail-closed).
+        for comments_by_ref in ({}, {"o/core#286": None}):
+            _, disposition = self.classify(done, comments_by_ref=comments_by_ref)
+            self.assertEqual(
+                disposition.evidence,
+                ({"ref": "o/core#286", "done": "yes", "proof": "comments_not_fetched"},),
+            )
+        # Conflicting group: only the witness that actually blocks is named,
+        # and the evidence reaches the artifact through from_witness.
+        witness, disposition = self.classify(
+            done, rejected, comments_by_ref={"o/core#286": [merged_comment()]}
+        )
+        self.assertEqual(disposition.action, "block")
+        self.assertEqual([item["ref"] for item in disposition.evidence], ["o/core#244"])
+        data = tur.DuplicateResult.from_witness(
+            witness, key="console.create_repository", disposition=disposition
+        ).as_dict()
+        self.assertEqual(data["evidence"], [disposition.evidence[0]])
 
 
 class GitHubPaginationTest(unittest.TestCase):
