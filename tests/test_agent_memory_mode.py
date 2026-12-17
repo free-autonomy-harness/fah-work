@@ -68,7 +68,7 @@ class AgentMemoryModeWorkflowTest(unittest.TestCase):
         env = self.doc["jobs"]["agent"]["env"]
         self.assertEqual(
             env["HARNESS_COMPLEXITY_GRADING"],
-            "${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}",
+            "${{ vars.HARNESS_COMPLEXITY_GRADING || '0' }}",
         )
         # Одно значение на весь job: Build prompt (features) и chain видят одно и то же.
         run_step = next(

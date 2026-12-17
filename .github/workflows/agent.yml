@@ -116,8 +116,9 @@ jobs:
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
       # P5.2: одно фактическое значение для Build prompt (features.json)
-      # и Run Hermes model chain: input ручного A/B приоритетнее vars очереди.
-      HARNESS_COMPLEXITY_GRADING: ${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}
+      # и Run Hermes model chain: repo variable HARNESS_COMPLEXITY_GRADING,
+      # по умолчанию 0 (ручного input'а больше нет).
+      HARNESS_COMPLEXITY_GRADING: ${{ vars.HARNESS_COMPLEXITY_GRADING || '0' }}
     steps:
       - name: Checkout work
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
