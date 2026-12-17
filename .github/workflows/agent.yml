@@ -133,6 +133,18 @@ jobs:
           path: work
           persist-credentials: false
 
+      # T33: actor-гейт ручного dispatch. Автоматические прогоны из
+      # core/dispatch приходят от harness-бота; ручные - только от оператора
+      # (HARNESS_OPERATOR). Прочие акторы отклоняются fail-closed до создания
+      # App-токенов. Re-run тоже покрыт: GitHub подставляет в github.actor
+      # того, кто перезапустил.
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 work/scripts/actor_gate.py
+
       # Runtime-guard перед созданием токена: списки репозиториев считает
       # work/scripts/resolve_token_repos.py (валидация owner/name + immune-list),
       # а не shell-подстановка в YAML. Immune-репозитории (fah-verify,

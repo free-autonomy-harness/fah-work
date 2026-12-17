@@ -85,6 +85,18 @@ jobs:
         with:
           python-version: "3.12"
 
+      # T33: actor-гейт ручного dispatch. Автоматический dispatch из
+      # core/daily идёт от harness-бота; ручной - только от оператора
+      # (HARNESS_OPERATOR). Прочие акторы отклоняются fail-closed до создания
+      # App-токенов. Re-run тоже покрыт: GitHub подставляет в github.actor
+      # того, кто перезапустил.
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 scripts/actor_gate.py
+
       - name: Resolve repo names
         id: names
         env:
