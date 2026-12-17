@@ -2746,6 +2746,15 @@ def main(argv: list[str] | None = None) -> int:
                 verified_fix=result.verified_fix if result else "",
                 verified_kind=result.verified_kind if result else "",
             )
+        elif finding.status == "would_create":
+            # Dry-run-аналог "created": GitHub не пишется, но proof из
+            # allow_regress-классификации не должен теряться в stdout.
+            if result is not None:
+                entry.update(
+                    recreate_guard=bool(result.recreate_guard),
+                    verified_fix=result.verified_fix,
+                    verified_kind=result.verified_kind,
+                )
         elif finding.status == "create_blocked":
             entry.update(
                 create_blocked=True,

@@ -1929,6 +1929,23 @@ class RecreateGuardWiringTest(unittest.TestCase):
         self.assertEqual(summary["dedup"]["recreate_guard"],
                          {"blocked": 1, "escalated": 1})
 
+    def test_dry_run_allow_regress_carries_verified_fix(self) -> None:
+        """Dry-run (would_create) несёт verified_fix/kind как в живом прогоне."""
+        gh = FakeGH()
+        gh.open_issues = [
+            self._existing_issue(77, state="closed", labels=["harness:done"])
+        ]
+        gh.comments_by_issue[("o/core", 77)] = [
+            self._bot_comment(tu.render_spec_merge_note({"pr": 42, "merged": True}))
+        ]
+        rc, summary = self._run_main(gh, ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        entry = summary["queued"][0]
+        self.assertIs(entry["would_create"], True)
+        self.assertEqual(entry["verified_kind"], "spec_accepted")
+        self.assertIn("o/core#42", entry["verified_fix"])
+
     def test_repeated_run_does_not_duplicate_guard_comment(self) -> None:
         gh = FakeGH()
         gh.open_issues = [self._existing_issue(77, state="closed")]
