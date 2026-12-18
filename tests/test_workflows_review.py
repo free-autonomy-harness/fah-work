@@ -44,6 +44,38 @@ class DispatchInputLimitTest(unittest.TestCase):
                 self.assertLessEqual(len(inputs), 10, f"{name}: GitHub допускает максимум 10 inputs")
 
 
+class DispatchInputDeclarationTest(unittest.TestCase):
+    """Каждый `inputs.X` в workflow объявлен в on.workflow_dispatch/workflow_call.
+
+    Живой класс ошибок: input удалили из `on:` (или переименовали), а
+    expression остался — workflow молча получает пустую строку вместо
+    значения (W9 T89). Ссылки вида `github.event.inputs.X` не считаются:
+    там другое пространство имён.
+    """
+
+    INPUT_REF = re.compile(r"(?<![.\w])inputs\.([A-Za-z0-9_-]+)")
+
+    def test_every_referenced_input_is_declared(self) -> None:
+        for name, (text, doc) in workflows().items():
+            on = on_section(doc)
+            declared: set[str] = set()
+            for event in ("workflow_dispatch", "workflow_call"):
+                declared |= set(((on.get(event) or {}).get("inputs") or {}).keys())
+            # Полнострочные комментарии не считаем: там проза, а не выражения.
+            code = "\n".join(
+                line
+                for line in text.splitlines()
+                if not line.lstrip().startswith("#")
+            )
+            for ref in sorted(set(self.INPUT_REF.findall(code))):
+                with self.subTest(workflow=name, input=ref):
+                    self.assertIn(
+                        ref,
+                        declared,
+                        f"{name}: inputs.{ref} используется, но не объявлен в on:",
+                    )
+
+
 class ActionPinningTest(unittest.TestCase):
     SHA_PIN = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 
