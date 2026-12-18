@@ -532,6 +532,79 @@ class ChainTest(unittest.TestCase):
         self.assertIn("HERMES_WRITE_SAFE_ROOT=/workspace", joined)
         self.assertIn("/opt/data", joined)
 
+    def test_docker_command_mounts_hermes_home_logs(self) -> None:
+        """Логи Hermes (/opt/data/logs) собираются на хост: иначе traceback
+        упавшего managed worker'а пропадает с одноразовым контейнером."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            route = {
+                "name": "nvidia",
+                "provider": "nvidia",
+                "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY",
+            }
+            cmd = run_chain.docker_command(
+                route,
+                prompt="hi",
+                workspace=Path(tmp) / "ws",
+                out_dir=out_dir,
+                env_file=Path(tmp) / "env",
+                image="image@sha256:abc",
+                container_name="harness-test",
+            )
+            self.assertTrue((out_dir / "hermes-logs").is_dir())
+            self.assertIn(f"{out_dir / 'hermes-logs'}:/opt/data/logs", cmd)
+
+    def test_hermes_home_logs_redacted_and_tail_surfaced(self) -> None:
+        """Секреты вырезаются из собранных логов; хвост managed-worker.log
+        попадает в attempt при падении маршрута."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "managed-worker.log").write_text(
+                "Traceback ...\nKeyError: auto\nAuthorization: Bearer supersecret1\n",
+                encoding="utf-8",
+            )
+            run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+            text = (logs / "managed-worker.log").read_text(encoding="utf-8")
+            self.assertNotIn("supersecret1", text)
+            self.assertIn("KeyError: auto", text)
+            tail = run_chain.hermes_worker_log_tail(out_dir)
+            self.assertIn("KeyError: auto", tail)
+            self.assertNotIn("supersecret1", tail)
+            # Нет файла — пустой хвост, не исключение.
+            self.assertEqual(run_chain.hermes_worker_log_tail(Path(tmp) / "empty"), "")
+
+    def test_run_route_failure_carries_worker_log(self) -> None:
+        """Падение маршрута отдаёт хвост managed-worker.log в attempt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            (logs / "managed-worker.log").write_text(
+                "managed worker failed\nValueError: bad model\n", encoding="utf-8"
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=stdout, stderr="boom",
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(attempt["exit"], 1)
+            self.assertIn("ValueError: bad model", attempt["worker_log"])
+
     def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         base = Path(tmp.name) / "base"
