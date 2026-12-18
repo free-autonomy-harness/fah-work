@@ -182,8 +182,14 @@ class ChainTest(unittest.TestCase):
             # Финальный ответ legacy-режима не потерян.
             self.assertIn("OK", (out / "route-r-answer.md").read_text())
 
-    def test_run_route_with_base_url_goes_straight_to_legacy(self) -> None:
-        """base_url-маршрут: без transcript-попытки, сразу `-z` (run 49807901391)."""
+    def test_run_route_with_base_url_uses_transcript_first(self) -> None:
+        """base_url-маршрут (FreeLLMAPI): transcript-режим с --base-url, без --usage-file.
+
+        Live run 50130733027: принудительный `-z` терял ход внутри образа
+        (outcome "unknown", exit 2 до первого вызова модели). Тот же образ в
+        transcript-режиме работает, а `chat` принимает --base-url и отвергал
+        только --usage-file (run 49807901391), которого в transcript-команде нет.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = root / "out"
@@ -200,6 +206,67 @@ class ChainTest(unittest.TestCase):
                 calls.append(list(cmd))
                 env_path = Path(cmd[cmd.index("--env-file") + 1])
                 env_texts.append(env_path.read_text(encoding="utf-8"))
+                stdout = "\n".join([
+                    json.dumps({"type": "system", "subtype": "init", "model": "auto"}),
+                    json.dumps({"type": "result", "session_id": "s1", "exit_code": 0, "text": "OK"}),
+                ])
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=stdout, stderr="",
+                )
+
+            env = {
+                "FREELLMAPI_KEY": "secret",
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(len(calls), 1)
+            # Transcript-режим: chat + stream-json + --base-url, без --usage-file.
+            self.assertIn("chat", calls[0])
+            self.assertIn("--format", calls[0])
+            self.assertIn("stream-json", calls[0])
+            self.assertIn("--base-url", calls[0])
+            self.assertIn("http://localhost:3001/v1", calls[0])
+            self.assertNotIn("--usage-file", calls[0])
+            self.assertNotIn("-z", calls[0])
+            self.assertEqual(attempt["exit"], 0)
+            # Endpoint уехал и в env-файл контейнера, а не только в argv.
+            self.assertEqual(len(env_texts), 1)
+            self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", env_texts[0])
+            self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", env_texts[0])
+
+    def test_run_route_with_base_url_falls_back_to_legacy_without_stream_json(self) -> None:
+        """Если transcript-попытка не дала событий (старый образ), fallback на `-z` остаётся.
+
+        При этом endpoint и в fallback'е идёт через env (у `-z` нет --base-url),
+        а usage-файл остаётся только у `-z`.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {
+                "name": "r", "provider": "freellmapi", "model": "auto",
+                "key_env": "FREELLMAPI_KEY",
+            }
+            calls: list[list[str]] = []
+
+            env_texts: list[str] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                env_path = Path(cmd[cmd.index("--env-file") + 1])
+                env_texts.append(env_path.read_text(encoding="utf-8"))
+                if len(calls) == 1:
+                    # Аргпarse старого образа/ошибка старта: ни одного события.
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=2, stdout="", stderr="usage: hermes ...",
+                    )
                 return subprocess.CompletedProcess(
                     args=cmd, returncode=0, stdout="OK", stderr="",
                 )
@@ -215,16 +282,20 @@ class ChainTest(unittest.TestCase):
                     route, prompt="p", base=root / "base", workspace=root / "ws",
                     out_dir=out, timeout=10, image="img",
                 )
-            self.assertEqual(len(calls), 1)
-            self.assertIn("-z", calls[0])
-            self.assertNotIn("--format", calls[0])
-            self.assertNotIn("--base-url", calls[0])
-            self.assertIn("--usage-file", calls[0])
+            self.assertEqual(len(calls), 2)
+            # Вторая попытка — legacy `-z`: с usage-file, без --base-url.
+            self.assertIn("-z", calls[1])
+            self.assertNotIn("--format", calls[1])
+            self.assertNotIn("--base-url", calls[1])
+            self.assertIn("--usage-file", calls[1])
+            # Endpoint и в fallback'е уехал в env-файл контейнера, а не в argv.
+            self.assertEqual(len(env_texts), 2)
+            for text in env_texts:
+                self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", text)
+                self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", text)
             self.assertEqual(attempt["exit"], 0)
-            # Endpoint уехал в env-файл контейнера, а не в argv.
-            self.assertEqual(len(env_texts), 1)
-            self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", env_texts[0])
-            self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", env_texts[0])
+            # Финальный ответ legacy-режима не потерян.
+            self.assertIn("OK", (out / "route-r-answer.md").read_text())
 
     def test_run_route_does_not_retry_legacy_after_agent_started(self) -> None:
         """Если агент стартовал, повторять нельзя: работа уже идёт."""
