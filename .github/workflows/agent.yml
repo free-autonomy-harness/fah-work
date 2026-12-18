@@ -91,6 +91,9 @@ concurrency:
 
 jobs:
   agent:
+    # Аудит 2026-12-19: workflow_dispatch запускается с любой ветки, а job
+    # создаёт App-токены из secrets. Только default branch (main).
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # На GitHub-hosted лимит всё равно 360; переменная помогает на self-hosted.
     timeout-minutes: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || 360 }}

@@ -623,8 +623,17 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("timeout-minutes", job)
         self.assertFalse(jobs["smoke-matrix"]["strategy"]["fail-fast"])
-        self.assertEqual(jobs["smoke-matrix"]["if"], "inputs.mode == 'matrix'")
-        self.assertEqual(jobs["smoke-all"]["if"], "inputs.mode == 'all'")
+        # Аудит 2026-12-19: режим дополнен ref-guard'ом на default branch.
+        guard = (
+            "github.event_name != 'workflow_dispatch' "
+            "|| github.ref == 'refs/heads/main'"
+        )
+        self.assertEqual(
+            jobs["smoke-matrix"]["if"], f"inputs.mode == 'matrix' && ({guard})"
+        )
+        self.assertEqual(
+            jobs["smoke-all"]["if"], f"inputs.mode == 'all' && ({guard})"
+        )
 
     def test_all_fifteen_secrets_wired_in_both_smoke_jobs(self) -> None:
         for job_name in ("smoke-matrix", "smoke-all"):
