@@ -127,9 +127,10 @@ SECRET_LIKE_RE = re.compile(
 )
 
 
-# Userinfo маскируется для ЛЮБОЙ схемы (https, ftp, ws, custom+v1, …): пароль в
-# тексте артефакта не должен зависеть от того, распознан ли URL как http(s).
-URL_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", re.I)
+# Userinfo маскируется для ЛЮБОЙ схемы (https, ftp, ws, custom+v1, …) и для
+# scheme-relative authority (//user:pass@host): пароль в тексте артефакта не
+# должен зависеть от того, распознан ли URL как http(s) и есть ли у него схема.
+URL_USERINFO_RE = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/\s@]+)@", re.I)
 
 
 def scrub(text: str) -> str:
@@ -214,18 +215,53 @@ def normalize_prefix(prefix: str) -> str:
     return canon if canon.endswith("/") else canon + "/"
 
 
+_AUTHORITY_HEAD_RE = re.compile(r"^([a-z][a-z0-9+.-]*:)?//([^/?#\s]*)", re.I)
+
+
+def _safe_url_head(raw: str) -> str:
+    """Безопасный остаток URL, когда urlsplit отверг authority (битый IPv6).
+
+    Возвращает только схему и host (userinfo/порт/битые скобки отброшены),
+    иначе ``<redacted-url>``: сырой ввод с креденчелами в артефакты не попадает.
+    """
+    match = _AUTHORITY_HEAD_RE.match(raw)
+    if not match:
+        return "<redacted-url>"
+    scheme = (match.group(1) or "").lower()
+    authority = _strip_userinfo(match.group(2))
+    if authority.startswith("["):
+        host = authority.split("]", 1)[0] + "]"
+    else:
+        host = authority.split(":", 1)[0]
+    host = re.sub(r"[^A-Za-z0-9._:\[\]-]", "", host)
+    if not host.strip("[]:"):
+        return "<redacted-url>"
+    return f"{scheme}//{host}"
+
+
 def record_url(url: str) -> str:
     """URL для артефактов: scheme://host/path без userinfo, dot-segments и query/fragment.
 
-    Query (…?token=…) и userinfo (user:pass@) в артефакты не попадают никогда.
+    Query (…?token=…) и userinfo (user:pass@) в артефакты не попадают никогда;
+    scheme-relative authority (``//user:pass@host/path``) обрабатывается так же.
+    Битая authority (например незакрытая IPv6-скобка) не роняет запись артефакта:
+    возвращается только схема+host best effort или ``<redacted-url>``.
     """
     raw = str(url or "")
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return _safe_url_head(raw)
     scheme = parts.scheme.lower()
     if scheme in ("http", "https") or (scheme and parts.netloc):
         netloc = _strip_userinfo(parts.netloc)
         norm_path = _normalize_path(parts.path)
         return f"{scheme}://{netloc}{norm_path}"
+    if not scheme and parts.netloc:
+        # scheme-relative: //user:pass@host/path?query -> //host/path
+        netloc = _strip_userinfo(parts.netloc)
+        norm_path = _normalize_path(parts.path)
+        return f"//{netloc}{norm_path}"
     return raw
 
 
@@ -1032,8 +1068,10 @@ def main(argv: list[str] | None = None) -> int:
         print("[test-user-browser] --max-steps must be >= 2", file=sys.stderr)
         return 2
     if not url_allowed(args.live_url, prefixes):
+        # record_url снимает userinfo/query, scrub — вторая линия на случай
+        # креденчелов внутри пути/нестандартного ввода.
         print(
-            f"[test-user-browser] live URL outside allowlist: {record_url(args.live_url)}",
+            f"[test-user-browser] live URL outside allowlist: {scrub(record_url(args.live_url))}",
             file=sys.stderr,
         )
         return 2

@@ -1034,5 +1034,99 @@ class ReviewFixes47Test(unittest.TestCase):
             self.assertNotIn(leak, output)
 
 
+class RereviewFixes47Test(unittest.TestCase):
+    """Повторное ревью PR #47: scheme-relative userinfo, CLI scrub, битый IPv6."""
+
+    def test_scheme_relative_authority_never_reaches_artifacts(self) -> None:
+        import tempfile
+
+        scheme_rel = "//bob:p4ssw0rd@example.com/x?token=t"
+        # record_url: у scheme-relative authority тоже нет userinfo и query.
+        self.assertEqual(tub.record_url(scheme_rel), "//example.com/x")
+        # scrub: userinfo маскируется и без схемы (свободный текст reason/message).
+        masked = tub.scrub(f"redirect to {scheme_rel}")
+        self.assertNotIn("bob", masked)
+        self.assertNotIn("p4ssw0rd", masked)
+        self.assertIn("***@", masked)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel(
+                    [
+                        {
+                            "action": "goto",
+                            "target": scheme_rel,
+                            "reason": "scheme-relative redirect",
+                        }
+                    ]
+                ),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for leak in ("bob", "p4ssw0rd", "token="):
+                self.assertNotIn(leak, trace_text)
+                self.assertNotIn(leak, manifest_text)
+
+    def test_main_off_allowlist_live_url_message_is_scrubbed(self) -> None:
+        # userinfo спрятан в пути: record_url его не снимает, scrub обязан.
+        live = "https://evil.example/next/https://bob:p4ssw0rd@other.example/x?token=tok12345"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = tub.main(["--live-url", live, "--out-dir", "/tmp/opencode/tub-never"])
+        self.assertEqual(rc, 2)
+        output = err.getvalue()
+        self.assertIn("outside allowlist", output)
+        self.assertIn("***@", output)
+        for leak in ("bob", "p4ssw0rd", "tok12345"):
+            self.assertNotIn(leak, output)
+
+    def test_malformed_ipv6_bracket_is_safe_fallback(self) -> None:
+        import tempfile
+
+        broken = "https://bob:p4ssw0rd@[::1/x?token=tok12345"
+        recorded = tub.record_url(broken)  # не должно кидать ValueError
+        self.assertTrue(recorded.startswith("https://"), recorded)
+        self.assertNotIn("bob", recorded)
+        self.assertNotIn("p4ssw0rd", recorded)
+        self.assertNotIn("tok12345", recorded)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            original_goto = driver.goto
+
+            def goto_broken(url: str) -> dict:
+                original_goto(url)
+                driver.state["url"] = broken
+                return driver._snap()
+
+            driver.goto = goto_broken  # type: ignore[method-assign]
+            manifest = tub.run_browser_session(
+                driver,
+                FakeModel([]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["stopped_reason"], "error")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for leak in ("bob", "p4ssw0rd", "tok12345"):
+                self.assertNotIn(leak, trace_text)
+                self.assertNotIn(leak, manifest_text)
+
+
 if __name__ == "__main__":
     unittest.main()
