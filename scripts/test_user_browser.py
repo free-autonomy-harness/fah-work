@@ -71,6 +71,7 @@ DEFAULT_MAX_STEPS = 8
 DEFAULT_STEP_SCROLL = 600
 MAX_DECISION_TOKENS = 1024
 MAX_RESPONSE_BYTES = 1_000_000
+MAX_STREAM_LINE_BYTES = 64_000  # одна SSE-строка: решение модели много меньше
 MAX_SCREENSHOT_DATA_URL = 3_500_000  # как в test_user: тяжёлое не прикрепляем
 MAX_TEXT_CAPTURE = 1500
 MAX_ELEMENTS = 30
@@ -126,7 +127,9 @@ SECRET_LIKE_RE = re.compile(
 )
 
 
-URL_USERINFO_RE = re.compile(r"(https?://)([^/\s@]+)@")
+# Userinfo маскируется для ЛЮБОЙ схемы (https, ftp, ws, custom+v1, …): пароль в
+# тексте артефакта не должен зависеть от того, распознан ли URL как http(s).
+URL_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)([^/\s@]+)@", re.I)
 
 
 def scrub(text: str) -> str:
@@ -176,6 +179,18 @@ def _strip_userinfo(netloc: str) -> str:
     return netloc.rsplit("@", 1)[-1] if "@" in netloc else netloc
 
 
+def _normalize_path(path: str) -> str:
+    """Путь перед remove_dot_segments: backslash и %2e/%5c как разделители/dot.
+
+    Браузер резолвит ``/fain/%2e%2e/admin`` и ``/fain/..\\admin`` в ``/admin``;
+    без этой нормализации allowlist видел бы их как путь под ``/fain/``.
+    """
+    decoded = path.replace("\\", "/")
+    decoded = re.sub(r"%2e", ".", decoded, flags=re.I)
+    decoded = re.sub(r"%5c", "/", decoded, flags=re.I)
+    return _remove_dot_segments(decoded)
+
+
 def canonicalize_url(url: str) -> str:
     """Канонизировать http(s)-URL: убрать userinfo и dot-segments (`.`/`..`)."""
     raw = str(url or "")
@@ -184,7 +199,7 @@ def canonicalize_url(url: str) -> str:
     if scheme not in ("http", "https"):
         return raw
     netloc = _strip_userinfo(parts.netloc)
-    norm_path = _remove_dot_segments(parts.path)
+    norm_path = _normalize_path(parts.path)
     return urlunsplit((scheme, netloc, norm_path, parts.query, parts.fragment))
 
 
@@ -207,11 +222,11 @@ def record_url(url: str) -> str:
     raw = str(url or "")
     parts = urlsplit(raw)
     scheme = parts.scheme.lower()
-    if scheme not in ("http", "https"):
-        return raw
-    netloc = _strip_userinfo(parts.netloc)
-    norm_path = _remove_dot_segments(parts.path)
-    return f"{scheme}://{netloc}{norm_path}"
+    if scheme in ("http", "https") or (scheme and parts.netloc):
+        netloc = _strip_userinfo(parts.netloc)
+        norm_path = _normalize_path(parts.path)
+        return f"{scheme}://{netloc}{norm_path}"
+    return raw
 
 
 def url_allowed(url: str, prefixes: Sequence[str]) -> bool:
@@ -614,6 +629,12 @@ class NvidiaDecisionModel(DecisionModel):
         parts: list[str] = []
         total_bytes = 0
         for raw in resp:
+            if len(raw) > MAX_STREAM_LINE_BYTES:
+                raise BrowserUserError(
+                    "non_stream",
+                    f"provider stream line exceeded {MAX_STREAM_LINE_BYTES} bytes cap",
+                    source="provider",
+                )
             total_bytes += len(raw)
             if total_bytes > MAX_RESPONSE_BYTES:
                 raise BrowserUserError(
@@ -648,11 +669,26 @@ class NvidiaDecisionModel(DecisionModel):
             )
         return "".join(parts)
 
+    @staticmethod
+    def _read_noarg_capped(resp: Any) -> bytes:
+        """Fallback для read() без аргумента: тот же общий cap, без безлимита."""
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_RESPONSE_BYTES:
+            chunk = resp.read()
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
+                break
+        return b"".join(chunks)
+
     def _read_full(self, resp: Any) -> str:
         try:
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
         except TypeError:
-            raw = resp.read()
+            raw = self._read_noarg_capped(resp)
         if len(raw) > MAX_RESPONSE_BYTES:
             raise BrowserUserError(
                 "non_stream",
@@ -989,7 +1025,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         prefixes = [normalize_prefix(p) for p in (args.allow_prefix or DEFAULT_ALLOWED_PREFIXES)]
     except BrowserUserError as exc:
-        print(f"[test-user-browser] {exc}", file=sys.stderr)
+        # Сообщение содержит исходный префикс: scrub обязателен, как и в артефактах.
+        print(f"[test-user-browser] {scrub(str(exc))}", file=sys.stderr)
         return 2
     if args.max_steps < 2:
         print("[test-user-browser] --max-steps must be >= 2", file=sys.stderr)
