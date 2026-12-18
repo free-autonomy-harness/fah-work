@@ -61,6 +61,24 @@ class RedactTest(unittest.TestCase):
         self.assertEqual(out_env, "val=***")
         self.assertEqual(out_extra, "x=***")
 
+    def test_extra_secrets_duplicates_with_nested_prefix(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            out = redact(
+                "v=abcd-efgh",
+                extra_secrets=["abcd", "abcd-efgh", "abcd", "efgh"],
+            )
+        self.assertEqual(out, "v=***")
+
+    def test_env_duplicate_values_redacted_once_longest_first(self) -> None:
+        env = {
+            "A_SECRET": "abcd-efgh",
+            "B_SECRET": "abcd-efgh",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            out = redact("v=abcd-efgh")
+        self.assertEqual(out, "v=***")
+        self.assertNotIn("efgh", out)
+
     def test_empty_and_none_input(self) -> None:
         with mock.patch.dict(os.environ, {"API_KEY": "secret-123456"}, clear=True):
             self.assertEqual(redact(""), "")
