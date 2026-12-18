@@ -470,6 +470,69 @@ class SelectQueueCliTest(unittest.TestCase):
         self.assertIn("not valid JSON", stderr.getvalue())
         self.assertNotIn("leaked-value", stderr.getvalue())
 
+    def _run_env_mode(self, *argv: str, env: dict[str, str],
+                      github_output: Path | None = None) -> tuple[int, str, str]:
+        # Env-режим (T110): ALL_SECRETS_JSON отсутствует; allowlist приходит
+        # как отдельные переменные окружения (пустые = секрет отсутствует).
+        env_patch = dict(env)
+        env_patch.pop("ALL_SECRETS_JSON", None)
+        if github_output is not None:
+            env_patch["GITHUB_OUTPUT"] = str(github_output)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env_patch, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_env_mode_selects_even_key_and_ignores_empty_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_env_mode(
+                "--queue", "service", "--discriminator", "1",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={
+                    "NVIDIA_API_KEY": "q1-base",
+                    "NVIDIA_API_KEY_2": "v2",
+                    "NVIDIA_API_KEY_4": "",       # отсутствующий секрет → пустая строка
+                    "NVIDIA_API_KEY_6": "v6",
+                    "NVIDIA_API_KEY_16": "",
+                },
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            # Кандидаты: _2 и _6; discriminator 1 → второй кандидат.
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_6\n")
+            self.assertNotIn("v2", err)
+            self.assertNotIn("v6", err)
+
+    def test_env_mode_empty_queue_fails_closed(self) -> None:
+        code, _, err = self._run_env_mode(
+            "--queue", "service", "--discriminator", "3",
+            env={"NVIDIA_API_KEY": "q1-base", "NVIDIA_API_KEY_1": "q1-odd"},
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Q2", err)
+        self.assertNotIn("q1-base", err)
+        self.assertNotIn("q1-odd", err)
+
+    def test_env_mode_alias_priority_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n  nvidia:\n    secret: NVIDIA_API_KEY_4\n    queue: service\n",
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "github-output.txt"
+            code, _, err = self._run_env_mode(
+                "--queue", "service", "--discriminator", "0",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
+            self.assertNotIn("v4", err)
+
     def test_negative_discriminator_fails_closed_without_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             code, _, err = self._run(
@@ -482,7 +545,19 @@ class SelectQueueCliTest(unittest.TestCase):
 
 
 class TestUserWorkflowQueueTest(unittest.TestCase):
-    """test-user.yml берёт ключ динамически: toJSON(secrets) + secrets[name]."""
+    """test-user.yml берёт ключ динамически: allowlist env + secrets[name] (T110)."""
+
+    ALLOWLIST_KEYS = [
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_2",
+        "NVIDIA_API_KEY_4",
+        "NVIDIA_API_KEY_6",
+        "NVIDIA_API_KEY_8",
+        "NVIDIA_API_KEY_10",
+        "NVIDIA_API_KEY_12",
+        "NVIDIA_API_KEY_14",
+        "NVIDIA_API_KEY_16",
+    ]
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -493,15 +568,29 @@ class TestUserWorkflowQueueTest(unittest.TestCase):
     def _step_by_name(self, name: str) -> dict:
         return next(s for s in self.steps if s.get("name") == name)
 
-    def test_nvidia_key_step_uses_tojson_secrets_and_config(self) -> None:
+    def test_nvidia_key_step_uses_allowlist_env_and_config(self) -> None:
         step = next(s for s in self.steps if s.get("id") == "nvidia-key")
-        self.assertEqual(step["env"]["ALL_SECRETS_JSON"], "${{ toJSON(secrets) }}")
-        self.assertEqual(step["env"]["DISCRIMINATOR"], "${{ github.event.inputs.issue }}")
+        env = step["env"]
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        for name in self.ALLOWLIST_KEYS:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        self.assertEqual(env["DISCRIMINATOR"], "${{ github.event.inputs.issue }}")
         run = step["run"]
         self.assertIn("select-queue", run)
         self.assertIn("--queue service", run)
         self.assertIn("--config fah.config.yml", run)
         self.assertIn("--discriminator", run)
+
+    def test_workflow_has_no_tojson_secrets(self) -> None:
+        # toJSON(secrets) = дамп всех секретов → флаг potentially malicious.
+        self.assertNotIn("toJSON(secrets)", self.text)
+        self.assertNotIn("ALL_SECRETS_JSON", self.text)
+
+    def test_selector_run_block_has_no_literal_secret_names(self) -> None:
+        # Селектор выбирает ключ динамически — литералов ключей в run быть не должно.
+        step = next(s for s in self.steps if s.get("id") == "nvidia-key")
+        for name in self.ALLOWLIST_KEYS:
+            self.assertNotIn(name, step["run"])
 
     def test_review_steps_use_dynamic_secret_name(self) -> None:
         expected = "${{ secrets[steps.nvidia-key.outputs.name] }}"
@@ -510,9 +599,15 @@ class TestUserWorkflowQueueTest(unittest.TestCase):
         browser = self._step_by_name("Browser-driven multi-step probe")
         self.assertEqual(browser["env"]["NVIDIA_API_KEY"], expected)
 
-    def test_no_literal_secret_name_in_workflow(self) -> None:
-        # Литерал secrets.NVIDIA_API_KEY не зашивается — только secrets[name].
-        self.assertNotIn("secrets.NVIDIA_API_KEY", self.text)
+    def test_no_literal_secret_name_outside_allowlist_step(self) -> None:
+        # Литералы секретов допустимы только в allowlist env селектора;
+        # остальные шаги берут ключ через secrets[steps.nvidia-key.outputs.name].
+        for step in self.steps:
+            if step.get("id") == "nvidia-key":
+                continue
+            blob = json.dumps(step)
+            for name in self.ALLOWLIST_KEYS:
+                self.assertNotIn(f"secrets.{name}", blob)
 
     def test_pyyaml_installed_before_key_selection(self) -> None:
         install = self._step_by_name("Install dependencies")
