@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+# Голые mock.patch("subagent_monitor...") резолвят модуль по имени: без
+# scripts/ в sys.path файл проходит только после другого теста (см.
+# tests/test_subagent.py). Держим standalone-прогон рабочим.
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from scripts import subagent_monitor  # noqa: E402
 from scripts.subagent_monitor import (  # noqa: E402
@@ -32,6 +37,13 @@ from scripts.subagent_protocol import SubagentRequest  # noqa: E402
 SUBQ_MODEL = "subq-savant-1.4"
 NVIDIA_MODEL = "z-ai/glm-5.3-flash"
 SUBQ_SPEC = {SUBQ_MODEL: {"provider": "subq", "key_env": "SUBQ_API_KEY"}}
+SUBQ_SPEC_MAX = {
+    SUBQ_MODEL: {
+        "provider": "subq",
+        "key_env": "SUBQ_API_KEY",
+        "preflight_params": {"reasoning_effort": "max"},
+    }
+}
 NVIDIA_SPEC = {NVIDIA_MODEL: {"provider": "nvidia", "key_env": "NVIDIA_API_KEY"}}
 
 
@@ -64,6 +76,11 @@ class MonitorRouteEndpointTest(unittest.TestCase):
         with mock.patch("subagent_monitor.subprocess.run", return_value=ok_proc()) as run:
             monitor._call_nvidia("p", "s", 30, model=model)
         return run.call_args.kwargs["env"]
+
+    def _payload_for(self, monitor: SubagentMonitor, model: str) -> dict:
+        with mock.patch("subagent_monitor.subprocess.run", return_value=ok_proc()) as run:
+            monitor._call_nvidia("p", "s", 30, model=model)
+        return json.loads(run.call_args.kwargs["input"])
 
     def test_subq_route_uses_subq_endpoint_and_its_key(self) -> None:
         monitor = self._monitor([SUBQ_MODEL], SUBQ_SPEC)
@@ -119,6 +136,44 @@ class MonitorRouteEndpointTest(unittest.TestCase):
         self.assertEqual(env["HERMES_BASE_URL"], "http://127.0.0.1:3001/v1")
         self.assertEqual(env["FREELLMAPI_KEY"], "nvidia-key")
         self.assertEqual(env["NVIDIA_API_KEY"], "nvidia-key")
+
+    def test_subq_payload_has_reasoning_effort_without_sampling(self) -> None:
+        monitor = self._monitor([SUBQ_MODEL], SUBQ_SPEC_MAX)
+        with mock.patch.dict(
+            os.environ,
+            {"SUBQ_API_KEY": "subq-key", "HARNESS_SUBQ_BASE_URL": ""},
+            clear=False,
+        ):
+            payload = self._payload_for(monitor, SUBQ_MODEL)
+        # SubQ: temperature только 1 или отсутствует, max_tokens не шлём.
+        self.assertEqual(
+            set(payload), {"model", "messages", "reasoning_effort", "stream"}
+        )
+        self.assertEqual(payload["model"], SUBQ_MODEL)
+        self.assertEqual(payload["reasoning_effort"], "max")
+        self.assertNotIn("temperature", payload)
+        self.assertNotIn("max_tokens", payload)
+
+    def test_subq_payload_defaults_reasoning_effort_to_max(self) -> None:
+        monitor = self._monitor([SUBQ_MODEL], SUBQ_SPEC)
+        with mock.patch.dict(
+            os.environ,
+            {"SUBQ_API_KEY": "subq-key", "HARNESS_SUBQ_BASE_URL": ""},
+            clear=False,
+        ):
+            payload = self._payload_for(monitor, SUBQ_MODEL)
+        self.assertEqual(payload["reasoning_effort"], "max")
+
+    def test_nvidia_payload_is_unchanged(self) -> None:
+        monitor = self._monitor([NVIDIA_MODEL], NVIDIA_SPEC)
+        payload = self._payload_for(monitor, NVIDIA_MODEL)
+        self.assertEqual(
+            set(payload),
+            {"model", "messages", "temperature", "max_tokens", "stream"},
+        )
+        self.assertEqual(payload["temperature"], 0.2)
+        self.assertEqual(payload["max_tokens"], 8192)
+        self.assertNotIn("reasoning_effort", payload)
 
     def test_missing_subq_key_falls_back_to_next_route(self) -> None:
         monitor = self._monitor(
@@ -199,10 +254,80 @@ class ChainSpecsTest(unittest.TestCase):
             self.assertEqual(
                 load_chain_specs(chain),
                 {
-                    SUBQ_MODEL: {"provider": "subq", "key_env": "SUBQ_API_KEY"},
-                    NVIDIA_MODEL: {"provider": "nvidia", "key_env": "NVIDIA_API_KEY"},
+                    SUBQ_MODEL: {
+                        "provider": "subq",
+                        "key_env": "SUBQ_API_KEY",
+                        "preflight_params": {},
+                    },
+                    NVIDIA_MODEL: {
+                        "provider": "nvidia",
+                        "key_env": "NVIDIA_API_KEY",
+                        "preflight_params": {},
+                    },
                 },
             )
+
+    def test_specs_preserve_preflight_params(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chain = Path(tmp) / "chain.json"
+            chain.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "subq", "provider": "subq",
+                            "model": SUBQ_MODEL, "key_env": "SUBQ_API_KEY",
+                            "timeout_seconds": 1,
+                            "preflight_params": {
+                                "reasoning_effort": "high", "max_tokens": 4096,
+                            },
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            specs = load_chain_specs(chain)
+        self.assertEqual(
+            specs[SUBQ_MODEL]["preflight_params"],
+            {"reasoning_effort": "high", "max_tokens": 4096},
+        )
+
+    def test_subq_route_with_nvidia_key_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chain = Path(tmp) / "chain.json"
+            chain.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "subq-nvidia-key", "provider": "subq",
+                            "model": SUBQ_MODEL, "key_env": "NVIDIA_API_KEY",
+                            "timeout_seconds": 1,
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                load_chain_specs(chain)
+        self.assertIn("SUBQ_API_KEY", str(ctx.exception))
+
+    def test_nvidia_route_with_subq_key_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chain = Path(tmp) / "chain.json"
+            chain.write_text(
+                json.dumps(
+                    [
+                        {
+                            "name": "nvidia-subq-key", "provider": "nvidia",
+                            "model": NVIDIA_MODEL, "key_env": "SUBQ_API_KEY",
+                            "timeout_seconds": 1,
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                load_chain_specs(chain)
+        self.assertIn("NVIDIA_API_KEY", str(ctx.exception))
 
     def test_cli_passes_chain_specs_to_monitor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,8 +354,32 @@ class ChainSpecsTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             cls.call_args.kwargs["route_specs"][SUBQ_MODEL],
-            {"provider": "subq", "key_env": "SUBQ_API_KEY"},
+            {
+                "provider": "subq",
+                "key_env": "SUBQ_API_KEY",
+                "preflight_params": {},
+            },
         )
+
+
+class StandaloneRunTest(unittest.TestCase):
+    def test_module_runs_standalone(self) -> None:
+        """Regression: bare mock.patch("subagent_monitor...") needs scripts/ on sys.path.
+
+        Свежий интерпретатор без ранее импортированных тестов: при отсутствии
+        scripts/ в sys.path класс падает с ModuleNotFoundError.
+        """
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "unittest",
+                "tests.test_subagent_monitor_subq.MonitorRouteEndpointTest",
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
 
 
 if __name__ == "__main__":

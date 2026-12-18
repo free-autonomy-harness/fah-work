@@ -85,26 +85,40 @@ def load_chain_routes(path: Path = DEFAULT_CHAIN) -> dict[str, str]:
     return routes
 
 
-def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, str]]:
-    """Модель → provider/key_env её маршрута в общем chain.
+def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, Any]]:
+    """Модель → спецификация её маршрута в общем chain.
 
-    Монитор выбирает модель из chain, поэтому endpoint и ключ должны ехать
-    вместе с моделью: subq-маршрут ходит на свой endpoint своим ключом,
-    nvidia-маршрут остаётся на прежнем NVIDIA/роутер-пути.
+    Монитор выбирает модель из chain, поэтому endpoint, ключ и preflight-
+    параметры едут вместе с моделью: subq-маршрут ходит на свой endpoint,
+    своим ключом и со своим reasoning_effort, nvidia-маршрут остаётся на
+    прежнем NVIDIA/роутер-пути.
+
+    Маршрут с чужим key_env для своего provider — ошибка chain, а не тихая
+    подмена ключа: subq обязан ходить SUBQ_API_KEY, nvidia — NVIDIA_API_KEY.
     """
     chain = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(chain, list):
         raise ValueError(f"model chain must be a list: {path}")
-    specs: dict[str, dict[str, str]] = {}
+    specs: dict[str, dict[str, Any]] = {}
     for route in chain:
         if not isinstance(route, dict):
             continue
         model = str(route.get("model") or "")
-        if model:
-            specs[model] = {
-                "provider": str(route.get("provider") or ""),
-                "key_env": str(route.get("key_env") or ""),
-            }
+        if not model:
+            continue
+        name = str(route.get("name") or model)
+        provider = str(route.get("provider") or "")
+        key_env = str(route.get("key_env") or "")
+        if provider == SUBQ_PROVIDER and key_env != SUBQ_KEY_ENV:
+            raise ValueError(f"{name}: subq route must use {SUBQ_KEY_ENV}, got {key_env or '<empty>'}")
+        if provider == "nvidia" and key_env != "NVIDIA_API_KEY":
+            raise ValueError(f"{name}: nvidia route must use NVIDIA_API_KEY, got {key_env or '<empty>'}")
+        preflight = route.get("preflight_params")
+        specs[model] = {
+            "provider": provider,
+            "key_env": key_env,
+            "preflight_params": dict(preflight) if isinstance(preflight, dict) else {},
+        }
     return specs
 
 
@@ -126,7 +140,7 @@ class SubagentMonitor:
         coding_image: str = DEFAULT_IMAGE,
         coding_runner: Any = None,
         routes: dict[str, str] | None = None,
-        route_specs: dict[str, dict[str, str]] | None = None,
+        route_specs: dict[str, dict[str, Any]] | None = None,
         allowed_models: list[str] | None = None,
         base_url: str = "",
     ):
@@ -234,7 +248,7 @@ class SubagentMonitor:
                 except OSError as exc:
                     print(f"[subagent-monitor] cannot write usage: {exc}", file=sys.stderr)
 
-    def _route_spec(self, model: str) -> dict[str, str]:
+    def _route_spec(self, model: str) -> dict[str, Any]:
         return self.route_specs.get(model, {})
 
     def _provider(self, model: str) -> str:
@@ -266,16 +280,24 @@ class SubagentMonitor:
         model = model or self.model
         base_url, api_key, key_env = self._endpoint_for(model)
         remaining = max(1, int(timeout))
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
-            "temperature": 0.2,
-            "max_tokens": 8192,
             "stream": False,
         }
+        if self._provider(model) == SUBQ_PROVIDER:
+            # SubQ: temperature только 1 или отсутствует, max_tokens не шлём.
+            # reasoning_effort едет из preflight_params маршрута (#53),
+            # default — max по канону владельца.
+            preflight = self._route_spec(model).get("preflight_params") or {}
+            payload["reasoning_effort"] = str(preflight.get("reasoning_effort") or "max")
+        else:
+            # NVIDIA/роутер: прежний payload без изменений.
+            payload["temperature"] = 0.2
+            payload["max_tokens"] = 8192
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": os.environ.get("HOME", "/tmp"),
