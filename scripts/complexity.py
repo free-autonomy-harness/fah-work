@@ -160,17 +160,26 @@ def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]
     способной модели: fallback достаётся только более сильным моделям, а не
     слабым. Порядок маршрутов внутри уровня сохраняется как в исходной
     цепочке (первый маршрут уровня выигрывает).
+
+    Лестница описывает только NVIDIA-модели. Маршруты других провайдеров
+    (напр. прямой SubQ) не градируются и сохраняются префиксом в исходном
+    порядке: градация выбирает модель из лестницы, но не выкидывает из
+    цепочки провайдеров, которых лестница не описывает.
     """
     if not isinstance(level, int) or isinstance(level, bool) or not MIN_LEVEL <= level <= MAX_LEVEL:
         raise ValueError(f"complexity level must be {MIN_LEVEL}..{MAX_LEVEL}, got {level!r}")
+    prefix: list[dict[str, Any]] = []
     by_level: dict[int, dict[str, Any]] = {}
     for route in chain:
         model = str(route.get("model") or "")
         capability = MODEL_CAPABILITY_LEVELS.get(model)
+        if str(route.get("provider") or "") != "nvidia":
+            prefix.append(route)
+            continue
         if capability is None:
             raise ValueError(f"route {route.get('name')}: model has no capability level: {model}")
         by_level.setdefault(capability, route)
     missing = [cap for cap in range(MIN_LEVEL, MAX_LEVEL + 1) if cap not in by_level]
     if missing:
         raise ValueError(f"chain is missing capability levels: {missing}")
-    return [by_level[cap] for cap in range(level, MAX_LEVEL + 1)]
+    return prefix + [by_level[cap] for cap in range(level, MAX_LEVEL + 1)]

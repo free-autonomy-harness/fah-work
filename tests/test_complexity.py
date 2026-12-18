@@ -27,7 +27,7 @@ import run_chain  # noqa: E402
 
 
 def full_chain() -> list[dict]:
-    """Baseline-цепочка из репозитория (kimi → … → nemotron)."""
+    """Baseline-цепочка из репозитория (subq → kimi → … → nemotron)."""
     return json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
 
@@ -106,6 +106,8 @@ class GradedChainTest(unittest.TestCase):
         self.assertEqual(
             [route["model"] for route in graded],
             [
+                # Прямой SubQ не на NVIDIA-лестнице: остаётся первым префиксом.
+                "subq-savant-1.4",
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 "thinkingmachines/inkling-2-small",
                 "mistralai/mistral-large-4-1t-a52b",
@@ -120,6 +122,7 @@ class GradedChainTest(unittest.TestCase):
         self.assertEqual(
             [route["model"] for route in graded],
             [
+                "subq-savant-1.4",
                 "mistralai/mistral-large-4-1t-a52b",
                 "minimaxai/minimax-m3.1-flash",
                 "z-ai/glm-5.3-flash",
@@ -130,9 +133,12 @@ class GradedChainTest(unittest.TestCase):
         self.assertNotIn("thinkingmachines/inkling-2-small", [r["model"] for r in graded])
         self.assertNotIn("nvidia/nemotron-3.5-super-vl-120b-a12b", [r["model"] for r in graded])
 
-    def test_level_six_is_single_most_capable_route(self) -> None:
+    def test_level_six_keeps_subq_prefix_and_most_capable_route(self) -> None:
         graded = complexity.graded_chain(full_chain(), 6)
-        self.assertEqual([route["model"] for route in graded], ["moonshotai/kimi-k3.1-pro"])
+        self.assertEqual(
+            [route["model"] for route in graded],
+            ["subq-savant-1.4", "moonshotai/kimi-k3.1-pro"],
+        )
 
     def test_invalid_level_rejected(self) -> None:
         for level in (0, 7, -1, "3"):
@@ -162,7 +168,8 @@ class GradedChainTest(unittest.TestCase):
 
     def test_repository_chain_covers_all_levels(self) -> None:
         graded = complexity.graded_chain(full_chain(), 1)
-        self.assertEqual(len(graded), 6)
+        # 6 уровней NVIDIA-лестницы + прямой SubQ-префикс.
+        self.assertEqual(len(graded), 7)
         for level in range(1, 7):
             self.assertTrue(complexity.graded_chain(full_chain(), level))
 
@@ -236,13 +243,19 @@ class RunChainComplexityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), [])
             self.assertEqual(code, 0)
-            # Baseline-цепочка стартует с самой способной модели.
-            self.assertEqual(tried, ["kimi-k31-pro-nvidia"])
+            # Baseline-цепочка стартует с прямого SubQ (решение владельца
+            # 2026-12-18), дальше идёт NVIDIA-список.
+            self.assertEqual(tried, ["subq-savant-1.4-direct"])
             self.assertNotIn("complexity_level", meta)
 
     def test_complexity_selects_start_route_and_falls_forward(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            code, meta, tried = self.run_chain_with(Path(tmp), ["--complexity", "3"])
+            # SubQ не на NVIDIA-лестнице и остаётся префиксом; его отключаем,
+            # чтобы проверить именно выбор стартовой модели по уровню.
+            code, meta, tried = self.run_chain_with(
+                Path(tmp), ["--complexity", "3"],
+                disabled_routes="subq-savant-1.4-direct",
+            )
             self.assertEqual(code, 0)
             # Уровень 3 стартует с mistral; к слабым моделям цепочка не идёт.
             self.assertEqual(tried, ["mistral-large-4-nvidia"])
@@ -252,7 +265,7 @@ class RunChainComplexityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(
                 Path(tmp), ["--complexity", "3"],
-                disabled_routes="mistral-large-4-nvidia",
+                disabled_routes="subq-savant-1.4-direct,mistral-large-4-nvidia",
             )
             self.assertEqual(code, 0)
             self.assertEqual(tried, ["minimax-m3.1-flash-nvidia"])

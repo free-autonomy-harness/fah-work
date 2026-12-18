@@ -254,6 +254,9 @@ jobs:
           # P5.1: прогон видит только свой ключ. Слот считается в шаге
           # Resolve key slot (bash), не в expression — GitHub не умеет %.
           NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', steps.key-slot.outputs.slot)] || secrets.NVIDIA_API_KEY }}
+          # Прямой SubQ (решение владельца 2026-12-18): первый маршрут цепочки.
+          # Явное имя секрета: toJSON(secrets) запрещён (дамп всех секретов).
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           HARNESS_KEY_SLOT: ${{ steps.key-slot.outputs.slot }}
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
