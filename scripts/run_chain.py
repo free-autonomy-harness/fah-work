@@ -829,6 +829,54 @@ def write_route_outputs(
     return summary
 
 
+def hermes_home_logs_dir(out_dir: Path) -> Path:
+    """Каталог на хосте для логов Hermes из контейнера (HERMES_HOME=/opt/data/logs).
+
+    Контейнер одноразовый (--rm), а traceback упавшего managed worker'а
+    gateway пишет только в <home>/logs/managed-worker.log (run 50238304587:
+    «Worker execution is unknown.» без единой строки причины). Каталог создаём
+    от текущего пользователя ЗАРАНЕЕ: docker создаёт отсутствующие host-каталоги
+    от root, и remapped hermes (uid текущего пользователя) не смог бы туда писать.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return logs_dir
+
+
+def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> None:
+    """Прогнать собранные логи Hermes через общий redact-пайплайн (best-effort).
+
+    Свои sink'и Hermes уже маскирует (worker-log красит launch key), но
+    gateway-stdio пишется как есть: перед попаданием в артефакт вырезаем
+    секреты маршрута тем же redact(), что и транскрипты.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    if not secrets or not logs_dir.is_dir():
+        return
+    for path in sorted(logs_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            redacted = redact(raw, extra_secrets=secrets)
+            if redacted != raw:
+                path.write_text(redacted, encoding="utf-8")
+        except OSError:
+            continue
+
+
+def hermes_worker_log_tail(out_dir: Path, *, chars: int = 2000) -> str:
+    """Хвост managed-worker.log (traceback падения worker'а) для meta.json."""
+    path = out_dir / "hermes-logs" / "managed-worker.log"
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[-chars:]
+    except OSError:
+        return ""
+
+
 def docker_command(
     route: dict[str, Any],
     *,
@@ -942,6 +990,12 @@ def docker_command(
         f"{workspace}:/workspace",
         "-v",
         f"{out_dir}:/out",
+        # Логи Hermes (gateway-stdio, managed-worker с traceback'ом падения
+        # worker'а) живут в HERMES_HOME=/opt/data внутри одноразового
+        # контейнера; без этого монтирования причина падения маршрута
+        # пропадает вместе с контейнером (run 50238304587).
+        "-v",
+        f"{hermes_home_logs_dir(out_dir)}:/opt/data/logs",
         "-v",
         f"{egress_script}:/egress-allowlist.sh:ro",
         "-w",
@@ -1087,9 +1141,13 @@ def run_route(
             log(f"route {route['name']}: {transcript_error}; retrying with legacy -z")
         assert proc is not None
         duration = round(time.monotonic() - started, 2)
+        # Контейнер уже завершён: логи Hermes больше не пишутся, можно
+        # вырезать секреты перед попаданием в артефакт.
+        redact_hermes_home_logs(out_dir, list(secrets))
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
             failure = str(usage.get("failure") or "").strip()
+            worker_log = hermes_worker_log_tail(out_dir)
             if idle_state.get("killed"):
                 # Контейнер снят по простою: причина важнее кода возврата.
                 error = (
@@ -1112,6 +1170,9 @@ def run_route(
                 "idle_killed": bool(idle_state.get("killed")),
                 "transcript": summary[:2000],
                 "transcript_error": transcript_error,
+                # Traceback упавшего managed worker'а (если был): без него
+                # «Worker execution is unknown.» не диагностируется.
+                "worker_log": worker_log,
                 "error": error,
             }
         return {
