@@ -2,9 +2,11 @@
 """Bounded parallel monitor for the atomic subagent queue.
 
 Calls go to NVIDIA API by default, or to an OpenAI-compatible router when
-``base_url`` (``--base-url`` / ``HERMES_BASE_URL``) is set. File context is
-supplied by the bounded packer in run_chain; no arbitrary code or GitHub token
-is executed on the host.
+``base_url`` (``--base-url`` / ``HERMES_BASE_URL``) is set. A route of the
+shared model chain may name its own provider: the direct SubQ route always
+goes to its own endpoint with its own ``key_env`` key, regardless of the
+router. File context is supplied by the bounded packer in run_chain; no
+arbitrary code or GitHub token is executed on the host.
 """
 from __future__ import annotations
 
@@ -42,6 +44,22 @@ DEFAULT_CHAIN = Path(__file__).with_name("model_chain.json")
 ONCE = Path(__file__).with_name("subagent_once.py")
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 
+# Прямой SubQ-маршрут общего chain: свой OpenAI-compatible endpoint и ключ
+# строго из key_env маршрута, независимо от HERMES_BASE_URL/роутера.
+# Константы совпадают с run_chain (модуль монитора не тянет тяжёлый импорт).
+SUBQ_PROVIDER = "subq"
+SUBQ_KEY_ENV = "SUBQ_API_KEY"
+SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
+SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
+
+
+def subq_base_url() -> str:
+    """Endpoint SubQ-маршрута: HARNESS_SUBQ_BASE_URL или https://api.subq.ai/v1."""
+    raw = (os.environ.get(SUBQ_BASE_URL_ENV, "") or SUBQ_BASE_URL_DEFAULT).strip().rstrip("/")
+    if not raw.startswith(("http://", "https://")) or len(raw) < len("http://x"):
+        raise ValueError(f"{SUBQ_BASE_URL_ENV}: ожидается http(s)://host[:port][/v1], получено {raw!r}")
+    return raw
+
 
 def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
     chain = json.loads(path.read_text(encoding="utf-8"))
@@ -67,6 +85,29 @@ def load_chain_routes(path: Path = DEFAULT_CHAIN) -> dict[str, str]:
     return routes
 
 
+def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, str]]:
+    """Модель → provider/key_env её маршрута в общем chain.
+
+    Монитор выбирает модель из chain, поэтому endpoint и ключ должны ехать
+    вместе с моделью: subq-маршрут ходит на свой endpoint своим ключом,
+    nvidia-маршрут остаётся на прежнем NVIDIA/роутер-пути.
+    """
+    chain = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(chain, list):
+        raise ValueError(f"model chain must be a list: {path}")
+    specs: dict[str, dict[str, str]] = {}
+    for route in chain:
+        if not isinstance(route, dict):
+            continue
+        model = str(route.get("model") or "")
+        if model:
+            specs[model] = {
+                "provider": str(route.get("provider") or ""),
+                "key_env": str(route.get("key_env") or ""),
+            }
+    return specs
+
+
 class SubagentMonitor:
     def __init__(
         self,
@@ -85,6 +126,7 @@ class SubagentMonitor:
         coding_image: str = DEFAULT_IMAGE,
         coding_runner: Any = None,
         routes: dict[str, str] | None = None,
+        route_specs: dict[str, dict[str, str]] | None = None,
         allowed_models: list[str] | None = None,
         base_url: str = "",
     ):
@@ -109,6 +151,14 @@ class SubagentMonitor:
             self.routes = dict(routes) if routes is not None else load_chain_routes()
         except (OSError, ValueError, json.JSONDecodeError):
             self.routes = {}
+        # Модель → provider/key_env маршрута: endpoint выбирается по модели,
+        # а не один на весь монитор.
+        try:
+            self.route_specs = (
+                dict(route_specs) if route_specs is not None else load_chain_specs()
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            self.route_specs = {}
         self.model = self.models[0]
         self.last_model = ""
         self.poll_interval = poll_interval
@@ -184,11 +234,40 @@ class SubagentMonitor:
                 except OSError as exc:
                     print(f"[subagent-monitor] cannot write usage: {exc}", file=sys.stderr)
 
+    def _route_spec(self, model: str) -> dict[str, str]:
+        return self.route_specs.get(model, {})
+
+    def _provider(self, model: str) -> str:
+        return str(self._route_spec(model).get("provider") or "")
+
+    def _endpoint_for(self, model: str) -> tuple[str, str, str]:
+        """(base_url, api_key, key_env) модели по её маршруту в chain.
+
+        subq-маршрут ходит на свой endpoint и берёт ключ строго из key_env
+        (SUBQ_API_KEY): чужие NVIDIA/роутер-ключи не подмешиваются. Остальные
+        маршруты ведут себя как раньше: NVIDIA напрямую или общий base_url
+        монитора с его ключом.
+        """
+        spec = self._route_spec(model)
+        if str(spec.get("provider") or "") == SUBQ_PROVIDER:
+            key_env = str(spec.get("key_env") or "") or SUBQ_KEY_ENV
+            key = os.environ.get(key_env, "").strip()
+            if not key:
+                raise RuntimeError(f"{key_env} is not set for {model}")
+            try:
+                base_url = subq_base_url()
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
+            return base_url, key, key_env
+        return self.base_url, self.api_key, ""
+
     def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int, model: str | None = None,
                      usage_cb: Any = None) -> str:
+        model = model or self.model
+        base_url, api_key, key_env = self._endpoint_for(model)
         remaining = max(1, int(timeout))
         payload = {
-            "model": model or self.model,
+            "model": model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
@@ -200,14 +279,23 @@ class SubagentMonitor:
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": os.environ.get("HOME", "/tmp"),
-            "NVIDIA_API_KEY": self.api_key,
             "NVIDIA_SUBAGENT_HTTP_TIMEOUT": str(max(1, remaining - 5)),
         }
-        if self.base_url:
-            # Роутер: subagent_once предпочитает FREELLMAPI_KEY, NVIDIA_API_KEY
-            # остаётся как fallback (тот же ключ, что передал run_agent.sh).
-            env["HERMES_BASE_URL"] = self.base_url
-            env["FREELLMAPI_KEY"] = self.api_key
+        if key_env:
+            # subq: свой endpoint и ключ из key_env маршрута. subagent_once
+            # читает ключ роутера из FREELLMAPI_KEY (generic-слот OpenAI-
+            # compatible транспорта, как OPENAI_API_KEY в run_chain), поэтому
+            # кладём тот же ключ туда и под его собственным именем.
+            env["HERMES_BASE_URL"] = base_url
+            env["FREELLMAPI_KEY"] = api_key
+            env[key_env] = api_key
+        else:
+            env["NVIDIA_API_KEY"] = api_key
+            if base_url:
+                # Роутер: subagent_once предпочитает FREELLMAPI_KEY, NVIDIA_API_KEY
+                # остаётся как fallback (тот же ключ, что передал run_agent.sh).
+                env["HERMES_BASE_URL"] = base_url
+                env["FREELLMAPI_KEY"] = api_key
         proc = subprocess.run(
             [sys.executable, str(ONCE)],
             input=json.dumps(payload),
@@ -348,6 +436,11 @@ class SubagentMonitor:
         deadline = self._deadline(request)
         errors: list[str] = []
         for model in self.models:
+            if self._provider(model) == SUBQ_PROVIDER:
+                # coding-контейнер умеет только NVIDIA endpoint: subq-модель
+                # не пробуем против чужого endpoint, сразу идём дальше.
+                errors.append(f"{model}: coding role requires the NVIDIA endpoint")
+                continue
             remaining = deadline - time.time()
             if remaining <= 0:
                 self.last_model = ""
@@ -503,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
         chain_path = Path(args.chain).resolve()
         chain_models = load_chain_models(chain_path)
         chain_routes = load_chain_routes(chain_path)
+        chain_specs = load_chain_specs(chain_path)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Error: cannot load subagent chain: {exc}", file=sys.stderr)
         return 1
@@ -529,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         artifact_dir=Path(args.artifact_dir).resolve() if args.artifact_dir else None,
         coding_image=args.coding_image,
         routes=chain_routes,
+        route_specs=chain_specs,
         base_url=args.base_url,
     )
     try:
