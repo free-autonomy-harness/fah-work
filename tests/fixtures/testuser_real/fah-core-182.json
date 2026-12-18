@@ -1,0 +1,20 @@
+{
+  "number": 182,
+  "title": "[console] Реализовать GitHub OAuth вход и личную хронику",
+  "body": "Задача от тестирующего юзера (автономное ревью проекта).\n\nРодитель: free-autonomy-harness/harness-core#48\n\n## Что сделать\n\nДобавить рабочую авторизацию через GitHub OAuth без паролей, личную хронику и права по пользователю. Проверить: вход по GitHub-аккаунту, отображение хроники и прав.\n\n## Done when\n\n- [ ] Добавить рабочую авторизацию через GitHub OAuth без паролей, личную хронику и права по пользователю. Проверить: вход по GitHub-аккаунту, отображение хроники и прав.\n\n## Мета\n\n- Приоритет: high\n- Источник: скриншот-ревью живого проекта\n\n<!-- harness-summary v1 -->\n## Harness: текущее состояние\n- Продолжение: **2**\n- Завершено: **да ✅**\n- Сабагентов за итерацию: **2**\n- Следующий шаг: External verifier / оператор: настроить OAuth App и exchange endpoint в проде, выполнить живой вход после merge+deploy; локально всё зелёное.\n- План: Сверить OAuth, хронику и права с base SHA и issue #182 | Исправить найденные пробелы и добавить недостающие проверки | Запустить typecheck, unit-coverage, build и browser-smoke | Проверить harness guards и удалить generated-артефакты\n<!-- /harness-summary -->\n",
+  "state": "closed",
+  "state_reason": "completed",
+  "labels": [
+    {
+      "name": "harness:done"
+    },
+    {
+      "name": "harness:backlog"
+    },
+    {
+      "name": "target:console"
+    }
+  ],
+  "created_at": "2026-12-12T21:41:34Z",
+  "html_url": "https://github.com/free-autonomy-harness/fah-core/issues/182"
+}

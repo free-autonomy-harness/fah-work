@@ -1,0 +1,20 @@
+{
+  "number": 99,
+  "title": "fain: кнопка «наверх» при прокрутке",
+  "body": "## Задача\n\nДобавить в fain плавающую кнопку «наверх»: появляется после прокрутки\nленты на ~400 px, по клику плавно возвращает к началу страницы. Разметку\nдобавлять в `index.html` (рядом с `#top-panel`) или создавать в\n`js/ui.js` — без внешних зависимостей.\n\nТребования:\n- кнопка `position: fixed`, не перекрывает футер и мобильную навигацию,\n  видима на ширине ≤480px и не мешает чтению;\n- показ/скрытие — по `scroll` с `passive: true` и порогом, без дёрганья на\n  границе (небольшой гистерезис или `classList.toggle` по одному условию);\n- клик: `window.scrollTo({ top: 0, behavior: \"smooth\" })`; при\n  `prefers-reduced-motion: reduce` — мгновенный скролл;\n- доступность: `<button type=\"button\">` с `aria-label`/`title`\n  («наверх»/«back to top» из словаря), фокус видим, `aria-hidden` и\n  `tabindex=\"-1\"` в скрытом состоянии не обязательны, но кнопка не должна\n  ловить фокус, пока не видна;\n- `settings.html` не ломается (кнопка только на странице ленты).\n\n## Done when\n\n- порог/видимость вынесены в чистую функцию (например,\n  `shouldShowBackToTop(scrollY, threshold = 400)`) и покрыты unit-тестами;\n- `node --test test/` зелёный;\n- verify fain проходит: `static-site-files`, `news-json-valid`,\n  `no-client-secrets`;\n- ручная проверка: кнопка не появляется в самом верху и не остаётся\n  видимой после возврата наверх.\n\n<!-- ab-pair:pair20 -->\n",
+  "state": "open",
+  "state_reason": "reopened",
+  "labels": [
+    {
+      "name": "harness:dry-run"
+    },
+    {
+      "name": "harness:backlog"
+    },
+    {
+      "name": "target:fain"
+    }
+  ],
+  "created_at": "2026-12-12T10:51:13Z",
+  "html_url": "https://github.com/free-autonomy-harness/fah-core/issues/99"
+}

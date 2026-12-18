@@ -1,0 +1,23 @@
+{
+  "number": 286,
+  "title": "[fain] Исправить блокировку package.json/package-lock.json",
+  "body": "<!-- harness-test-user-request v1 {\"details_sha256\": \"sha256:28eed18de44354a25a41e25074813c8e2233b3c06312a1d05e5a280a0ee103d9\", \"key\": \"fain.project.resolve_dependency_guard\", \"title\": \"исправить блокировку package json package lock json\", \"title_sha256\": \"sha256:1f3163b437e8273539f435b5af19a6ff049c4c6605313af0a441e14257082a05\"} -->\n\nЗадача от тестирующего юзера (автономное ревью проекта).\n\nРодитель: free-autonomy-harness/fah-core#25\n\n## Что сделать\n\nДобавить label allow-deps или убрать зависимости из коммита, чтобы прошел guard и можно было выполнить npm ci.\n\n## Done when\n\n- [ ] Добавить label allow-deps или убрать зависимости из коммита, чтобы прошел guard и можно было выполнить npm ci.\n\n## Мета\n\n- Приоритет: high\n- Источник: скриншот-ревью живого проекта\n\n<!-- harness-summary v1 -->\n## Harness: текущее состояние\n- Продолжение: **2**\n- Завершено: **да ✅**\n- Сабагентов за итерацию: **2**\n- Следующий шаг: External verifier / оператор: повторно запустить guard для итогового патча; package.json и package-lock.json в него не входят. Если блокировка повторится, нужны логи guard.\n- План: Манифесты совпадают с base SHA и не содержат зависимостей | npm ci успешно выполняется в изолированной копии | Все проверки Harness verify проходят\n<!-- /harness-summary -->\n",
+  "state": "closed",
+  "state_reason": "completed",
+  "labels": [
+    {
+      "name": "harness:done"
+    },
+    {
+      "name": "allow-deps"
+    },
+    {
+      "name": "harness:backlog"
+    },
+    {
+      "name": "target:fain"
+    }
+  ],
+  "created_at": "2026-12-15T13:09:51Z",
+  "html_url": "https://github.com/free-autonomy-harness/fah-core/issues/286"
+}
