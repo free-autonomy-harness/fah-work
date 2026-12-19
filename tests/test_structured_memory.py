@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -40,6 +41,91 @@ class StructuredMemoryTest(unittest.TestCase):
             digest, lessons = memory.load_snapshot(path)
             self.assertEqual(len(digest), 64)
             self.assertEqual(lessons[0]["id"], "pages-source-only")
+
+    def test_load_snapshot_skips_invalid_lessons_per_lesson(self) -> None:
+        # Один битый урок не отменяет всю память: fail-closed per lesson,
+        # а не per snapshot. Валидные уроки грузятся, счётчик — в report.
+        raw = {
+            "version": "2026-12-02.1",
+            "lessons": [
+                lesson(),
+                lesson(id="bad-schema", unknown_field="x"),
+                lesson(id="bad-ttl", ttl_days=0),
+                "not-a-lesson",
+                42,
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(json.dumps(raw))
+            report: dict = {}
+            digest, lessons = memory.load_snapshot(path, report=report)
+            self.assertEqual([item["id"] for item in lessons], ["pages-source-only"])
+            self.assertEqual(report["skipped_invalid"], 4)
+            self.assertEqual(len(digest), 64)
+
+    def test_load_snapshot_digest_is_raw_content_and_report_optional(self) -> None:
+        # Digest считается по сырому файлу: пропущенные уроки не меняют
+        # идентичность версии снапшота. report опционален.
+        raw = {
+            "version": "2026-12-02.1",
+            "lessons": [lesson(), lesson(id="bad-ttl", ttl_days=0)],
+        }
+        expected = hashlib.sha256(
+            json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(json.dumps(raw))
+            digest, lessons = memory.load_snapshot(path)  # без report
+            self.assertEqual(digest, expected)
+            self.assertEqual([item["id"] for item in lessons], ["pages-source-only"])
+            report: dict = {}
+            digest2, _ = memory.load_snapshot(path, report=report)
+            self.assertEqual(digest2, digest)
+            self.assertEqual(report["skipped_invalid"], 1)
+
+    def test_load_snapshot_still_rejects_broken_envelope(self) -> None:
+        # Толерантность только к отдельным урокам: битый конверт снапшота
+        # по-прежнему fail-closed.
+        for payload in (
+            [],
+            {"version": "2026-12-02.1"},
+            {"version": "2026-12-02.1", "lessons": "nope"},
+            {"lessons": [lesson()]},
+        ):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "snapshot.json"
+                path.write_text(json.dumps(payload))
+                with self.assertRaises(ValueError):
+                    memory.load_snapshot(path)
+
+    def test_retrieve_default_exclude_issue_keeps_lessons_without_source_issue(self) -> None:
+        # exclude_issue=None означает «не исключать ничего»: раньше
+        # None == None отбрасывал уроки вовсе без source_issue.
+        without_issue = lesson(id="no-source-issue")
+        del without_issue["source_issue"]
+        found = memory.retrieve(
+            [without_issue],
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+        )
+        self.assertEqual([item["id"] for item in found], ["no-source-issue"])
+
+        # Явный exclude_issue исключает только совпавший урок.
+        found = memory.retrieve(
+            [without_issue, lesson()],
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+            exclude_issue=10,
+        )
+        self.assertEqual([item["id"] for item in found], ["no-source-issue"])
 
     def test_injection_url_and_secret_are_rejected(self) -> None:
         for value in (
@@ -248,6 +334,47 @@ class RetrievalEnforcementTest(unittest.TestCase):
         self.assertEqual(
             report["skipped"],
             {"expired": 1, "outcome_blocked": 1, "superseded": 1},
+        )
+
+
+class RetrievalRankingTest(unittest.TestCase):
+    """Свежесть сравнивается по распарсенному моменту, а не по ISO-строке."""
+
+    def retrieve(self, items):
+        return memory.retrieve(
+            items,
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+        )
+
+    def test_freshness_ranks_by_parsed_moment_not_string(self) -> None:
+        # Строково "…T02:00:00+02:00" > "…T00:30:00Z", но хронологически
+        # 02:00+02:00 == 00:00Z раньше 00:30Z: порядок должен быть later первым.
+        earlier = lesson(id="earlier", created_at="2026-12-02T02:00:00+02:00")
+        later = lesson(id="later", created_at="2026-12-02T00:30:00Z")
+        self.assertEqual(
+            [item["id"] for item in self.retrieve([earlier, later])],
+            ["later", "earlier"],
+        )
+
+    def test_same_moment_ties_break_by_id(self) -> None:
+        # Один момент в разных tz — равная свежесть, детерминизм по id asc.
+        same_a = lesson(id="a-same", created_at="2026-12-02T02:00:00+02:00")
+        same_b = lesson(id="b-same", created_at="2026-12-02T00:00:00Z")
+        self.assertEqual(
+            [item["id"] for item in self.retrieve([same_b, same_a])],
+            ["a-same", "b-same"],
+        )
+
+    def test_newer_date_wins_over_older(self) -> None:
+        older = lesson(id="older", created_at="2026-12-01T00:00:00Z")
+        newer = lesson(id="newer", created_at="2026-12-05T00:00:00Z")
+        self.assertEqual(
+            [item["id"] for item in self.retrieve([older, newer])],
+            ["newer", "older"],
         )
 
 
