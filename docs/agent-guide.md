@@ -7,13 +7,14 @@
 ## Модели и цепочка (`model_chain.json`)
 
 Единый список для основного агента и субагентов, с таймаутом каждого маршрута
-`timeout_seconds: 3900`:
+`timeout_seconds: 3300` (см. `scripts/model_chain.json` — источник истины):
 
 1. `moonshotai/kimi-k3.1-pro` — Kimi K3.1 Pro
-2. `mistralai/mistral-large-4-1t-a52b` — Mistral Large 4
-3. `z-ai/glm-5.3-flash` — GLM 5.3 Flash
-4. `minimaxai/minimax-m3.1-flash` — MiniMax M3.1 Flash
-5. `nvidia/nemotron-3.5-super-vl-120b-a12b` — Nemotron 3.5 Super VL 120B A12B
+2. `z-ai/glm-5.3-flash` — GLM 5.3 Flash
+3. `minimaxai/minimax-m3.1-flash` — MiniMax M3.1 Flash
+4. `thinkingmachines/inkling-2-small` — Inkling 2 Small
+5. `mistralai/mistral-large-4-1t-a52b` — Mistral Large 4
+6. `nvidia/nemotron-3.5-super-vl-120b-a12b` — Nemotron 3.5 Super VL 120B A12B
 
 Fallback сохраняет накопленные правки и передаёт следующей модели ограниченный
 redacted handoff (`harness-state`, список файлов, хвост лога). Общий бюджет
