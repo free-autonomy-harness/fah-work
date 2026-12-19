@@ -1042,29 +1042,18 @@ class ModelChainTest(unittest.TestCase):
 
 
 class RequirementsSourceTest(unittest.TestCase):
-    def test_spec_md_takes_priority_when_present(self) -> None:
-        class GH:
-            def get_file(self, repo, path, ref="main"):
-                assert repo == "o/sandbox" and path == "SPEC.md"
-                return "# SPEC: требования проекта\n- base path"
-            def get_issue(self, repo, number):
-                raise AssertionError("issue must not be read when SPEC exists")
+    """§2.8 / T18: founding-issue state решает, что authoritative."""
 
-        text, source = tu.requirements_source(
-            GH(), issue_repo="o/core", issue=13, spec_repo="o/sandbox"
-        )
-        self.assertIn("SPEC: требования проекта", text)
-        self.assertIn("надзор после done", source)
-
-    def test_spec_read_by_target_client_when_issue_client_has_no_access(self) -> None:
-        """C2: SPEC.md читается target-токеном; issue-токен на target получает 403."""
+    def test_t18_closed_founding_issue_with_target_token_uses_spec(self) -> None:
+        """T18-2: founding closed + TARGET_TOKEN + SPEC → source = SPEC.md."""
 
         class IssueGH:
             def get_file(self, repo, path, ref="main"):
                 raise AssertionError("issue token must not read target SPEC.md")
 
             def get_issue(self, repo, number):
-                raise AssertionError("SPEC found, issue must not be read")
+                assert repo == "o/core" and number == 13
+                return {"state": "closed", "title": "t", "body": "b"}
 
         class SpecGH:
             def get_file(self, repo, path, ref="main"):
@@ -1078,11 +1067,54 @@ class RequirementsSourceTest(unittest.TestCase):
             spec_repo="o/sandbox",
             spec_gh=SpecGH(),  # type: ignore[arg-type]
         )
-        self.assertIn("SPEC: требования проекта", text)
-        self.assertIn("o/sandbox@main", source)
+        self.assertEqual(text, "# SPEC: требования проекта\n- base path")
+        self.assertEqual(source, "SPEC.md из o/sandbox@main (founding issue closed)")
+
+    def test_t18_open_founding_issue_is_authoritative_spec_not_read(self) -> None:
+        """T18-1: founding open + SPEC есть → source = issue, GET SPEC не идёт."""
+
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError(
+                    "SPEC.md must not be read while founding issue is open"
+                )
+
+            def get_issue(self, repo, number):
+                return {"state": "open", "title": "[sandbox] fix", "body": "требования"}
+
+        text, source = tu.requirements_source(
+            GH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=13,
+            spec_repo="o/sandbox",
+            spec_gh=GH(),  # type: ignore[arg-type]
+        )
+        self.assertEqual(text, "# [sandbox] fix\n\nтребования")
+        self.assertEqual(source, "issue o/core#13 (open)")
+
+    def test_t18_closed_founding_issue_without_target_token_skips_spec(self) -> None:
+        """T18-3: founding closed без TARGET_TOKEN → issue + unavailable, без GET."""
+
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError("no TARGET_TOKEN: SPEC must not be requested")
+
+            def get_issue(self, repo, number):
+                return {"state": "closed", "title": "t", "body": "b"}
+
+        text, source = tu.requirements_source(
+            GH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=5,
+            spec_repo="o/sandbox",
+        )
+        self.assertEqual(text, "# t\n\nb")
+        self.assertEqual(
+            source, "issue o/core#5 (SPEC.md unavailable: no TARGET_TOKEN)"
+        )
 
     def test_missing_spec_falls_back_to_issue_through_issue_client(self) -> None:
-        """C2: target-клиент без SPEC.md не мешает fallback на issue-репо."""
+        """target-клиент без SPEC.md не мешает fallback на issue-репо."""
 
         class SpecGH:
             def get_file(self, repo, path, ref="main"):
@@ -1093,7 +1125,7 @@ class RequirementsSourceTest(unittest.TestCase):
                 raise AssertionError("spec client is the one to ask for SPEC")
 
             def get_issue(self, repo, number):
-                return {"title": "t", "body": "b"}
+                return {"state": "closed", "title": "t", "body": "b"}
 
         text, source = tu.requirements_source(
             IssueGH(),  # type: ignore[arg-type]
@@ -1103,20 +1135,28 @@ class RequirementsSourceTest(unittest.TestCase):
             spec_gh=SpecGH(),  # type: ignore[arg-type]
         )
         self.assertEqual(text, "# t\n\nb")
-        self.assertIn("o/core#5", source)
+        self.assertEqual(source, "issue o/core#5 (SPEC.md unavailable: error)")
 
-    def test_falls_back_to_issue_when_spec_missing(self) -> None:
-        class GH:
+    def test_spec_read_error_falls_back_to_issue(self) -> None:
+        """Ошибка чтения SPEC.md fail-soft: ревью от issue, прогон не падает."""
+
+        class SpecGH:
             def get_file(self, repo, path, ref="main"):
-                return None
+                raise RuntimeError("api down")
+
+        class IssueGH:
             def get_issue(self, repo, number):
-                return {"title": "[sandbox] fix", "body": "требования"}
+                return {"state": "closed", "title": "t", "body": "b"}
 
         text, source = tu.requirements_source(
-            GH(), issue_repo="o/core", issue=13, spec_repo="o/sandbox"
+            IssueGH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=5,
+            spec_repo="o/sandbox",
+            spec_gh=SpecGH(),  # type: ignore[arg-type]
         )
-        self.assertIn("[sandbox] fix", text)
-        self.assertIn("o/core#13", source)
+        self.assertEqual(text, "# t\n\nb")
+        self.assertEqual(source, "issue o/core#5 (SPEC.md unavailable: error)")
 
     def test_no_spec_repo_means_issue(self) -> None:
         class GH:
@@ -1127,7 +1167,7 @@ class RequirementsSourceTest(unittest.TestCase):
 
         text, source = tu.requirements_source(GH(), issue_repo="o/core", issue=5)
         self.assertEqual(text, "# t\n\nb")
-        self.assertIn("#5", source)
+        self.assertEqual(source, "issue o/core#5")
 
 
 class ImageTest(unittest.TestCase):
@@ -1288,6 +1328,7 @@ class FakeGH:
     def __init__(self) -> None:
         self.calls: list[tuple] = []
         self.comments: list[dict] = []
+        self.comments_by_issue: dict[tuple[str, int], list[dict]] = {}
         self.comment_bodies: list[str] = []
         self.open_issues: list[dict] = []
         self.create_issue_responses: list[dict] = [{"number": 101, "id": 5001}]
@@ -1301,6 +1342,9 @@ class FakeGH:
         return {"title": "t", "body": "b"}
 
     def get_comments(self, repo: str, number: int) -> list[dict]:
+        key = (repo, number)
+        if key in self.comments_by_issue:
+            return list(self.comments_by_issue[key])
         return list(self.comments)
 
     def get_open_issues(self, repo: str) -> list[dict]:
@@ -1556,13 +1600,14 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(summary["queued"][0]["number"], 101)
 
-    def test_closed_without_done_is_a_resolved_witness(self) -> None:
-        """Любая закрытая задача — resolved witness, даже без harness:done.
+    def test_closed_without_done_is_blocked_by_recreate_guard(self) -> None:
+        """Closed без harness:done и без proof: guard блокирует, не подавляет.
 
         Владелец может отклонить запрос (state_reason=not_planned); повторный
-        прогон не должен молча пересоздавать тот же запрос. Retry — явный:
-        reopen issue или label harness:retry. Witness не линкуется и не
-        переоткрывается: гвард линковки — только ``resolved``, не ``completed``.
+        прогон не должен ни молча пересоздавать его, ни молча подавлять:
+        создание блокируется ``unresolved closed duplicate`` и эскалируется
+        witness-комментарием на родителя. Retry остаётся явным: reopen issue
+        или label harness:retry. Witness не линкуется и не переоткрывается.
         """
         gh = FakeGH()
         existing = self._existing_issue(
@@ -1576,18 +1621,28 @@ class TaskDedupTest(unittest.TestCase):
         rc, summary = self._run_main(gh)
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
-        self.assertEqual(summary["queued"][0]["number"], 77)
-        self.assertTrue(summary["queued"][0]["resolved"])
-        self.assertFalse(summary["queued"][0]["completed"])
-        self.assertEqual(summary["queued"][0]["state"], "closed")
-        self.assertEqual(summary["queued"][0]["state_reason"], "not_planned")
-        self.assertTrue(summary["queued"][0]["duplicate"])
+        entry = summary["queued"][0]
+        self.assertIsNone(entry["number"])
+        self.assertTrue(entry["create_blocked"])
+        self.assertEqual(entry["create_blocked_reason"], tur.UNRESOLVED_CLOSED_REASON)
+        self.assertTrue(entry["recreate_guard"])
+        self.assertFalse(entry["duplicate"])
+        self.assertTrue(entry["resolved"])
+        self.assertFalse(entry["completed"])
+        self.assertEqual(entry["state"], "closed")
+        self.assertEqual(entry["state_reason"], "not_planned")
         self.assertEqual([c for c in gh.calls if c[0] == "add_sub_issue"], [])
         self.assertEqual([c for c in gh.calls if c[0] == "reopen_issue"], [])
         self.assertEqual([c for c in gh.calls if c[0] == "remove_label"], [])
+        guard_comments = [
+            body for body in gh.comment_bodies
+            if tu.RECREATE_GUARD_MARKER in body
+        ]
+        self.assertEqual(len(guard_comments), 1)
+        self.assertIn("o/core#77", guard_comments[0])
 
-    def test_closed_done_issue_blocks_duplicate(self) -> None:
-        """Closed+harness:done — completed witness: новый issue не создаётся."""
+    def test_closed_done_without_proof_blocks_duplicate(self) -> None:
+        """Closed+harness:done без живого proof: block, не «уже решено»."""
         gh = FakeGH()
         existing = self._existing_issue(
             77,
@@ -1600,11 +1655,49 @@ class TaskDedupTest(unittest.TestCase):
         rc, summary = self._run_main(gh)
         self.assertEqual(rc, 0)
         self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
-        self.assertEqual(summary["queued"][0]["number"], 77)
-        self.assertTrue(summary["queued"][0]["resolved"])
-        self.assertTrue(summary["queued"][0]["completed"])
-        self.assertEqual(summary["queued"][0]["state"], "closed")
+        entry = summary["queued"][0]
+        self.assertIsNone(entry["number"])
+        self.assertTrue(entry["create_blocked"])
+        self.assertEqual(entry["create_blocked_reason"], tur.UNRESOLVED_CLOSED_REASON)
+        self.assertTrue(entry["recreate_guard"])
+        self.assertEqual(entry["verified_fix"], "")
+        self.assertTrue(entry["resolved"])
+        self.assertTrue(entry["completed"])
         self.assertEqual([c for c in gh.calls if c[0] == "add_sub_issue"], [])
+
+    def test_closed_done_with_merge_proof_allows_regression(self) -> None:
+        """Closed+done с merge SHA: повтор разрешён как регрессия с proof."""
+        gh = FakeGH()
+        existing = self._existing_issue(
+            77,
+            "[test-user] Добавить rate limit",
+            "Родитель: o/core#13\n\n## Что сделать\n...",
+        )
+        existing["state"] = "closed"
+        existing["labels"] = [{"name": "harness:done"}]
+        gh.open_issues = [existing]
+        gh.comments = [{
+            "user": {"login": tu.DEFAULT_BOT_LOGIN},
+            "body": (
+                "## Harness: готово\n\n"
+                "- PR: https://github.com/o/core/pull/77 (`abcdef123456`)\n"
+            ),
+        }]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        create_calls = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(create_calls), 1)
+        entry = summary["queued"][0]
+        self.assertEqual(entry["number"], 101)
+        self.assertFalse(entry["create_blocked"])
+        self.assertFalse(entry["recreate_guard"])
+        self.assertEqual(entry["verified_fix"], "o/core@abcdef123456")
+        self.assertEqual(entry["verified_kind"], "merge_sha")
+        self.assertEqual(
+            [body for body in gh.comment_bodies
+             if tu.RECREATE_GUARD_MARKER in body],
+            [],
+        )
 
     def test_api_error_fail_closed_disables_create(self) -> None:
         """Ошибка reconciliation запрещает create, но не роняет review."""
@@ -1662,6 +1755,255 @@ class TaskDedupTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         diary = next(b for b in gh.comment_bodies if tu.DIARY_MARKER in b)
         self.assertIn("- Новых задач: 0", diary)
+
+
+class RecreateGuardWiringTest(unittest.TestCase):
+    """T40-b/T74: recreate-guard подключён к create-пути test_user.py.
+
+    Закрытый witness без живого proof блокирует создание (и эскалируется
+    witness-комментарием на родителя), с proof — разрешает регрессию.
+    GitHub — FakeGH, сети нет.
+    """
+
+    VERDICT_RAW = json.dumps({
+        "verdict": "new_tasks",
+        "aligned_with_issue": True,
+        "good": ["открывается"],
+        "broken": [],
+        "missing": [],
+        "tasks": [{"title": "Добавить rate limit", "details": "429 на флуд",
+                   "priority": "high", "from_issue": True}],
+    })
+
+    def _run_main(self, gh: FakeGH,
+                  extra_args: list[str] | None = None) -> tuple[int, dict]:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots",
+                                                  return_value=[]))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback",
+                return_value=(self.VERDICT_RAW, "model", [])))
+            stack.enter_context(mock.patch.object(tu, "MAX_TASKS_PER_RUN", 1))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}))
+            out = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            rc = tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+                *(extra_args or []),
+            ])
+        return rc, json.loads(out.getvalue())
+
+    def _existing_issue(
+        self,
+        number: int,
+        *,
+        state: str = "open",
+        state_reason: str = "",
+        labels: list[str] | None = None,
+    ) -> dict:
+        return {
+            "id": 9000 + number,
+            "number": number,
+            "title": "[test-user] Добавить rate limit",
+            "body": "Родитель: o/core#13\n\n## Что сделать\n...",
+            "state": state,
+            "state_reason": state_reason,
+            "labels": [{"name": name} for name in (labels or [])],
+        }
+
+    @staticmethod
+    def _bot_comment(body: str, *, login: str | None = None) -> dict:
+        return {"user": {"login": login or tu.DEFAULT_BOT_LOGIN}, "body": body}
+
+    def test_no_existing_issue_creates(self) -> None:
+        gh = FakeGH()
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([c for c in gh.calls if c[0] == "create_issue"]), 1)
+        self.assertEqual(summary["queued"][0]["number"], 101)
+        self.assertEqual(summary["dedup"]["recreate_guard"],
+                         {"blocked": 0, "escalated": 0})
+        self.assertEqual(summary["dedup"]["verified_resolved"], 0)
+
+    def test_closed_unresolved_blocks_and_escalates_once(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(77, state="closed")]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        entry = summary["queued"][0]
+        self.assertTrue(entry["create_blocked"])
+        self.assertTrue(entry["recreate_guard"])
+        self.assertEqual(entry["create_blocked_reason"],
+                         tur.UNRESOLVED_CLOSED_REASON)
+        self.assertEqual(summary["dedup"]["recreate_guard"],
+                         {"blocked": 1, "escalated": 1})
+        guard = [b for b in gh.comment_bodies if tu.RECREATE_GUARD_MARKER in b]
+        self.assertEqual(len(guard), 1)
+        self.assertIn("o/core#77", guard[0])
+        # Эскалация идёт на родительский review-issue, не на witness.
+        self.assertIn(("comment", "o/core", 13), gh.calls)
+
+    def test_closed_done_with_only_sha_like_comment_stays_blocked(self) -> None:
+        """SHA-подобный текст без бот-маркера/логина — не proof."""
+        gh = FakeGH()
+        gh.open_issues = [
+            self._existing_issue(77, state="closed", labels=["harness:done"])
+        ]
+        gh.comments_by_issue[("o/core", 77)] = [
+            # Пользовательский комментарий с маркером и SHA.
+            self._bot_comment(
+                "## Harness: готово\n- PR: https://github.com/o/core/pull/7 "
+                "(`deadbeef1234`)",
+                login="alice",
+            ),
+            # Бот без маркера.
+            self._bot_comment(
+                "- PR: https://github.com/o/core/pull/7 (`deadbeef1234`)"
+            ),
+        ]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        entry = summary["queued"][0]
+        self.assertTrue(entry["create_blocked"])
+        self.assertTrue(entry["recreate_guard"])
+        self.assertEqual(entry["verified_fix"], "")
+
+    def test_spec_acceptance_allows_regression(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [
+            self._existing_issue(77, state="closed", labels=["harness:done"])
+        ]
+        gh.comments_by_issue[("o/core", 77)] = [
+            self._bot_comment(tu.render_spec_merge_note({"pr": 42, "merged": True}))
+        ]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([c for c in gh.calls if c[0] == "create_issue"]), 1)
+        entry = summary["queued"][0]
+        self.assertEqual(entry["number"], 101)
+        self.assertFalse(entry["recreate_guard"])
+        self.assertEqual(entry["verified_kind"], "spec_accepted")
+        self.assertIn("o/core#42", entry["verified_fix"])
+        self.assertEqual(summary["dedup"]["verified_resolved"], 1)
+        self.assertEqual(
+            [b for b in gh.comment_bodies if tu.RECREATE_GUARD_MARKER in b], []
+        )
+
+    def test_open_retry_witness_suppresses_without_guard(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [
+            self._existing_issue(77, labels=["harness:retry"])
+        ]
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        entry = summary["queued"][0]
+        self.assertTrue(entry["duplicate"])
+        self.assertFalse(entry["recreate_guard"])
+        self.assertFalse(entry["create_blocked"])
+        self.assertEqual(
+            [b for b in gh.comment_bodies if tu.RECREATE_GUARD_MARKER in b], []
+        )
+
+    def test_dry_run_records_guard_without_github_writes(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(77, state="closed")]
+        rc, summary = self._run_main(gh, ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(gh.comment_bodies, [])
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        entry = summary["queued"][0]
+        self.assertTrue(entry["create_blocked"])
+        self.assertTrue(entry["recreate_guard"])
+        self.assertEqual(entry["create_blocked_reason"],
+                         tur.UNRESOLVED_CLOSED_REASON)
+        self.assertEqual(summary["dedup"]["recreate_guard"],
+                         {"blocked": 1, "escalated": 1})
+
+    def test_dry_run_allow_regress_carries_verified_fix(self) -> None:
+        """Dry-run (would_create) несёт verified_fix/kind как в живом прогоне."""
+        gh = FakeGH()
+        gh.open_issues = [
+            self._existing_issue(77, state="closed", labels=["harness:done"])
+        ]
+        gh.comments_by_issue[("o/core", 77)] = [
+            self._bot_comment(tu.render_spec_merge_note({"pr": 42, "merged": True}))
+        ]
+        rc, summary = self._run_main(gh, ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([c for c in gh.calls if c[0] == "create_issue"], [])
+        entry = summary["queued"][0]
+        self.assertIs(entry["would_create"], True)
+        self.assertEqual(entry["verified_kind"], "spec_accepted")
+        self.assertIn("o/core#42", entry["verified_fix"])
+
+    def test_repeated_run_does_not_duplicate_guard_comment(self) -> None:
+        gh = FakeGH()
+        gh.open_issues = [self._existing_issue(77, state="closed")]
+        rc, _ = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        first = [b for b in gh.comment_bodies if tu.RECREATE_GUARD_MARKER in b]
+        self.assertEqual(len(first), 1)
+        # Следующий прогон видит уже опубликованные комментарии.
+        gh.comments_by_issue[("o/core", 13)] = [
+            {"body": body} for body in gh.comment_bodies
+        ]
+        gh.comment_bodies = []
+        rc, _ = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [b for b in gh.comment_bodies if tu.RECREATE_GUARD_MARKER in b], []
+        )
+
+    @staticmethod
+    def _closed_record(number: int) -> tur.RequestRecord:
+        return tur.RequestRecord(
+            repo="o/core",
+            issue=number,
+            parent=13,
+            identity=tur.RequestIdentity(
+                key=f"k{number}", title=f"t{number}",
+                title_sha256="", details_sha256="",
+            ),
+            state="closed",
+            resolved=True,
+        )
+
+    def test_witness_comment_fetch_is_bounded_and_cached(self) -> None:
+        fetcher = tu.WitnessCommentFetcher(FakeGH(), limit=2)
+        records = [self._closed_record(number) for number in range(1, 5)]
+        results = [fetcher.comments_for(record) for record in records]
+        self.assertEqual(fetcher.fetches, 2)
+        self.assertIsNotNone(results[0])
+        self.assertIsNotNone(results[1])
+        # Бюджет исчерпан: не фетчим (guard потом fail-closed), без кэша.
+        self.assertIsNone(results[2])
+        self.assertIsNone(results[3])
+        # Кэш: повтор той же записи бюджет не тратит.
+        fetcher.comments_for(records[0])
+        self.assertEqual(fetcher.fetches, 2)
+
+    def test_witness_comment_fetch_error_is_fail_closed(self) -> None:
+        gh = FakeGH()
+
+        def boom(repo: str, number: int) -> list[dict]:
+            raise RuntimeError("api down")
+
+        gh.get_comments = boom  # type: ignore[method-assign]
+        fetcher = tu.WitnessCommentFetcher(gh)
+        self.assertIsNone(fetcher.comments_for(self._closed_record(77)))
+        # Ошибка кэшируется: повторно не дёргаем API.
+        self.assertIsNone(fetcher.comments_for(self._closed_record(77)))
+        self.assertEqual(fetcher.fetches, 1)
 
 
 class ReconcileBeforeLlmTest(unittest.TestCase):
@@ -2243,6 +2585,10 @@ class MainRobustnessTest(unittest.TestCase):
 
         target_gh.get_file = target_get_file
         issue_gh.get_file = issue_get_file
+        # §2.8: SPEC.md читается только когда учредительное issue закрыто (done).
+        issue_gh.get_issue = lambda repo, number: {
+            "state": "closed", "title": "t", "body": "b"
+        }
         clients = {"issue": issue_gh, "target": target_gh}
         rc, captured, _ = self._run(
             issue_gh,
