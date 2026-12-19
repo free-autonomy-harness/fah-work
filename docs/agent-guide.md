@@ -18,8 +18,9 @@
 
 Fallback сохраняет накопленные правки и передаёт следующей модели ограниченный
 redacted handoff (`harness-state`, список файлов, хвост лога). Общий бюджет
-цепочки `HARNESS_CHAIN_BUDGET_SECONDS=20400` (340 мин), с запасом до лимита
-GitHub job 360 мин.
+цепочки считается из job-лимита: `HARNESS_CHAIN_BUDGET_SECONDS = (HARNESS_AGENT_TIMEOUT_MINUTES − 20) × 60`
+(по умолчанию `(360−20)·60 = 20400` с = 340 мин: 20 мин запаса на setup до лимита
+GitHub job 360 мин).
 
 Watchdog простоя маршрута: раз в минуту (`HEARTBEAT_SECONDS`) heartbeat пишет
 `elapsed`, `last_activity` и `age` и убивает контейнер, если прогресса нет
