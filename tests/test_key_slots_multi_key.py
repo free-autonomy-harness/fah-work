@@ -1,0 +1,474 @@
+"""T117: multi-key в key_slots.py — SubQ, декларативная ёмкость, fail-closed.
+
+Контракт (MULTI_KEY_SUPPORT.md, DYNAMIC_KEY_QUEUES.md, LAWS L9):
+
+- SubQ-имена: ``SUBQ_API_KEY`` (ключ 1 = Q4) + ``SUBQ_API_KEY_2..16``
+  (allowlist, ASCII-цифры); мусорные имена игнорируются;
+- нумерация не обрывается на дыре: живые ключи после пропуска сохраняются;
+- ёмкость на ключ объявляется декларативно: ``providers.<provider>.limit``
+  в ``fah.config.yml`` (источник истины) + env-override
+  ``HARNESS_KEY_LIMIT_<PROVIDER>``, а не константой кода;
+  слоты = сумма лимитов живых ключей;
+- слот k → ключ k по кругу; нет ключа слота → fail-closed, без подмены;
+- 1 ключ = прежнее поведение; 2 ключа = резерв/новая очередь;
+- значения ключей никогда не попадают в отчёты/ошибки/логи.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts import key_slots  # noqa: E402
+
+import yaml  # noqa: E402
+
+VALUE_1 = "subq-secret-value-one"
+VALUE_2 = "subq-secret-value-two"
+VALUE_4 = "subq-secret-value-four"
+
+
+def clean_env(**overrides: str) -> dict[str, str]:
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY"))
+        and not name.startswith(("HARNESS_KEY_SLOT", "HARNESS_KEY_LIMIT"))
+    }
+    env.update(overrides)
+    return env
+
+
+class SubqDiscoveryTest(unittest.TestCase):
+    def test_base_key_is_key_one(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1)
+        self.assertEqual(
+            key_slots.discover_provider_keys("subq", env), {1: "SUBQ_API_KEY"}
+        )
+
+    def test_second_key_is_reserve_queue(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2)
+        self.assertEqual(
+            key_slots.discover_provider_keys("subq", env),
+            {1: "SUBQ_API_KEY", 2: "SUBQ_API_KEY_2"},
+        )
+
+    def test_gap_does_not_lose_live_keys(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2, SUBQ_API_KEY_4=VALUE_4)
+        self.assertEqual(
+            key_slots.discover_provider_keys("subq", env),
+            {1: "SUBQ_API_KEY", 2: "SUBQ_API_KEY_2", 4: "SUBQ_API_KEY_4"},
+        )
+
+    def test_allowlist_ignores_garbage_names(self) -> None:
+        env = clean_env(
+            SUBQ_API_KEY=VALUE_1,
+            SUBQ_API_KEY_1="garbage-one",
+            SUBQ_API_KEY_0="garbage-zero",
+            SUBQ_API_KEY_17="garbage-over-max",
+            SUBQ_API_KEY_2x="garbage-suffix",
+            SUBQ_API_KEY_02="garbage-leading-zero",
+            SUBQ_API_KEY_٢="garbage-non-ascii",
+            subq_api_key_2="garbage-lowercase",
+            SUBQ_API_KEY_X="garbage-letter",
+        )
+        self.assertEqual(
+            key_slots.discover_provider_keys("subq", env), {1: "SUBQ_API_KEY"}
+        )
+
+    def test_allowlist_upper_bound_is_sixteen(self) -> None:
+        env = clean_env(SUBQ_API_KEY_16=VALUE_2, SUBQ_API_KEY_17="garbage")
+        self.assertEqual(
+            key_slots.discover_provider_keys("subq", env), {16: "SUBQ_API_KEY_16"}
+        )
+
+    def test_blank_values_are_ignored(self) -> None:
+        env = clean_env(SUBQ_API_KEY="   ", SUBQ_API_KEY_2="")
+        self.assertEqual(key_slots.discover_provider_keys("subq", env), {})
+
+    def test_no_keys(self) -> None:
+        self.assertEqual(key_slots.discover_provider_keys("subq", clean_env()), {})
+
+    def test_unknown_provider_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            key_slots.discover_provider_keys("acme", clean_env())
+
+
+class DeclarativeLimitTest(unittest.TestCase):
+    def test_unit_limit_without_declaration(self) -> None:
+        self.assertEqual(
+            key_slots.provider_key_limit("subq", clean_env(), config={}),
+            {"limit": 1, "source": "default"},
+        )
+
+    def test_declared_subq_limit_via_env_override(self) -> None:
+        env = clean_env(HARNESS_KEY_LIMIT_SUBQ="5")
+        self.assertEqual(
+            key_slots.provider_key_limit("subq", env, config={}),
+            {"limit": 5, "source": "env:HARNESS_KEY_LIMIT_SUBQ"},
+        )
+
+    def test_config_limit_is_source_of_truth(self) -> None:
+        config = key_slots.load_key_config(ROOT / "fah.config.yml")
+        self.assertEqual(
+            key_slots.provider_key_limit("subq", clean_env(), config),
+            {"limit": 5, "source": "config:providers.subq.limit"},
+        )
+        self.assertEqual(
+            key_slots.provider_key_limit("nvidia", clean_env(), config),
+            {"limit": 1, "source": "config:providers.nvidia.limit"},
+        )
+
+    def test_env_override_beats_config(self) -> None:
+        config = key_slots.load_key_config(ROOT / "fah.config.yml")
+        env = clean_env(HARNESS_KEY_LIMIT_SUBQ="2")
+        self.assertEqual(
+            key_slots.provider_key_limit("subq", env, config),
+            {"limit": 2, "source": "env:HARNESS_KEY_LIMIT_SUBQ"},
+        )
+
+    def test_slots_are_sum_of_live_key_limits(self) -> None:
+        env = clean_env(
+            SUBQ_API_KEY=VALUE_1,
+            SUBQ_API_KEY_2=VALUE_2,
+            SUBQ_API_KEY_4=VALUE_4,
+            HARNESS_KEY_LIMIT_SUBQ="5",
+        )
+        # 3 живых ключа × лимит 5 = 15 слотов (не константа 4/5/50).
+        self.assertEqual(key_slots.provider_slot_count("subq", env, config={}), 15)
+
+    def test_two_keys_reserve_doubles_slots(self) -> None:
+        one = clean_env(SUBQ_API_KEY=VALUE_1, HARNESS_KEY_LIMIT_SUBQ="5")
+        two = clean_env(
+            SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
+            HARNESS_KEY_LIMIT_SUBQ="5",
+        )
+        self.assertEqual(key_slots.provider_slot_count("subq", one, config={}), 5)
+        self.assertEqual(key_slots.provider_slot_count("subq", two, config={}), 10)
+
+    def test_nvidia_one_task_per_key_is_declarative(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY_1="n1", NVIDIA_API_KEY_2="n2",
+            HARNESS_KEY_LIMIT_NVIDIA="1",
+        )
+        self.assertEqual(key_slots.provider_slot_count("nvidia", env, config={}), 2)
+
+    def test_no_keys_keep_fixed_corridor(self) -> None:
+        self.assertEqual(
+            key_slots.provider_slot_count("subq", clean_env(), config={}), 1
+        )
+
+    def test_invalid_env_override_fails_closed_without_echo(self) -> None:
+        for raw in ("0", "-1", "five", "5;leak", "٥"):
+            with self.subTest(raw=raw):
+                env = clean_env(HARNESS_KEY_LIMIT_SUBQ=raw)
+                with self.assertRaises(key_slots.KeySlotError) as cm:
+                    key_slots.provider_key_limit("subq", env, config={})
+                self.assertNotIn(raw, str(cm.exception))
+
+    def test_invalid_config_limit_fails_closed_without_echo(self) -> None:
+        config = {"providers": {"subq": {"limit": "five-secret"}}}
+        with self.assertRaises(key_slots.KeySlotError) as cm:
+            key_slots.provider_key_limit("subq", clean_env(), config)
+        self.assertNotIn("five-secret", str(cm.exception))
+
+
+class SlotMappingTest(unittest.TestCase):
+    def test_slot_k_maps_to_key_k_in_round_robin(self) -> None:
+        env = clean_env(
+            SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
+            HARNESS_KEY_LIMIT_SUBQ="5",
+        )
+        names = [key_slots.resolve_key_for_slot("subq", slot, env, config={})["name"]
+                 for slot in range(1, 11)]
+        self.assertEqual(
+            names,
+            ["SUBQ_API_KEY", "SUBQ_API_KEY_2"] * 5,
+        )
+        self.assertEqual(names.count("SUBQ_API_KEY"), 5)
+        self.assertEqual(names.count("SUBQ_API_KEY_2"), 5)
+
+    def test_slot_beyond_limit_fails_closed(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2)
+        with self.assertRaises(key_slots.KeySlotError) as cm:
+            key_slots.resolve_key_for_slot("subq", 3, env, config={})
+        message = str(cm.exception)
+        self.assertIn("fail-closed", message)
+        self.assertNotIn(VALUE_1, message)
+        self.assertNotIn(VALUE_2, message)
+
+    def test_slot_zero_fails_closed(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1)
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.resolve_key_for_slot("subq", 0, env, config={})
+
+    def test_no_keys_fails_closed(self) -> None:
+        with self.assertRaises(key_slots.KeySlotError) as cm:
+            key_slots.resolve_key_for_slot("subq", 1, clean_env(), config={})
+        self.assertIn("no substitution", str(cm.exception))
+
+    def test_never_substitutes_a_missing_key(self) -> None:
+        # Живы только base (номер 1) и _4: слот 2 обязан дать _4,
+        # а не «дорисовать» отсутствующий _2.
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_4=VALUE_4)
+        live = set(key_slots.discover_provider_keys("subq", env).values())
+        for slot in (1, 2):
+            info = key_slots.resolve_key_for_slot("subq", slot, env, config={})
+            self.assertIn(info["name"], live)
+        self.assertEqual(
+            key_slots.resolve_key_for_slot("subq", 2, env, config={})["name"],
+            "SUBQ_API_KEY_4",
+        )
+
+    def test_report_contains_no_values(self) -> None:
+        env = clean_env(
+            SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
+            HARNESS_KEY_LIMIT_SUBQ="5",
+        )
+        report = key_slots.resolve_key_for_slot("subq", 7, env, config={})
+        blob = repr(report)
+        for value in (VALUE_1, VALUE_2):
+            self.assertNotIn(value, blob)
+
+
+class ApplyProviderSlotTest(unittest.TestCase):
+    def test_selected_key_is_pinned_into_base_env(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2)
+        info = key_slots.apply_provider_key_slot("subq", 2, env, config={})
+        self.assertEqual(info["name"], "SUBQ_API_KEY_2")
+        self.assertEqual(info["slot"], 2)
+        self.assertEqual(env["SUBQ_API_KEY"], VALUE_2)
+        self.assertTrue(info["configured"])
+
+    def test_forced_slot_is_respected(self) -> None:
+        env = clean_env(
+            SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
+            HARNESS_KEY_SLOT="1",
+        )
+        info = key_slots.apply_provider_key_slot("subq", 2, env, config={})
+        self.assertEqual(info["name"], "SUBQ_API_KEY")
+        self.assertEqual(env["SUBQ_API_KEY"], VALUE_1)
+
+    def test_forced_slot_beyond_limit_fails_closed(self) -> None:
+        env = clean_env(
+            SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
+            HARNESS_KEY_SLOT="3",
+        )
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.apply_provider_key_slot("subq", 1, env, config={})
+
+    def test_no_keys_fails_closed(self) -> None:
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.apply_provider_key_slot("subq", 1, clean_env())
+
+
+class LegacyAgentSlotTest(unittest.TestCase):
+    def test_numbering_gap_keeps_live_key_in_rotation(self) -> None:
+        # Прежде обрыв на дыре терял _4: issue 3 уходил на _1.
+        for issue, expected in ((1, "k1"), (2, "k2"), (3, "k4")):
+            with self.subTest(issue=issue):
+                env = clean_env(
+                    NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4"
+                )
+                key_slots.apply_key_slot(issue, env)
+                self.assertEqual(env["NVIDIA_API_KEY"], expected)
+
+    def test_forced_slot_beyond_numbered_keys_fails_closed(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", HARNESS_KEY_SLOT="3"
+        )
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.apply_key_slot(1, env)
+
+    def test_single_key_forced_slot_keeps_legacy_contract(self) -> None:
+        # Один base-ключ: слот CI больше 1 не «подменяет» ключ чужим,
+        # потому что другого ключа нет — прежнее поведение сохранено.
+        env = clean_env(NVIDIA_API_KEY="ci-selected", HARNESS_KEY_SLOT="3",
+                        HARNESS_KEY_SLOTS="3")
+        info = key_slots.apply_key_slot(4, env)
+        self.assertEqual(info["slot"], 3)
+        self.assertEqual(info["slots"], 3)
+        self.assertEqual(env["NVIDIA_API_KEY"], "ci-selected")
+
+
+class SubqQueueTest(unittest.TestCase):
+    def test_queue_lists_subq_keys_in_order(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2, SUBQ_API_KEY_4=VALUE_4)
+        self.assertEqual(
+            key_slots.queue_key_names("subq", env),
+            ["SUBQ_API_KEY", "SUBQ_API_KEY_2", "SUBQ_API_KEY_4"],
+        )
+
+    def test_empty_queue_fails_closed(self) -> None:
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name("subq", 0, clean_env())
+        self.assertIn("SubQ", str(cm.exception))
+
+    def test_alias_selected_from_config(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
+                        SUBQ_API_KEY_4=VALUE_4)
+        self.assertEqual(
+            key_slots.select_queue_key_name("subq", 0, env, alias="SUBQ_API_KEY_4"),
+            "SUBQ_API_KEY_4",
+        )
+
+    def test_garbage_alias_rejected_without_echo(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, GARBAGE_ALIAS="garbage-value")
+        for alias in ("SUBQ_API_KEY_1", "SUBQ_API_KEY_17", "GARBAGE_ALIAS"):
+            with self.subTest(alias=alias):
+                with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                    key_slots.select_queue_key_name("subq", 0, env, alias=alias)
+                self.assertNotIn("garbage-value", str(cm.exception))
+
+    def test_degradation_to_nvidia_is_explicit_and_logged(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_1="nvidia-odd-value")
+        messages: list[str] = []
+        result = key_slots.select_queue_key_with_degradation(1, env, log=messages.append)
+        self.assertTrue(result["degraded"])
+        self.assertEqual(result["queue"], "issue")
+        self.assertEqual(result["name"], "NVIDIA_API_KEY_1")
+        self.assertEqual(len(messages), 1)
+        self.assertIn("degradation", messages[0])
+        self.assertIn("subq -> issue", messages[0])
+        self.assertNotIn("nvidia-odd-value", messages[0])
+
+    def test_no_degradation_log_when_subq_key_live(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, NVIDIA_API_KEY_1="nvidia-odd-value")
+        messages: list[str] = []
+        result = key_slots.select_queue_key_with_degradation(0, env, log=messages.append)
+        self.assertFalse(result["degraded"])
+        self.assertEqual(result["queue"], "subq")
+        self.assertEqual(messages, [])
+
+    def test_no_silent_fallback_when_both_queues_empty(self) -> None:
+        with self.assertRaises(key_slots.QueueSelectionError):
+            key_slots.select_queue_key_with_degradation(0, clean_env(), log=lambda _: None)
+
+
+class RepoConfigTest(unittest.TestCase):
+    def test_config_declares_subq_name_queue_and_limit(self) -> None:
+        cfg = key_slots.load_key_config(ROOT / "fah.config.yml")
+        subq = cfg["providers"]["subq"]
+        self.assertEqual(subq["secret"], "SUBQ_API_KEY")
+        self.assertEqual(subq["queue"], "subq")
+        self.assertEqual(subq["limit"], 5)
+        self.assertEqual(cfg["providers"]["nvidia"]["limit"], 1)
+
+    def test_config_providers_are_names_queues_limits(self) -> None:
+        doc = yaml.safe_load((ROOT / "fah.config.yml").read_text(encoding="utf-8"))
+        for provider, entry in doc["providers"].items():
+            with self.subTest(provider=provider):
+                self.assertEqual(set(entry), {"secret", "queue", "limit"})
+                self.assertRegex(str(entry["secret"]), r"^[A-Z][A-Z0-9_]*$")
+                self.assertIn(entry["queue"], {"issue", "service", "subq"})
+                self.assertIsInstance(entry["limit"], int)
+                self.assertGreaterEqual(entry["limit"], 1)
+
+    def test_config_has_no_secret_values(self) -> None:
+        raw = (ROOT / "fah.config.yml").read_text(encoding="utf-8").lower()
+        for marker in ("nvapi", "sk-", "subq-secret", "value="):
+            self.assertNotIn(marker, raw)
+
+    def test_subq_queue_mismatch_fails_closed(self) -> None:
+        config = {"providers": {"subq": {"secret": "SUBQ_API_KEY", "queue": "service"}}}
+        with self.assertRaises(key_slots.QueueSelectionError):
+            key_slots.resolve_queue_alias(config, "subq")
+        self.assertEqual(
+            key_slots.resolve_queue_alias(
+                {"providers": {"subq": {"secret": "SUBQ_API_KEY"}}}, "subq"
+            ),
+            "SUBQ_API_KEY",
+        )
+
+
+class SelectSlotCliTest(unittest.TestCase):
+    def _run(self, *argv: str, env: dict[str, str],
+             github_output: Path | None = None) -> tuple[int, str, str]:
+        patch = dict(env)
+        if github_output is not None:
+            patch["GITHUB_OUTPUT"] = str(github_output)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, patch, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-slot", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_writes_names_and_counters_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run(
+                "--provider", "subq", "--slot", "6",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={
+                    "SUBQ_API_KEY": VALUE_1,
+                    "SUBQ_API_KEY_2": VALUE_2,
+                    "HARNESS_KEY_LIMIT_SUBQ": "5",
+                },
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(out, "")
+            written = output.read_text(encoding="utf-8")
+            self.assertEqual(
+                written,
+                "name=SUBQ_API_KEY_2\n"
+                "slot=6\n"
+                "slots=10\n"
+                "limit_per_key=5\n"
+                "limit_source=env:HARNESS_KEY_LIMIT_SUBQ\n",
+            )
+            for value in (VALUE_1, VALUE_2):
+                self.assertNotIn(value, written)
+                self.assertNotIn(value, err)
+
+    def test_config_limit_is_used_by_cli(self) -> None:
+        code, out, err = self._run(
+            "--provider", "subq", "--slot", "6",
+            "--config", str(ROOT / "fah.config.yml"),
+            env={"SUBQ_API_KEY": VALUE_1, "SUBQ_API_KEY_2": VALUE_2},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("slots=10\n", out)
+        self.assertIn("limit_per_key=5\n", out)
+        self.assertIn("limit_source=config:providers.subq.limit\n", out)
+        self.assertNotIn(VALUE_1, out + err)
+        self.assertNotIn(VALUE_2, out + err)
+
+    def test_out_of_limit_fails_closed_without_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run(
+                "--provider", "subq", "--slot", "11",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={"SUBQ_API_KEY": VALUE_1, "SUBQ_API_KEY_2": VALUE_2,
+                     "HARNESS_KEY_LIMIT_SUBQ": "5"},
+                github_output=output,
+            )
+            self.assertEqual(code, 1)
+            self.assertEqual(out, "")
+            self.assertFalse(output.exists())
+            self.assertIn("fail-closed", err)
+            self.assertNotIn(VALUE_1, err)
+            self.assertNotIn(VALUE_2, err)
+
+
+class RunAgentDeclarativeParallelTest(unittest.TestCase):
+    def test_no_hardcoded_parallel_default(self) -> None:
+        source = (ROOT / "scripts" / "run_agent.sh").read_text(encoding="utf-8")
+        self.assertNotIn("HARNESS_SUBAGENT_MAX_PARALLEL:-4", source)
+        self.assertIn(
+            'MONITOR_PARALLEL_ARGS+=(--max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL}")',
+            source,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

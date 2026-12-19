@@ -81,13 +81,20 @@ else
         MONITOR_BASE_URL="${SUBAGENT_BASE_URL//host.docker.internal/127.0.0.1}"
         MONITOR_ROUTER_ARGS+=(--base-url "${MONITOR_BASE_URL}")
     fi
+    # Параллелизм субагентов декларативен: число задаёт вызывающий контур
+    # (HARNESS_SUBAGENT_MAX_PARALLEL). Здесь нет собственного дефолта-магического
+    # числа; не задано — решает монитор.
+    MONITOR_PARALLEL_ARGS=()
+    if [[ -n "${HARNESS_SUBAGENT_MAX_PARALLEL:-}" ]]; then
+        MONITOR_PARALLEL_ARGS+=(--max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL}")
+    fi
     python3 "${SCRIPT_DIR}/subagent_monitor.py" \
         --workspace "${WORKSPACE}" \
         --api-key "${MONITOR_API_KEY}" \
         "${MONITOR_CHAIN_ARGS[@]}" \
         "${MONITOR_ROUTER_ARGS[@]}" \
+        "${MONITOR_PARALLEL_ARGS[@]}" \
         --poll-interval 0.5 \
-        --max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL:-4}" \
         --stats-file "${OUT}/subagents.json" \
         --usage-dir "${OUT}" \
         --base-repo "${BASE}" \

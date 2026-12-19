@@ -1,8 +1,14 @@
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # providers.<name>.secret — ИМЯ секрета, queue — ключевая очередь
-# (issue = Q1, service = Q2). Со временем сюда можно добавлять и другие
-# настройки, не только провайдеры.
+# (issue = Q1, service = Q2, subq = Q4/Q5), limit — сколько задач
+# одновременно выдерживает ОДИН ключ провайдера (источник истины;
+# env-override: HARNESS_KEY_LIMIT_<PROVIDER>).
 providers:
   nvidia:
     secret: NVIDIA_API_KEY_2
     queue: service
+    limit: 1
+  subq:
+    secret: SUBQ_API_KEY
+    queue: subq
+    limit: 5
