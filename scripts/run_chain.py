@@ -128,6 +128,14 @@ ALLOWED_NVIDIA_MODELS = {
 # (роль ярлыка — chain selection + allowlist в validate_chain). Работает
 # только вместе с HERMES_BASE_URL; без неё цепочка прежняя (только nvidia).
 FREELLMAPI_PROVIDERS = ("openai", "freellmapi")
+# Прямой SubQ (решение владельца 2026-12-18): OpenAI-compatible endpoint,
+# независимый от HERMES_BASE_URL. Endpoint маршрута задаёт
+# HARNESS_SUBQ_BASE_URL (по умолчанию https://api.subq.ai/v1), ключ берётся
+# только из key_env маршрута (SUBQ_API_KEY).
+SUBQ_PROVIDER = "subq"
+SUBQ_KEY_ENV = "SUBQ_API_KEY"
+SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
+SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
 
 
 class ChainError(RuntimeError):
@@ -158,18 +166,42 @@ def seed_pin() -> int | None:
         raise ChainError(f"{SEED_ENV} must be an integer, got {raw!r}") from exc
 
 
-def hermes_base_url() -> str:
-    """HERMES_BASE_URL → нормализованный base URL OpenAI-compatible API ('' если не задан).
+def _normalized_base_url(raw: str, *, source: str) -> str:
+    """http(s) base URL без хвостового '/'; пусто остаётся пустым, мусор — ChainError.
 
-    Ожидается схема http(s)://host[:port][/v1]; хвостовой '/' срезается.
-    Мусор — ChainError: лучше упасть на старте, чем слать запросы в никуда.
+    Ожидается схема http(s)://host[:port][/v1]. Мусор — ошибка на старте:
+    лучше упасть сразу, чем слать запросы в никуда.
     """
-    raw = os.environ.get("HERMES_BASE_URL", "").strip().rstrip("/")
-    if not raw:
+    value = raw.strip().rstrip("/")
+    if not value:
         return ""
-    if not re.fullmatch(r"https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?", raw):
-        raise ChainError(f"HERMES_BASE_URL: ожидается http(s)://host[:port][/v1], получено {raw!r}")
-    return raw
+    if not re.fullmatch(r"https?://[^\s/?#]+(:\d+)?(/[^\s?#]*)?", value):
+        raise ChainError(f"{source}: ожидается http(s)://host[:port][/v1], получено {value!r}")
+    return value
+
+
+def hermes_base_url() -> str:
+    """HERMES_BASE_URL → нормализованный base URL OpenAI-compatible API ('' если не задан)."""
+    return _normalized_base_url(os.environ.get("HERMES_BASE_URL", ""), source="HERMES_BASE_URL")
+
+
+def subq_base_url() -> str:
+    """Прямой endpoint SubQ: HARNESS_SUBQ_BASE_URL или https://api.subq.ai/v1.
+
+    Не зависит от HERMES_BASE_URL: SubQ-маршрут ходит на свой endpoint даже в
+    freellmapi-режиме. Мусор в override — ChainError на старте.
+    """
+    return _normalized_base_url(
+        os.environ.get(SUBQ_BASE_URL_ENV, "") or SUBQ_BASE_URL_DEFAULT,
+        source=SUBQ_BASE_URL_ENV,
+    )
+
+
+def route_base_url(route: dict[str, Any]) -> str:
+    """Base URL маршрута: у subq свой endpoint, у остальных — HERMES_BASE_URL."""
+    if str(route.get("provider") or "") == SUBQ_PROVIDER:
+        return subq_base_url()
+    return hermes_base_url()
 
 
 def validate_chain(chain: list[dict[str, Any]]) -> None:
@@ -192,6 +224,12 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
                 raise ChainError(f"{name}: NVIDIA model not allowed: {model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
             if key_env != "NVIDIA_API_KEY":
                 raise ChainError(f"{name}: nvidia route must use NVIDIA_API_KEY")
+        elif provider == SUBQ_PROVIDER:
+            if key_env != SUBQ_KEY_ENV:
+                raise ChainError(f"{name}: subq route must use {SUBQ_KEY_ENV}")
+            # Свой endpoint (override или дефолт) валидируем на старте:
+            # мусор в HARNESS_SUBQ_BASE_URL не должен доходить до контейнера.
+            subq_base_url()
         elif provider in FREELLMAPI_PROVIDERS:
             if not base_url:
                 raise ChainError(
@@ -243,11 +281,13 @@ def preflight_route(
     timeout: int = PREFLIGHT_TIMEOUT_SECONDS,
     seed: int | None = None,
 ) -> dict[str, Any]:
-    """Короткий NVIDIA вызов с жёстким внешним лимитом.
+    """Короткий пробный вызов маршрута с жёстким внешним лимитом.
 
-    Процесс-обёртка нужен, потому что socket timeout в urllib ограничивает
-    отдельную сетевую операцию, а не весь запрос: медленный поток байт мог бы
-    тянуться дольше пяти минут. Основной Hermes-вызов не стартует при провале.
+    Endpoint выбирает preflight_once: NVIDIA по умолчанию, HERMES_BASE_URL для
+    роутера или endpoint самого маршрута (subq). Процесс-обёртка нужен, потому
+    что socket timeout в urllib ограничивает отдельную сетевую операцию, а не
+    весь запрос: медленный поток байт мог бы тянуться дольше пяти минут.
+    Основной Hermes-вызов не стартует при провале.
     """
     started = time.monotonic()
     env_values = route_environment(route)
@@ -275,6 +315,11 @@ def preflight_route(
         **env_values,
         "NVIDIA_PREFLIGHT_HTTP_TIMEOUT": str(max(10, timeout - 10)),
     }
+    if str(route.get("provider") or "") == SUBQ_PROVIDER:
+        # Preflight идёт на endpoint самого маршрута (а не на HERMES_BASE_URL),
+        # и ключ берётся только из его key_env.
+        child_env["HERMES_BASE_URL"] = route_base_url(route)
+        child_env["HARNESS_PREFLIGHT_KEY_ENV"] = str(route["key_env"])
     try:
         proc = subprocess.run(
             [sys.executable, str(PREFLIGHT_ONCE)],
@@ -846,10 +891,13 @@ def docker_command(
     egress_script = script_dir / "egress-allowlist.sh"
     provider = str(route["provider"])
     model = str(route["model"])
-    base_url = hermes_base_url()
+    # Endpoint маршрута: у subq свой (HARNESS_SUBQ_BASE_URL/default), у
+    # остальных — HERMES_BASE_URL.
+    base_url = route_base_url(route)
     # Hermes знает только --provider custom для произвольного OpenAI-compatible
-    # endpoint'а; "freellmapi"/"openai" из манифеста — ярлыки для chain/preflight,
-    # на CLI отдаём custom + --base-url. nvidia-маршруты идут как раньше.
+    # endpoint'а; "freellmapi"/"openai"/"subq" из манифеста — ярлыки для
+    # chain/preflight, на CLI отдаём custom + --base-url. nvidia-маршруты идут
+    # как раньше.
     hermes_provider = provider
     base_url_args: list[str] = []
     add_host_args: list[str] = []
@@ -978,7 +1026,9 @@ def run_route(
     if reset or not workspace.exists():
         reset_workspace(base, workspace)
     env_values = route_environment(route)
-    base_url = hermes_base_url()
+    # Endpoint маршрута: HERMES_BASE_URL для роутера или свой у subq. Остаётся
+    # пустым для nvidia-маршрута в обычном режиме.
+    base_url = route_base_url(route)
     if base_url:
         # HERMES_BASE_URL видит egress-скрипт (allowlist) и процесс Hermes;
         # OPENAI_* — дублирующий канал для openai-compatible транспорта.
