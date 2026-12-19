@@ -138,13 +138,25 @@ jobs:
 
       # Q2 (service) key selection: declarative fah.config.yml alias has
       # priority when available; otherwise Python enumerates the secret NAMES
-      # from toJSON(secrets) (even-numbered NVIDIA_API_KEY_2/4/6…), stable per
-      # issue. Only the key NAME reaches outputs/logs — never values or JSON.
+      # from the allowlist env below (even-numbered NVIDIA_API_KEY_2/4/6…),
+      # stable per issue. Only the key NAME reaches outputs/logs — never
+      # values. Missing secrets arrive as empty strings and are ignored.
       # Fail-closed: no key → step fails, no Q1 fallback.
+      # NOTE: never dump the whole secrets context into env — doing so was
+      # flagged as potentially malicious (runs 50288582895/50288586106,
+      # 2026-12-18); an explicit allowlist is the supported pattern.
       - name: Select NVIDIA key (Q2 service queue)
         id: nvidia-key
         env:
-          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
           DISCRIMINATOR: ${{ github.event.inputs.issue }}
         run: python scripts/key_slots.py select-queue --queue service --discriminator "$DISCRIMINATOR" --config fah.config.yml
 

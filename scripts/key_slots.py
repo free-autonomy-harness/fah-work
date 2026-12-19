@@ -29,23 +29,35 @@ run_chain доверяет ему и не пересчитывает. Без ``H
   meta-review, shell/lessons/assembler. Никакого fallback на Q1.
 
 ``queue_key_names`` / ``select_queue_key_name`` реализуют динамическое
-обнаружение: workflow передаёт ``${{ toJSON(secrets) }}`` в env
-``ALL_SECRETS_JSON``, Python перечисляет имена с непустыми значениями —
-без hardcode количества ключей. В outputs/логи попадает только ИМЯ ключа
-и размер очереди, никогда — значения или JSON.
+обнаружение: Python перечисляет имена с непустыми значениями — без
+hardcode количества ключей. Источников значений два (T110, 2026-12-18):
+
+- env-режим (основной): workflow передаёт секреты allowlist'ом как
+  отдельные env-переменные (``NVIDIA_API_KEY`` + чётные
+  ``NVIDIA_API_KEY_2…_16``); при отсутствии ``ALL_SECRETS_JSON`` CLI читает
+  ``os.environ`` напрямую. Отсутствующие секреты приходят пустыми
+  строками и игнорируются.
+- JSON-режим (fallback/совместимость): workflow передаёт
+  ``${{ toJSON(secrets) }}`` в env ``ALL_SECRETS_JSON``.
+
+В outputs/логи попадает только ИМЯ ключа и размер очереди, никогда —
+значения или JSON.
 
 Декларативный ``fah.config.yml`` (обязателен в fah-репо с ключами):
 ``providers.nvidia.secret`` — явный alias (только имя, никаких значений),
 ``providers.nvidia.queue`` — очередь провайдера. Alias приоритетен, если
 доступен (есть в секретах с непустым значением); иначе — динамический
-чёт/нечет из ``toJSON(secrets)``: добавление ``NVIDIA_API_KEY_4``
+чёт/нечет из доступных ключей: добавление ``NVIDIA_API_KEY_4``
 расширяет ротацию без правок vars/кода. Очередь из конфига сверяется с
 запрошенной — несовпадение fail-closed (очереди нельзя подмешивать).
-CLI::
+CLI (env-режим, workflow-allowlist)::
 
-    ALL_SECRETS_JSON=… python scripts/key_slots.py \\
+    NVIDIA_API_KEY_2=… NVIDIA_API_KEY_4=… \\
+        python scripts/key_slots.py \\
         select-queue --queue service --discriminator "$ISSUE" \\
         --config fah.config.yml
+
+или JSON-режим (fallback): ``ALL_SECRETS_JSON=…`` с тем же вызовом.
 
 Строка ``name=<KEY>`` дописывается в ``$GITHUB_OUTPUT`` (или печатается
 в stdout, если ``GITHUB_OUTPUT`` не задан). Пустая очередь → fail-closed
@@ -340,7 +352,15 @@ def select_queue_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "select-queue":
         try:
-            env = _parse_secrets_json(os.environ.get("ALL_SECRETS_JSON", ""))
+            raw_json = os.environ.get("ALL_SECRETS_JSON")
+            if raw_json is None or not raw_json.strip():
+                # Env-режим (T110): ALL_SECRETS_JSON не задан — workflow
+                # передаёт allowlist ключей как отдельные env-переменные;
+                # пустые значения (отсутствующие секреты) игнорируются.
+                # Fail-closed сохраняется: пустая очередь → QueueSelectionError.
+                env = os.environ
+            else:
+                env = _parse_secrets_json(raw_json)
             alias = resolve_queue_alias(load_key_config(args.config), args.queue)
             name = select_queue_key_name(args.queue, args.discriminator, env, alias=alias)
             size = len(queue_key_names(args.queue, env))
