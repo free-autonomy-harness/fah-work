@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from issue_summary import strip_run_summary
+import test_user_memory as tum
 from test_user_requests import (
     UNRESOLVED_CLOSED_REASON,
     Disposition,
@@ -40,6 +41,8 @@ from test_user_requests import (
     RequestIdentity,
     RequestRecord,
     append_created_request,
+    disposition_for,
+    extract_verified_fix,
     normalize_text,
     queued_duplicate_reason,
     reconcile_request_ledger,
@@ -477,6 +480,29 @@ def repo_finding_disposition(text: str, exists: bool | None) -> str:
         return (
             "related_to_existing_repo" if _UI_TERM_RE.search(value) else "contradicted"
         )
+    return ""
+
+
+def task_repo_disposition(text: str, exists: bool | None) -> str:
+    """block_existing | block_unknown | related | "" for a task text (§2.4/#288).
+
+    Task-level counterpart of :func:`repo_finding_disposition`: a pure
+    ``create_repository`` request must not be turned into a POST when the
+    target repo exists (``block_existing``) or its existence is unknown
+    (``block_unknown``, fail-closed on 403/404/error/no token).  A request
+    for UI around repository creation is *related*, not contradictory, and
+    is never blocked.  ``False`` means no target repo was declared, so the
+    claim is not about an existing repo and stays allowed.
+    """
+    value = str(text or "")
+    if not _is_repo_creation_claim(value):
+        return ""
+    if _UI_TERM_RE.search(value):
+        return "related"
+    if exists is True:
+        return "block_existing"
+    if exists is None:
+        return "block_unknown"
     return ""
 
 
@@ -1603,6 +1629,12 @@ def annotate_findings(
     results_by_index: dict[int, DuplicateResult] | None = None,
     witness_comments: WitnessCommentFetcher | None = None,
     bot_login: str = DEFAULT_BOT_LOGIN,
+    memory: tum.MemoryContext | None = None,
+    repo_exists_value: bool | None = None,
+    parent_issue: int = 0,
+    memory_results: dict[int, tum.MemoryDecision] | None = None,
+    memory_mode: str = "enforce",
+    repo_related: set[int] | None = None,
 ) -> list[Finding]:
     """Аннотированный список всех находок вердикта (T37 §2.3, порядок фаз).
 
@@ -1620,6 +1652,11 @@ def annotate_findings(
        open → ``duplicate`` (как раньше), closed без живого proof →
        ``create_blocked`` (``unresolved closed duplicate``), closed с proof
        (merge SHA / принятый SPEC) → кандидат-регрессия с ``verified_fix``.
+       После exact-witness/T74 идут repo-existence gate (``repo_exists_value``:
+       pure create_repository при существующем/неизвестном репо →
+       ``create_blocked``, UI → related) и memory-gate (``memory``: парафраз
+       уже сделанного/отклонённого, решение через ту же T74-матрицу;
+       ``memory_mode`` off/shadow/enforce).
     3. Cap ПОСЛЕ дедупа к кандидатам: создание идёт по приоритету
        high→medium→low, затем стабильный исходный порядок; слот капа
        занимает только реально создаваемая задача; в пределах cap:
@@ -1703,6 +1740,8 @@ def annotate_findings(
     # details_sha256 = fingerprint("None"), и предикат _match_kind склеил бы
     # разные задачи без деталей.
     seen_task_signatures: list[tuple[str, str, str]] = []
+    # Task indexes whose repo-creation claim is UI-related, not contradictory.
+    related_repo_indexes: set[int] = set()
 
     def _signature(task: Mapping[str, Any]) -> tuple[str, str, str]:
         return (
@@ -1770,6 +1809,7 @@ def annotate_findings(
         labels = queued_task_labels(alias)
         identity = request_identity(task, alias=alias, title=title)
         witness, disposition = _classify(identity)
+        regress_allowed = False
         if witness is not None:
             result = DuplicateResult.from_witness(
                 witness, key=identity.key, disposition=disposition
@@ -1802,6 +1842,127 @@ def annotate_findings(
                         ),
                     )
                 continue
+            # allow_regress: T74 доказал решение closed-запроса; кандидат
+            # может создаваться как регрессия, memory-gate это не переопределяет.
+
+        # Repo-existence gate (#288): дешевле memory (без GET комментариев) и
+        # идёт раньше неё. Pure create_repository при существующем/неизвестном
+        # target-репо не должен превращаться в POST (fail-closed).
+        repo_disposition = task_repo_disposition(text, repo_exists_value)
+        if repo_disposition in ("block_existing", "block_unknown"):
+            task_findings[index] = Finding(
+                id=finding_id,
+                kind="task",
+                text=text,
+                status="create_blocked",
+                reason=(
+                    "existing repo"
+                    if repo_disposition == "block_existing"
+                    else "repo existence unknown"
+                ),
+                badge=badge_for("create_blocked"),
+            )
+            continue
+        if repo_disposition == "related":
+            # UI вокруг создания репо не противоречит существующему репо:
+            # не блокируем, но помечаем в queued[].
+            related_repo_indexes.add(index)
+            if repo_related is not None:
+                repo_related.add(index)
+
+        # Memory gate (#288): только когда exact ledger-dedup ничего не нашёл
+        # (T74 уже не принял решение). Матчер детерминированный, порог по
+        # closure и margin/veto берутся из test_user_requests; финальное
+        # решение block/allow_regress — та же T74-матрица disposition_for.
+        if not regress_allowed and memory is not None and memory_mode != "off":
+            try:
+                memory_match = tum.match_memory(
+                    identity, memory, parent=parent_issue or None
+                )
+            except Exception as exc:  # noqa: BLE001 - memory не роняет review
+                print(
+                    f"[test-user] memory gate: cannot match "
+                    f"{identity.key or title!r}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                memory_match = None
+            if memory_match is not None:
+                memory_witness = tum.witness_for(memory_match)
+                memory_record = memory_witness.primary
+                memory_comments = (
+                    witness_comments.comments_for(memory_record)
+                    if witness_comments is not None
+                    else None
+                )
+                memory_verified_fix, memory_verified_kind = extract_verified_fix(
+                    memory_comments or (),
+                    bot_login=bot_login,
+                    repo=memory_record.repo,
+                )
+                memory_disposition = disposition_for(
+                    identity,
+                    memory_record,
+                    verified_fix=memory_verified_fix,
+                    verified_kind=memory_verified_kind,
+                )
+                decision = tum.MemoryDecision(
+                    action=memory_disposition.action,
+                    reason=memory_disposition.reason,
+                    match=memory_match,
+                    disposition=memory_disposition,
+                    mode=memory_mode,
+                    task_index=index,
+                    key=identity.key,
+                )
+                if memory_results is not None:
+                    memory_results[index] = decision
+                if memory_mode == "enforce":
+                    memory_result = DuplicateResult.from_witness(
+                        memory_witness,
+                        key=identity.key,
+                        disposition=memory_disposition,
+                    )
+                    if memory_disposition.action == "block":
+                        if results_by_index is not None:
+                            results_by_index[index] = memory_result
+                        task_findings[index] = Finding(
+                            id=finding_id,
+                            kind="task",
+                            text=text,
+                            status="create_blocked",
+                            reason=(
+                                memory_disposition.reason
+                                or UNRESOLVED_CLOSED_REASON
+                            ),
+                            witness=memory_record.ref,
+                            badge=badge_for("create_blocked"),
+                        )
+                        continue
+                    if memory_disposition.action in (
+                        "allow_regress",
+                        "suppress",
+                    ):
+                        # allow_regress: witness/proof остаются в артефакте,
+                        # создание разрешено (T74-решение не переопределяем);
+                        # suppress для closed не возвращается, open не входит
+                        # в hard-память.
+                        if results_by_index is not None:
+                            results_by_index[index] = memory_result
+                        if memory_disposition.action == "suppress":
+                            task_findings[index] = Finding(
+                                id=finding_id,
+                                kind="task",
+                                text=text,
+                                status="duplicate",
+                                reason=memory_witness.reason,
+                                witness=memory_record.ref,
+                                badge=badge_for(
+                                    "duplicate", witness=memory_record.ref
+                                ),
+                            )
+                            continue
+                # shadow: решение только записано, статус/создание как без gate.
+
         candidates.append((index, task, identity, title, labels))
 
     # Cap после дедупа (§2.6): кандидаты идут по приоритету (high→medium→low,
@@ -1903,6 +2064,10 @@ def annotate_findings(
         if retry_match is not None:
             reason = "harness:retry"
             witness_ref = retry_match.ref
+        elif index in related_repo_indexes:
+            # UI вокруг создания репо при существующем репо: не блокировать,
+            # но queued[] должен показать, что это related, а не дубль.
+            reason = "related_to_existing_repo"
         task_findings[index] = Finding(
             id=finding_id,
             kind="task",
@@ -2058,6 +2223,40 @@ def repo_exists(target_repo: str, target_token: str) -> bool | None:
     except (urllib.error.URLError, TimeoutError, OSError):
         return None
     return True
+
+
+def _memory_lessons(alias: str, issue_text: str) -> list[dict[str, Any]]:
+    """Optional published lessons as soft memory (env opt-in, never blocking).
+
+    Lessons are a different memory subsystem (snapshot published by a
+    trusted process); they only enrich the prompt and are loaded read-only
+    through ``structured_memory``.  Any error means "no lessons", not a
+    failed run.
+    """
+    raw = os.environ.get(tum.MEMORY_LESSONS_ENV, "").strip().lower()
+    if raw not in ("1", "true", "yes", "on"):
+        return []
+    try:
+        import structured_memory
+
+        snapshot = (
+            Path(__file__).resolve().parent.parent / "memory" / "published.json"
+        )
+        _digest, lessons = structured_memory.load_snapshot(snapshot)
+        return structured_memory.retrieve(
+            lessons,
+            target=alias,
+            title="",
+            body=str(issue_text or ""),
+            task_type="test_user",
+        )
+    except Exception as exc:  # noqa: BLE001 - soft reference only
+        print(
+            f"[test-user] memory lessons unavailable: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return []
 
 
 def dispatch_spec_merge(
@@ -2407,6 +2606,10 @@ def main(argv: list[str] | None = None) -> int:
     # TARGET_TOKEN читается один раз вверху main и переиспользуется ниже
     # (repo_exists + SPEC PR): target-scoped токен, не issue-GH_TOKEN (§2.4).
     target_token = os.environ.get("TARGET_TOKEN", "").strip()
+    # #288: memory-gate режим читается один раз (off/shadow/enforce; invalid →
+    # enforce + warning). Это обычный env, как HARNESS_TEST_USER_MAX_TASKS:
+    # workflow inputs не добавляются.
+    memory_mode = tum.gate_mode(os.environ)
     api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
     if not api_key:
         print("error: NVIDIA_API_KEY is required", file=sys.stderr)
@@ -2453,7 +2656,6 @@ def main(argv: list[str] | None = None) -> int:
         findings=[issue_text, evidence],
         rename_pairs=rename_pairs,
     )
-    prompt = rubric_with_facts(run_facts)
 
     # Reconcile ДО screenshots/LLM (§2.7): ledger — rebuilt materialized view
     # из GitHub (source of truth). Ошибка list/reconcile запрещает create, но
@@ -2482,6 +2684,36 @@ def main(argv: list[str] | None = None) -> int:
         # объясняем это в run-level dedup artifact, ничего не закрывая.
         for record in ledger_view.duplicates:
             duplicate_results.append(DuplicateResult.from_open_duplicate(record))
+
+    # Memory-context (#288): bounded view прошлых test-user запросов из того же
+    # ledger'а (GitHub — source of truth) плюс SPEC-подтверждения, только когда
+    # требования реально пришли из SPEC.md. Любая ошибка = gate выключен на
+    # прогон; review и ledger-путь продолжаются.
+    memory: tum.MemoryContext | None = None
+    if ledger_view is not None:
+        try:
+            memory = tum.build_memory_context(
+                ledger_view,
+                alias=args.target_alias,
+                parent_issue=args.issue,
+                parent_repo=parent_repo,
+                spec_text=(
+                    issue_text if requirements_from.startswith("SPEC.md") else ""
+                ),
+                lessons=_memory_lessons(args.target_alias, issue_text),
+            )
+        except Exception as exc:  # noqa: BLE001 - memory не роняет review
+            print(
+                f"[test-user] memory context: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            memory = None
+    if memory is not None:
+        memory_prompt = tum.prompt_block(memory)
+        if memory_prompt:
+            run_facts["memory"] = memory_prompt
+    # Prompt строится после reconcile: memory-блок (если есть) уже в facts.
+    prompt = rubric_with_facts(run_facts)
 
     try:
         shots = collect_screenshots(args.out_dir, args.live_url)
@@ -2610,6 +2842,8 @@ def main(argv: list[str] | None = None) -> int:
     # T40-b: closed witness'ы проверяются recreate-guard'ом с bounded-фетчем
     # комментариев (≤10 GET за прогон; бюджет исчерпан → fail-closed block).
     witness_comments = WitnessCommentFetcher(core)
+    memory_by_index: dict[int, tum.MemoryDecision] = {}
+    repo_related_indexes: set[int] = set()
     findings = annotate_findings(
         verdict,
         ledger_view,
@@ -2620,6 +2854,12 @@ def main(argv: list[str] | None = None) -> int:
         results_by_index=results_by_index,
         witness_comments=witness_comments,
         bot_login=bot_login,
+        memory=memory,
+        repo_exists_value=target_repo_exists,
+        parent_issue=args.issue,
+        memory_results=memory_by_index,
+        memory_mode=memory_mode,
+        repo_related=repo_related_indexes,
     )
     counts = finding_counts(findings)
     # Подавления кандидатов — в raw-порядке задач, поверх open-duplicate
@@ -2774,6 +3014,11 @@ def main(argv: list[str] | None = None) -> int:
                     verified_fix=result.verified_fix,
                     verified_kind=result.verified_kind,
                 )
+        memory_decision = memory_by_index.get(index)
+        if memory_decision is not None:
+            entry["memory_gate"] = memory_decision.gate_dict()
+        if index in repo_related_indexes:
+            entry["repo_related"] = True
         if not entry["key"]:
             entry["key"] = request_identity(
                 task,
@@ -2902,6 +3147,41 @@ def main(argv: list[str] | None = None) -> int:
         counts=counts,
     )
 
+    # #288: отдельный memory-артефакт (witness-ссылки, решения gate'а и
+    # счётчики). Пишется только когда память непуста или были решения.
+    repo_blocked_count = sum(
+        1
+        for item in findings
+        if item.kind == "task"
+        and item.status == "create_blocked"
+        and item.reason in ("existing repo", "repo existence unknown")
+    )
+    memory_artifact_path = ""
+    if memory is not None and (
+        memory.entries or memory_by_index or repo_blocked_count
+    ):
+        memory_path = args.out_dir / "test-user-memory.json"
+        try:
+            tum.write_memory_artifact(
+                memory_path,
+                repo=parent_repo,
+                parent_issue=args.issue,
+                alias=args.target_alias,
+                repo_exists=target_repo_exists,
+                context=memory,
+                decisions=[
+                    memory_by_index[index] for index in sorted(memory_by_index)
+                ],
+                mode=memory_mode,
+                repo_blocked=repo_blocked_count,
+            )
+            memory_artifact_path = str(memory_path)
+        except OSError as exc:
+            print(
+                f"[test-user] memory artifact: cannot write {memory_path}: {exc}",
+                file=sys.stderr,
+            )
+
     # Финальные факты: URL уже из находок вердикта, классификация без фетча;
     # dispositions только объясняют находки, сам вердикт/комментарий не режут.
     final_facts = build_run_facts(
@@ -2975,7 +3255,12 @@ def main(argv: list[str] | None = None) -> int:
              ),
              "guard_comments": guard_comments,
          },
-         "findings_artifact": {"path": str(findings_path)}},
+         "findings_artifact": {"path": str(findings_path)},
+         "memory_artifact": (
+             {"path": memory_artifact_path, "mode": memory_mode}
+             if memory_artifact_path
+             else {}
+         )},
         ensure_ascii=False,
     ))
     return 0
