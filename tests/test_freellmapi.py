@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -21,6 +22,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+
+import yaml
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ROOT = Path(__file__).resolve().parents[1]
@@ -515,12 +518,317 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
 
-    def test_default_router_url_is_host_reachable_from_container(self) -> None:
-        # localhost внутри контейнера Hermes — сам контейнер; роутер на хосте
-        # доступен как host.docker.internal (run_chain добавляет --add-host).
+    def test_router_url_comes_from_in_job_router_outputs(self) -> None:
+        # Роутер поднимается в самом job, поэтому дефолт адреса больше не
+        # host.docker.internal (адрес хоста runner'а): base_url и ключ берутся
+        # из outputs шага Start (docker bridge gateway доступен и контейнеру
+        # Hermes). Внешний HARNESS_FREELLMAPI_BASE_URL остаётся только
+        # fallback'ом для случая, когда шаг роутера пропущен.
         text = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
-        self.assertIn("http://host.docker.internal:3001/v1", text)
-        self.assertNotIn("http://localhost:3001/v1", text)
+        self.assertNotIn("host.docker.internal", text)
+        self.assertIn("steps.router.outputs.base_url", text)
+        self.assertIn("steps.router.outputs.unified_key", text)
+
+
+class AgentRouterWorkflowTest(unittest.TestCase):
+    """Start/stop шаги FreeLLMAPI-роутера в work / agent (llm=freellmapi)."""
+
+    PROVIDER_ENV = [
+        "ANYAPI_API_KEY_1", "CHEAPLLM_API_KEY_1", "KIWI_API_KEY_1",
+        "TOKENREPLY_API_KEY_1", "TAVILY_API_KEY_1", "EXA_API_KEY_1",
+        "COHERE_API_KEY_1", "GROQ_API_KEY_1", "MISTRAL_API_KEY_1",
+        "ZAI_API_KEY_1", "FIRECRAWL_API_KEY_1", "OPENCODE_API_KEY_1",
+        "AGNES_API_KEY_1", "ROUTEWAY_API_KEY_1", "BAZAARLINK_API_KEY_1",
+        "NVIDIA_API_KEY_1",
+    ]
+    PLATFORM_MAPPING = [
+        ("ANYAPI_API_KEY_1", "anyapi"),
+        ("CHEAPLLM_API_KEY_1", "cheapllm"),
+        ("KIWI_API_KEY_1", "llmkiwi"),
+        ("TOKENREPLY_API_KEY_1", "tokenreply"),
+        ("TAVILY_API_KEY_1", "tavily"),
+        ("EXA_API_KEY_1", "exa"),
+        ("COHERE_API_KEY_1", "cohere"),
+        ("GROQ_API_KEY_1", "groq"),
+        ("MISTRAL_API_KEY_1", "mistral"),
+        ("ZAI_API_KEY_1", "zhipu"),
+        ("FIRECRAWL_API_KEY_1", "firecrawl"),
+        ("OPENCODE_API_KEY_1", "opencode"),
+        ("AGNES_API_KEY_1", "agnes"),
+        ("ROUTEWAY_API_KEY_1", "routeway"),
+        ("BAZAARLINK_API_KEY_1", "bazaarlink"),
+        ("NVIDIA_API_KEY_1", "nvidia"),
+    ]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = yaml.safe_load((ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8"))
+        cls.steps = cls.doc["jobs"]["agent"]["steps"]
+        cls.names = [s.get("name") for s in cls.steps]
+
+    def _step(self, name: str) -> dict:
+        return next(s for s in self.steps if s.get("name") == name)
+
+    def test_router_steps_are_in_place(self) -> None:
+        # Слот ключа резолвится в job plan (его output видит concurrency), а в
+        # agent-job остаются только шаги прогона.
+        plan_steps = [s.get("name") for s in self.doc["jobs"]["plan"]["steps"]]
+        self.assertIn("Resolve key slot", plan_steps)
+        self.assertLess(self.names.index("Start FreeLLMAPI router"), self.names.index("Run Hermes model chain"))
+        self.assertLess(self.names.index("Run Hermes model chain"), self.names.index("Stop FreeLLMAPI router"))
+        gitleaks = next(i for i, n in enumerate(self.names) if n and n.startswith("Install gitleaks"))
+        self.assertLess(self.names.index("Stop FreeLLMAPI router"), gitleaks)
+        self.assertLess(self.names.index("Stop FreeLLMAPI router"), self.names.index("Upload harness output"))
+
+    def test_start_step_condition_and_timeout(self) -> None:
+        start = self._step("Start FreeLLMAPI router")
+        self.assertEqual(start.get("id"), "router")
+        self.assertEqual(start.get("timeout-minutes"), 15)
+        cond = start.get("if", "")
+        self.assertIn("inputs.llm == 'freellmapi'", cond)
+        # Пустой или loopback внешний URL — поднимаем локальный роутер;
+        # внешний не-loopback приоритетнее, шаг пропускается.
+        self.assertIn("vars.HARNESS_FREELLMAPI_BASE_URL == ''", cond)
+        self.assertIn("startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://localhost')", cond)
+        self.assertIn("startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://127.0.0.1')", cond)
+
+    def test_stop_step_condition(self) -> None:
+        stop = self._step("Stop FreeLLMAPI router")
+        # Уборка нужна и после успеха, и после падения Start (контейнер мог
+        # создаться), поэтому гейт не == 'success', а != 'skipped'.
+        self.assertEqual(
+            stop.get("if"),
+            "always() && inputs.llm == 'freellmapi' && steps.router.outcome != 'skipped'",
+        )
+
+    def test_start_step_env_has_all_provider_secrets(self) -> None:
+        start = self._step("Start FreeLLMAPI router")
+        self.assertEqual(list(start["env"].keys()), self.PROVIDER_ENV)
+        for env_name in self.PROVIDER_ENV:
+            self.assertEqual(start["env"][env_name], "${{ secrets.%s }}" % env_name)
+
+    def test_start_script_contract(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        self.assertIn("set -euo pipefail", script)
+        self.assertNotIn("set -x", script)
+        self.assertIn("docker network inspect bridge", script)
+        self.assertIn('DIR="$RUNNER_TEMP/freellmapi"', script)
+        self.assertIn("umask 077", script)
+        self.assertIn("openssl rand -hex 24", script)
+        self.assertIn("openssl rand -hex 32", script)
+        self.assertIn("ci@freellmapi.local", script)
+        self.assertIn('"strategy": "balanced"', script)
+        self.assertIn("if value:", script)
+        for env_name, platform in self.PLATFORM_MAPPING:
+            self.assertIn('("%s", "%s")' % (env_name, platform), script)
+        self.assertIn("FREEAPI_CONFIG_PATH=/run/freellmapi.config.json", script)
+        self.assertIn("NODE_ENV=production", script)
+        self.assertIn('--name "$CONTAINER"', script)
+        self.assertIn('-p "${GW}:3001:3001"', script)
+        self.assertIn('-v "$VOLUME:/app/server/data"', script)
+        self.assertIn('-v "$DIR/config.json:/run/freellmapi.config.json:ro"', script)
+        self.assertIn("http://$GW:3001/api/ping", script)
+        self.assertIn("http://$GW:3001/api/auth/login", script)
+        self.assertIn("http://$GW:3001/api/settings/api-key", script)
+        self.assertIn('echo "::add-mask::$UNIFIED"', script)
+        # Сессионный токен логина тоже маскируется, а не только unified-ключ.
+        self.assertIn('echo "::add-mask::$TOKEN"', script)
+        self.assertIn('echo "base_url=http://$GW:3001/v1" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('echo "unified_key=$UNIFIED" >> "$GITHUB_OUTPUT"', script)
+
+    def test_stop_script_contract(self) -> None:
+        script = self._step("Stop FreeLLMAPI router")["run"]
+        self.assertIn('docker logs "$CONTAINER" 2>&1 | redact > out/freellmapi.log', script)
+        self.assertIn("tail -c 204800 out/freellmapi.log", script)
+        self.assertIn('docker rm -f "$CONTAINER" || true', script)
+        self.assertIn('docker volume rm -f "$VOLUME" || true', script)
+
+    def test_stop_step_timeout(self) -> None:
+        self.assertEqual(self._step("Stop FreeLLMAPI router").get("timeout-minutes"), 5)
+
+    def test_run_scoped_container_and_volume_names(self) -> None:
+        for name in ("Start FreeLLMAPI router", "Stop FreeLLMAPI router"):
+            script = self._step(name)["run"]
+            self.assertIn('RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"', script)
+            self.assertIn('CONTAINER="freellmapi-runner-${RUN_ID}"', script)
+            self.assertIn('VOLUME="freellmapi-data-${RUN_ID}"', script)
+            self.assertNotIn("--name freellmapi-runner ", script)
+            self.assertNotIn("freellmapi-data:/app/server/data", script)
+            self.assertNotIn("docker volume rm -f freellmapi-data || true", script)
+
+    def test_config_dir_ownership_contract(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        chown = script.index('sudo chown 1000:1000 "$DIR" "$DIR/config.json"')
+        self.assertLess(script.index('chmod 700 "$DIR"'), chown)
+        self.assertLess(script.index('chmod 600 "$DIR/config.json"'), chown)
+        self.assertIn('chmod o+x "$RUNNER_TEMP"', script)
+        # docker CLI (runner) читает --env-file сам, поэтому env-файл вне $DIR.
+        self.assertIn('ENV_FILE="$RUNNER_TEMP/freellmapi.env"', script)
+        self.assertIn('chmod 600 "$ENV_FILE"', script)
+        self.assertIn('--env-file "$ENV_FILE"', script)
+
+    def test_gateway_uses_first_ipam_config_and_pipefail_safe_fallback(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        self.assertIn("(index .IPAM.Config 0).Gateway", script)
+        self.assertIn("GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}' || true)", script)
+        self.assertNotIn("{{range .IPAM.Config}}{{.Gateway}}{{end}}", script)
+        self.assertNotIn("ip route default |", script)
+
+    def test_image_is_digest_pinned(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        self.assertIn(
+            'IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72@sha256:'
+            '98bfe870c08b266a4494206738f872ea2662b3efd5331a42c8ebf56835e27c1c"',
+            script,
+        )
+        self.assertNotIn("freellmapi:latest", script)
+
+    def test_redaction_pipeline_is_shared_and_redacts(self) -> None:
+        start = self._step("Start FreeLLMAPI router")["run"]
+        stop = self._step("Stop FreeLLMAPI router")["run"]
+        start_match = re.search(r"(?ms)^redact\(\) \{.*?^\}$", start)
+        stop_match = re.search(r"(?ms)^redact\(\) \{.*?^\}$", stop)
+        self.assertIsNotNone(start_match)
+        self.assertIsNotNone(stop_match)
+        start_fn, stop_fn = start_match.group(0), stop_match.group(0)
+        self.assertEqual(start_fn, stop_fn)
+        # Все выводы docker logs уходят только через redaction.
+        self.assertIn("| redact >&2", start)
+        self.assertIn("| redact > out/freellmapi.log", stop)
+        self.assertNotIn('docker logs --tail 100 "$CONTAINER" >&2', start)
+        self.assertNotIn('docker logs "$CONTAINER" > out/freellmapi.log', stop)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "freellmapi"
+            base.mkdir()
+            long_key = "sk-live-0123456789abcdef"
+            short_key = "sk-live-0123"  # префикс длинного: короткий нельзя заменять первым
+            admin = "admin-pass-abcdef"
+            encryption = "enc-key-0123456789"
+            (base / "config.json").write_text(json.dumps({
+                "admin": {"email": "ci@freellmapi.local", "password": admin},
+                "keys": [
+                    {"platform": "nvidia", "key": long_key, "label": "ci"},
+                    {"platform": "groq", "key": short_key, "label": "ci"},
+                ],
+            }), encoding="utf-8")
+            env_file = Path(tmp) / "freellmapi.env"
+            env_file.write_text(f"ENCRYPTION_KEY={encryption}\n", encoding="utf-8")
+            log = f"token {long_key} enc {encryption} admin {admin} partial {short_key} extra extra-key-9999"
+            env = dict(os.environ, DIR=str(base), ENV_FILE=str(env_file), ANOTHER_API_KEY_1="extra-key-9999")
+            proc = subprocess.run(
+                ["bash", "-c", start_fn + "\nredact"],
+                input=log, env=env, capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for secret in (long_key, short_key, admin, encryption, "extra-key-9999"):
+            self.assertNotIn(secret, proc.stdout)
+        # Longest-first: хвост длинного ключа не должен остаться от короткой замены.
+        self.assertNotIn("6789abcdef", proc.stdout)
+        self.assertEqual(proc.stdout.count("[REDACTED]"), 5)
+
+    def _parser_code(self, script: str, marker: str) -> str:
+        snippets = re.findall(r"python3 -c '\n(.*?)\n'", script, re.S)
+        matches = [snippet for snippet in snippets if marker in snippet]
+        self.assertEqual(len(matches), 1, marker)
+        return matches[0]
+
+    def _run_parser(self, code: str, payload: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            input=json.dumps(payload), capture_output=True, text=True, check=False,
+        )
+
+    def test_strict_login_and_api_key_schemas(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        login_code = self._parser_code(script, 'payload.get("token")')
+        api_key_code = self._parser_code(script, 'payload.get("apiKey")')
+        key = "freellmapi-" + "a" * 48
+
+        ok = self._run_parser(login_code, {"token": "session-token", "email": "x"})
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "session-token")
+        for bad in ({"accessToken": "t"}, {"access_token": "t"}, {"token": ""}, {"token": 123}):
+            self.assertNotEqual(self._run_parser(login_code, bad).returncode, 0, bad)
+
+        ok = self._run_parser(api_key_code, {"apiKey": key})
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), key)
+        for bad in (
+            {"settings": {"apiKey": key}},
+            {"api_key": key},
+            {"apiKey": key.upper()},
+            {"apiKey": "freellmapi-" + "a" * 47},
+            {"apiKey": ""},
+        ):
+            self.assertNotEqual(self._run_parser(api_key_code, bad).returncode, 0, bad)
+
+    def test_hermes_env_prefers_router_outputs(self) -> None:
+        env = self._step("Run Hermes model chain")["env"]
+        self.assertEqual(
+            env["HERMES_BASE_URL"],
+            "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}",
+        )
+        self.assertEqual(
+            env["FREELLMAPI_KEY"],
+            "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}",
+        )
+
+    def _config_code(self) -> str:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        return script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+
+    def _run_config_code(self, extra_env: dict[str, str]):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "config.json"
+            env = dict(os.environ)
+            for env_name in self.PROVIDER_ENV:
+                env[env_name] = ""
+            env.update({
+                "FREELLMAPI_ADMIN_PASSWORD": "dummy-admin-password",
+                "FREELLMAPI_CONFIG_OUT": str(out),
+            })
+            env.update(extra_env)
+            result = subprocess.run(
+                [sys.executable, "-c", self._config_code()],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            config = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+            return result, config
+
+    def test_config_generation_filters_empty_and_maps_platforms(self) -> None:
+        result, config = self._run_config_code({
+            "ANYAPI_API_KEY_1": "dummy-anyapi",
+            "KIWI_API_KEY_1": "dummy-kiwi",
+            "ZAI_API_KEY_1": "dummy-zai",
+            "NVIDIA_API_KEY_1": "dummy-nvidia",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(config["admin"], {"email": "ci@freellmapi.local", "password": "dummy-admin-password"})
+        self.assertEqual(config["routing"], {"strategy": "balanced"})
+        self.assertEqual(
+            [(k["platform"], k["key"], k["label"]) for k in config["keys"]],
+            [
+                ("anyapi", "dummy-anyapi", "ci"),
+                ("llmkiwi", "dummy-kiwi", "ci"),
+                ("zhipu", "dummy-zai", "ci"),
+                ("nvidia", "dummy-nvidia", "ci"),
+            ],
+        )
+
+    def test_config_generation_refuses_without_chat_capable_keys(self) -> None:
+        result, config = self._run_config_code({})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no chat-capable provider keys", result.stderr)
+        self.assertIsNone(config)
+        result, config = self._run_config_code({
+            "TAVILY_API_KEY_1": "dummy-tavily",
+            "EXA_API_KEY_1": "dummy-exa",
+            "FIRECRAWL_API_KEY_1": "dummy-firecrawl",
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("search-only", result.stderr)
+        self.assertIsNone(config)
 
 
 if __name__ == "__main__":
