@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -50,7 +51,7 @@ import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from redact import redact
 
@@ -69,6 +70,8 @@ ERROR_CLASSES = ("transport", "model", "non_stream", "action")
 DEFAULT_MAX_STEPS = 8
 DEFAULT_STEP_SCROLL = 600
 MAX_DECISION_TOKENS = 1024
+MAX_RESPONSE_BYTES = 1_000_000
+MAX_STREAM_LINE_BYTES = 64_000  # одна SSE-строка: решение модели много меньше
 MAX_SCREENSHOT_DATA_URL = 3_500_000  # как в test_user: тяжёлое не прикрепляем
 MAX_TEXT_CAPTURE = 1500
 MAX_ELEMENTS = 30
@@ -124,9 +127,81 @@ SECRET_LIKE_RE = re.compile(
 )
 
 
+# Userinfo маскируется для ЛЮБОЙ схемы (https, ftp, ws, custom+v1, …) и для
+# scheme-relative authority (//user:pass@host): пароль в тексте артефакта не
+# должен зависеть от того, распознан ли URL как http(s) и есть ли у него схема.
+URL_USERINFO_RE = re.compile(r"((?:[a-z][a-z0-9+.-]*:)?//)([^/\s@]+)@", re.I)
+
+
 def scrub(text: str) -> str:
-    """redact() по env-значениям + паттерны токенов в самом тексте."""
-    return SECRET_LIKE_RE.sub("***", redact(text))
+    """redact() по env-значениям + паттерны токенов и URL userinfo в тексте."""
+    cleaned = URL_USERINFO_RE.sub(r"\1***@", redact(text))
+    return SECRET_LIKE_RE.sub("***", cleaned)
+
+
+def _remove_dot_segments(path: str) -> str:
+    """RFC 3986 §5.2.4 remove_dot_segments для нормализации URL-пути."""
+    buf = path
+    out: list[str] = []
+    while buf:
+        if buf.startswith("../"):
+            buf = buf[3:]
+        elif buf.startswith("./"):
+            buf = buf[2:]
+        elif buf.startswith("/./"):
+            buf = "/" + buf[3:]
+        elif buf == "/.":
+            buf = "/"
+        elif buf.startswith("/../"):
+            buf = "/" + buf[4:]
+            if out:
+                out.pop()
+        elif buf == "/..":
+            buf = "/"
+            if out:
+                out.pop()
+        elif buf in (".", ".."):
+            buf = ""
+        else:
+            if buf.startswith("/"):
+                next_slash = buf.find("/", 1)
+            else:
+                next_slash = buf.find("/")
+            if next_slash == -1:
+                out.append(buf)
+                buf = ""
+            else:
+                out.append(buf[:next_slash])
+                buf = buf[next_slash:]
+    return "".join(out)
+
+
+def _strip_userinfo(netloc: str) -> str:
+    return netloc.rsplit("@", 1)[-1] if "@" in netloc else netloc
+
+
+def _normalize_path(path: str) -> str:
+    """Путь перед remove_dot_segments: backslash и %2e/%5c как разделители/dot.
+
+    Браузер резолвит ``/fain/%2e%2e/admin`` и ``/fain/..\\admin`` в ``/admin``;
+    без этой нормализации allowlist видел бы их как путь под ``/fain/``.
+    """
+    decoded = path.replace("\\", "/")
+    decoded = re.sub(r"%2e", ".", decoded, flags=re.I)
+    decoded = re.sub(r"%5c", "/", decoded, flags=re.I)
+    return _remove_dot_segments(decoded)
+
+
+def canonicalize_url(url: str) -> str:
+    """Канонизировать http(s)-URL: убрать userinfo и dot-segments (`.`/`..`)."""
+    raw = str(url or "")
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return raw
+    netloc = _strip_userinfo(parts.netloc)
+    norm_path = _normalize_path(parts.path)
+    return urlunsplit((scheme, netloc, norm_path, parts.query, parts.fragment))
 
 
 def normalize_prefix(prefix: str) -> str:
@@ -136,18 +211,58 @@ def normalize_prefix(prefix: str) -> str:
         raise BrowserUserError(
             "action", f"allowlist prefix must be an https URL: {prefix!r}", source="policy"
         )
-    return prefix if prefix.endswith("/") else prefix + "/"
+    canon = record_url(prefix)
+    return canon if canon.endswith("/") else canon + "/"
+
+
+_AUTHORITY_HEAD_RE = re.compile(r"^([a-z][a-z0-9+.-]*:)?//([^/?#\s]*)", re.I)
+
+
+def _safe_url_head(raw: str) -> str:
+    """Безопасный остаток URL, когда urlsplit отверг authority (битый IPv6).
+
+    Возвращает только схему и host (userinfo/порт/битые скобки отброшены),
+    иначе ``<redacted-url>``: сырой ввод с креденчелами в артефакты не попадает.
+    """
+    match = _AUTHORITY_HEAD_RE.match(raw)
+    if not match:
+        return "<redacted-url>"
+    scheme = (match.group(1) or "").lower()
+    authority = _strip_userinfo(match.group(2))
+    if authority.startswith("["):
+        host = authority.split("]", 1)[0] + "]"
+    else:
+        host = authority.split(":", 1)[0]
+    host = re.sub(r"[^A-Za-z0-9._:\[\]-]", "", host)
+    if not host.strip("[]:"):
+        return "<redacted-url>"
+    return f"{scheme}//{host}"
 
 
 def record_url(url: str) -> str:
-    """URL для артефактов: scheme://host/path без query/fragment.
+    """URL для артефактов: scheme://host/path без userinfo, dot-segments и query/fragment.
 
-    Query бывает несёт токены (…?token=…) — в артефакты не попадает никогда.
+    Query (…?token=…) и userinfo (user:pass@) в артефакты не попадают никогда;
+    scheme-relative authority (``//user:pass@host/path``) обрабатывается так же.
+    Битая authority (например незакрытая IPv6-скобка) не роняет запись артефакта:
+    возвращается только схема+host best effort или ``<redacted-url>``.
     """
-    parts = urlsplit(str(url or ""))
-    if parts.scheme not in ("http", "https"):
-        return str(url or "")
-    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+    raw = str(url or "")
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return _safe_url_head(raw)
+    scheme = parts.scheme.lower()
+    if scheme in ("http", "https") or (scheme and parts.netloc):
+        netloc = _strip_userinfo(parts.netloc)
+        norm_path = _normalize_path(parts.path)
+        return f"{scheme}://{netloc}{norm_path}"
+    if not scheme and parts.netloc:
+        # scheme-relative: //user:pass@host/path?query -> //host/path
+        netloc = _strip_userinfo(parts.netloc)
+        norm_path = _normalize_path(parts.path)
+        return f"//{netloc}{norm_path}"
+    return raw
 
 
 def url_allowed(url: str, prefixes: Sequence[str]) -> bool:
@@ -254,7 +369,12 @@ class PlaywrightDriver(BrowserDriver):
                 " href: el.getAttribute('href') || ''"
                 "}))" % MAX_ELEMENTS,
             )
-            digest = str(page.evaluate("document.body ? document.body.innerText : ''"))
+            digest = str(
+                page.evaluate(
+                    "(document.body ? document.body.innerText : '').slice(0, %d)"
+                    % MAX_TEXT_CAPTURE
+                )
+            )
         except Exception as exc:  # noqa: BLE001
             raise BrowserUserError("action", f"state read failed: {exc}") from exc
         return {
@@ -284,7 +404,7 @@ class PlaywrightDriver(BrowserDriver):
 
     def click(self, selector: str) -> dict[str, Any]:
         try:
-            self._page.click(selector, timeout=int(self._timeout_s * 1000))
+            self._page.locator(selector).click(timeout=int(self._timeout_s * 1000))
             try:
                 self._page.wait_for_load_state("domcontentloaded", timeout=5000)
             except Exception:  # noqa: BLE001 — клик состоялся, загрузка может длиться
@@ -514,6 +634,18 @@ class NvidiaDecisionModel(DecisionModel):
                 return self._read_full(resp)
         except BrowserUserError:
             raise
+        except http.client.IncompleteRead as exc:
+            raise BrowserUserError(
+                "non_stream",
+                f"incomplete provider response (IncompleteRead): {exc}",
+                source="provider",
+            ) from exc
+        except AttributeError as exc:
+            raise BrowserUserError(
+                "model",
+                f"malformed provider payload (AttributeError): {exc}",
+                source="provider",
+            ) from exc
         except urllib.error.HTTPError as exc:
             raise BrowserUserError(
                 "transport", f"provider HTTP {exc.code}: {str(exc.reason)[:200]}",
@@ -531,7 +663,21 @@ class NvidiaDecisionModel(DecisionModel):
     def _read_stream(self, resp: Any) -> str:
         finish: str | None = None
         parts: list[str] = []
+        total_bytes = 0
         for raw in resp:
+            if len(raw) > MAX_STREAM_LINE_BYTES:
+                raise BrowserUserError(
+                    "non_stream",
+                    f"provider stream line exceeded {MAX_STREAM_LINE_BYTES} bytes cap",
+                    source="provider",
+                )
+            total_bytes += len(raw)
+            if total_bytes > MAX_RESPONSE_BYTES:
+                raise BrowserUserError(
+                    "non_stream",
+                    f"provider stream exceeded {MAX_RESPONSE_BYTES} bytes cap",
+                    source="provider",
+                )
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
                 continue
@@ -559,8 +705,33 @@ class NvidiaDecisionModel(DecisionModel):
             )
         return "".join(parts)
 
+    @staticmethod
+    def _read_noarg_capped(resp: Any) -> bytes:
+        """Fallback для read() без аргумента: тот же общий cap, без безлимита."""
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_RESPONSE_BYTES:
+            chunk = resp.read()
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
+                break
+        return b"".join(chunks)
+
     def _read_full(self, resp: Any) -> str:
-        data = json.loads(resp.read().decode("utf-8", "replace"))
+        try:
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+        except TypeError:
+            raw = self._read_noarg_capped(resp)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise BrowserUserError(
+                "non_stream",
+                f"provider response exceeded {MAX_RESPONSE_BYTES} bytes cap",
+                source="provider",
+            )
+        data = json.loads(raw.decode("utf-8", "replace"))
         choices = data.get("choices") or [{}]
         if not choices[0].get("finish_reason"):
             raise BrowserUserError(
@@ -602,6 +773,39 @@ def new_manifest(
     }
 
 
+def is_generic_selector(selector: str) -> bool:
+    """True для слишком общих селекторов (bare tag/wildcard/role без name)."""
+    sel = selector.strip()
+    if not sel:
+        return True
+    if sel.startswith("text="):
+        return not sel[len("text=") :].strip(" \"'")
+    if sel.startswith("role="):
+        return "[name=" not in sel
+    if re.search(r"#[\w-]+", sel) or re.search(r"\.[\w-]+", sel):
+        return False
+    if re.search(r"\[[^\]=]+=.+?\]", sel):
+        return False
+    if re.search(r":(?:has-text|text|text-is)\(", sel):
+        return False
+    return True
+
+
+def _classify_unexpected(exc: Exception) -> BrowserUserError:
+    """Явная классификация неожиданных исключений шага (без тихого пропуска)."""
+    if isinstance(exc, http.client.IncompleteRead):
+        return BrowserUserError(
+            "non_stream", f"incomplete read (IncompleteRead): {exc}", source="provider"
+        )
+    if isinstance(exc, AttributeError):
+        return BrowserUserError(
+            "action", f"executor attribute error (AttributeError): {exc}", source="executor"
+        )
+    return BrowserUserError(
+        "action", f"unexpected executor error: {type(exc).__name__}: {exc}"
+    )
+
+
 def _apply_decision(
     driver: BrowserDriver, decision: dict[str, str], prefixes: Sequence[str]
 ) -> tuple[dict[str, Any], bytes]:
@@ -615,15 +819,22 @@ def _apply_decision(
                 f"selector blocked (credential/destructive hint): {target[:120]!r}",
                 source="policy",
             )
-        obs = driver.click(target)
-    elif action == "goto":
-        if not url_allowed(target, prefixes):
+        if is_generic_selector(target):
             raise BrowserUserError(
                 "action",
-                f"target URL outside allowlist: {record_url(target)}",
+                f"selector too generic (require role+name, text=, id/class, or scoped attribute): {target[:120]!r}",
                 source="policy",
             )
-        obs = driver.goto(target)
+        obs = driver.click(target)
+    elif action == "goto":
+        target_url = canonicalize_url(target)
+        if not url_allowed(target_url, prefixes):
+            raise BrowserUserError(
+                "action",
+                f"target URL outside allowlist: {record_url(target_url)}",
+                source="policy",
+            )
+        obs = driver.goto(target_url)
     elif action == "scroll":
         obs = driver.scroll(int(target) if target else DEFAULT_STEP_SCROLL)
     elif action == "back":
@@ -697,13 +908,14 @@ def run_browser_session(
         obs: dict[str, Any] | None = None
         shot: bytes | None = None
 
-        # Шаг 1: стартовая навигация (безопасное read/goto на allowlist-URL).
-        step_no = 1
+        # Шаг 0: стартовая навигация (безопасное read/goto на allowlist-URL).
+        step_no = 0
+        start_url = canonicalize_url(live_url)
         record: dict[str, Any] = {
-            "step": 1,
+            "step": 0,
             "ts": _utc_now(),
             "action": "goto",
-            "target": record_url(live_url),
+            "target": record_url(start_url),
             "reason": "session start",
             "result": "ok",
             "error": None,
@@ -712,13 +924,13 @@ def run_browser_session(
             "screenshot_bytes": 0,
         }
         try:
-            if not url_allowed(live_url, prefixes):
+            if not url_allowed(start_url, prefixes):
                 raise BrowserUserError(
                     "action",
-                    f"live URL outside allowlist: {record_url(live_url)}",
+                    f"live URL outside allowlist: {record_url(start_url)}",
                     source="policy",
                 )
-            obs = driver.goto(live_url)
+            obs = driver.goto(start_url)
             final_url = str(obs.get("url") or "")
             if not url_allowed(final_url, prefixes):
                 raise BrowserUserError(
@@ -727,26 +939,34 @@ def run_browser_session(
                     source="policy",
                 )
             shot = driver.screenshot_png()
-            record.update(save_screenshot(1, shot))
+            record.update(save_screenshot(0, shot))
             record["observation"] = _public_obs(obs)
             bump("goto")
         except BrowserUserError as exc:
             record["result"] = "error"
             record["error"] = exc.to_dict()
-            record.update(try_screenshot(1))
+            record.update(try_screenshot(0))
             error = exc.to_dict()
             stopped = "error"
             obs = None
+        except Exception as exc:  # noqa: BLE001 — явная классификация сбоя шага 0
+            wrapped = _classify_unexpected(exc)
+            record["result"] = "error"
+            record["error"] = wrapped.to_dict()
+            record.update(try_screenshot(0))
+            error = wrapped.to_dict()
+            stopped = "error"
+            obs = None
         write_step(record)
-        manifest["steps"] = step_no
+        manifest["steps"] = 1
 
         # Decision loop: наблюдение -> решение модели -> исполнение -> артефакт.
         while error is None and obs is not None:
-            if step_no >= max_steps:
+            if step_no + 1 >= max_steps:
                 stopped = "max_steps_reached"
                 break
             step_no += 1
-            manifest["steps"] = step_no
+            manifest["steps"] = step_no + 1
             record = {
                 "step": step_no,
                 "ts": _utc_now(),
@@ -763,10 +983,14 @@ def run_browser_session(
                 raw = model.decide(obs, shot)
                 decision = parse_decision(raw)
                 record["action"] = decision["action"]
-                record["target"] = decision["target"] or None
+                if decision["action"] == "goto":
+                    record["target"] = record_url(decision["target"]) or None
+                else:
+                    record["target"] = decision["target"] or None
                 record["reason"] = decision["reason"][:300] or None
                 if decision["action"] == "stop":
-                    record.update(try_screenshot(step_no))
+                    stop_shot = driver.screenshot_png()
+                    record.update(save_screenshot(step_no, stop_shot))
                     record["observation"] = _public_obs(obs)
                     bump("stop")
                     stopped = "model_stop"
@@ -783,10 +1007,7 @@ def run_browser_session(
                 error = exc.to_dict()
                 stopped = "error"
             except Exception as exc:  # noqa: BLE001 — незнакомое не маскируем
-                wrapped = BrowserUserError(
-                    "action",
-                    f"unexpected executor error: {type(exc).__name__}: {exc}",
-                )
+                wrapped = _classify_unexpected(exc)
                 record["result"] = "error"
                 record["error"] = wrapped.to_dict()
                 record.update(try_screenshot(step_no))
@@ -840,14 +1061,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         prefixes = [normalize_prefix(p) for p in (args.allow_prefix or DEFAULT_ALLOWED_PREFIXES)]
     except BrowserUserError as exc:
-        print(f"[test-user-browser] {exc}", file=sys.stderr)
+        # Сообщение содержит исходный префикс: scrub обязателен, как и в артефактах.
+        print(f"[test-user-browser] {scrub(str(exc))}", file=sys.stderr)
         return 2
     if args.max_steps < 2:
         print("[test-user-browser] --max-steps must be >= 2", file=sys.stderr)
         return 2
     if not url_allowed(args.live_url, prefixes):
+        # record_url снимает userinfo/query, scrub — вторая линия на случай
+        # креденчелов внутри пути/нестандартного ввода.
         print(
-            f"[test-user-browser] live URL outside allowlist: {record_url(args.live_url)}",
+            f"[test-user-browser] live URL outside allowlist: {scrub(record_url(args.live_url))}",
             file=sys.stderr,
         )
         return 2
