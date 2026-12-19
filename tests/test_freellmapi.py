@@ -518,6 +518,17 @@ class AgentWorkflowTest(unittest.TestCase):
         self.assertIn("FREELLMAPI_KEY", text)
         self.assertIn("secrets.FREELLMAPI_KEY", text)
 
+    def test_router_url_comes_from_in_job_router_outputs(self) -> None:
+        # Роутер поднимается в самом job, поэтому дефолт адреса больше не
+        # host.docker.internal (адрес хоста runner'а): base_url и ключ берутся
+        # из outputs шага Start (docker bridge gateway доступен и контейнеру
+        # Hermes). Внешний HARNESS_FREELLMAPI_BASE_URL остаётся только
+        # fallback'ом для случая, когда шаг роутера пропущен.
+        text = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
+        self.assertNotIn("host.docker.internal", text)
+        self.assertIn("steps.router.outputs.base_url", text)
+        self.assertIn("steps.router.outputs.unified_key", text)
+
 
 class AgentRouterWorkflowTest(unittest.TestCase):
     """Start/stop шаги FreeLLMAPI-роутера в work / agent (llm=freellmapi)."""
@@ -559,10 +570,14 @@ class AgentRouterWorkflowTest(unittest.TestCase):
         return next(s for s in self.steps if s.get("name") == name)
 
     def test_router_steps_are_in_place(self) -> None:
-        self.assertLess(self.names.index("Resolve key slot"), self.names.index("Start FreeLLMAPI router"))
+        # Слот ключа резолвится в job plan (его output видит concurrency), а в
+        # agent-job остаются только шаги прогона.
+        plan_steps = [s.get("name") for s in self.doc["jobs"]["plan"]["steps"]]
+        self.assertIn("Resolve key slot", plan_steps)
         self.assertLess(self.names.index("Start FreeLLMAPI router"), self.names.index("Run Hermes model chain"))
         self.assertLess(self.names.index("Run Hermes model chain"), self.names.index("Stop FreeLLMAPI router"))
-        self.assertLess(self.names.index("Stop FreeLLMAPI router"), self.names.index("Install gitleaks"))
+        gitleaks = next(i for i, n in enumerate(self.names) if n and n.startswith("Install gitleaks"))
+        self.assertLess(self.names.index("Stop FreeLLMAPI router"), gitleaks)
         self.assertLess(self.names.index("Stop FreeLLMAPI router"), self.names.index("Upload harness output"))
 
     def test_start_step_condition_and_timeout(self) -> None:
@@ -579,7 +594,12 @@ class AgentRouterWorkflowTest(unittest.TestCase):
 
     def test_stop_step_condition(self) -> None:
         stop = self._step("Stop FreeLLMAPI router")
-        self.assertEqual(stop.get("if"), "always() && inputs.llm == 'freellmapi'")
+        # Уборка нужна и после успеха, и после падения Start (контейнер мог
+        # создаться), поэтому гейт не == 'success', а != 'skipped'.
+        self.assertEqual(
+            stop.get("if"),
+            "always() && inputs.llm == 'freellmapi' && steps.router.outcome != 'skipped'",
+        )
 
     def test_start_step_env_has_all_provider_secrets(self) -> None:
         start = self._step("Start FreeLLMAPI router")
@@ -611,6 +631,8 @@ class AgentRouterWorkflowTest(unittest.TestCase):
         self.assertIn("http://$GW:3001/api/auth/login", script)
         self.assertIn("http://$GW:3001/api/settings/api-key", script)
         self.assertIn('echo "::add-mask::$UNIFIED"', script)
+        # Сессионный токен логина тоже маскируется, а не только unified-ключ.
+        self.assertIn('echo "::add-mask::$TOKEN"', script)
         self.assertIn('echo "base_url=http://$GW:3001/v1" >> "$GITHUB_OUTPUT"', script)
         self.assertIn('echo "unified_key=$UNIFIED" >> "$GITHUB_OUTPUT"', script)
 

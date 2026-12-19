@@ -1027,6 +1027,16 @@ class ModelChainTest(unittest.TestCase):
         for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):
             self.assertIn(model.strip(), known, model)
 
+    def test_default_chain_skips_retired_models(self) -> None:
+        """Снятая провайдером модель не должна оставаться в fallback-цепочке.
+
+        Регрессия live run 50422936582: mistral-large-4 отвечал HTTP 410 Gone,
+        тратя попытку цепочки впустую.
+        """
+        retired = {"mistralai/mistral-large-4-1t-a52b"}
+        for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):
+            self.assertNotIn(model.strip(), retired, model)
+
     def test_review_budget_is_enough_for_reasoning_model(self) -> None:
         self.assertGreaterEqual(tu.REVIEW_MAX_TOKENS, 4096)
 

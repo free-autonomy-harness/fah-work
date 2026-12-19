@@ -19,7 +19,10 @@ on:
 
 permissions:
   contents: read
-  actions: write
+
+concurrency:
+  group: work-check-models-${{ inputs.mode }}-${{ inputs.route || 'all' }}
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -28,11 +31,21 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: plan
         env:
           ROUTE: ${{ inputs.route }}
         run: |
-          ALL='["kimi-k31-pro-nvidia","glm-5.3-flash-nvidia","minimax-m3.1-flash-nvidia","inkling-2-small-nvidia","mistral-large-4-nvidia","nemotron-super-vl-nvidia"]'
+          set -euo pipefail
+          # Единственный источник списка маршрутов — scripts/model_chain.json:
+          # новый маршрут в цепочке не требует правки workflow.
+          ALL=$(python3 - <<'PY'
+          import json
+          print(json.dumps([r["name"] for r in json.load(open("scripts/model_chain.json", encoding="utf-8"))]))
+          PY
+          )
           if [ -n "$ROUTE" ]; then
             # Whitelist строго по списку, а не regex: канонические имена
             # содержат точку (minimax-m3.1-flash-nvidia), и regex [a-z0-9-]
@@ -53,10 +66,12 @@ jobs:
     timeout-minutes: 80
     strategy:
       fail-fast: false
+      # Один общий NVIDIA-ключ: не бомбим провайдера всеми маршрутами сразу.
+      max-parallel: 3
       matrix:
         route: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -105,7 +120,7 @@ jobs:
           exit $rc
       - name: Upload smoke result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: smoke-${{ matrix.route }}
           path: result-${{ matrix.route }}.json
@@ -114,27 +129,32 @@ jobs:
 
   gate:
     needs: [plan, smoke]
-    if: always()
+    # Отменённый прогон не публикует переменную; при упавшем smoke gate
+    # всё равно запускается, чтобы честно показать причину (publish_smoke
+    # пишет HERMES_DISABLED_ROUTES только когда все результаты успешны).
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Download smoke results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: smoke-*
           merge-multiple: true
           path: smoke-results
       - name: App token
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          # Только запись переменной HERMES_DISABLED_ROUTES; лишних прав нет.
+          permission-actions: write
 
       - name: Publish disabled routes
         env:
