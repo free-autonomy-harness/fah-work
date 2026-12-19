@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -29,6 +31,7 @@ import yaml  # noqa: E402
 from scripts import run_chain  # noqa: E402
 
 WF = ROOT / ".github" / "workflows" / "agent.yml"
+TU_WF = ROOT / ".github" / "workflows" / "test-user.yml"
 
 
 def git(repo: Path, *args: str) -> None:
@@ -259,7 +262,7 @@ class RunChainKeySlotTest(unittest.TestCase):
             env = clean_env(NVIDIA_API_KEY_1="key-one", NVIDIA_API_KEY_2="key-two")
             seen: list[str] = []
 
-            def fake_preflight(route, *, timeout=300):
+            def fake_preflight(route, *, timeout=300, seed=None):
                 seen.append(os.environ.get("NVIDIA_API_KEY", ""))
                 return {"exit": 1, "duration_s": 0.0, "error": "stop here"}
 
@@ -275,6 +278,349 @@ class RunChainKeySlotTest(unittest.TestCase):
             meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["key_slot"], 2)
             self.assertEqual(meta["key_slots"], 2)
+
+
+class QueueKeyNamesTest(unittest.TestCase):
+    """DYNAMIC_KEY_QUEUES: Q1/Q2 — динамическое обнаружение по чётности."""
+
+    def test_q2_lists_even_numbered_keys_in_order(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4", NVIDIA_API_KEY_6="k6")
+        self.assertEqual(
+            key_slots.queue_key_names("service", env),
+            ["NVIDIA_API_KEY_2", "NVIDIA_API_KEY_4", "NVIDIA_API_KEY_6"],
+        )
+
+    def test_q2_ignores_base_and_odd_keys(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY="base", NVIDIA_API_KEY_1="k1",
+            NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_3="k3",
+        )
+        self.assertEqual(key_slots.queue_key_names("service", env), ["NVIDIA_API_KEY_2"])
+
+    def test_new_even_key_expands_rotation_without_vars_or_code(self) -> None:
+        only_two = clean_env(NVIDIA_API_KEY_2="k2")
+        with_four = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
+        self.assertEqual(key_slots.queue_key_names("service", only_two), ["NVIDIA_API_KEY_2"])
+        self.assertEqual(
+            key_slots.queue_key_names("service", with_four),
+            ["NVIDIA_API_KEY_2", "NVIDIA_API_KEY_4"],
+        )
+        # Стабильно по issue: disc 1 → _4, disc 2 → снова _2 (0 → первый).
+        self.assertEqual(key_slots.select_queue_key_name("service", 1, with_four), "NVIDIA_API_KEY_4")
+        self.assertEqual(key_slots.select_queue_key_name("service", 2, with_four), "NVIDIA_API_KEY_2")
+
+    def test_numbering_gaps_do_not_break_discovery(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_5="k5", NVIDIA_API_KEY_6="k6")
+        self.assertEqual(
+            key_slots.queue_key_names("service", env),
+            ["NVIDIA_API_KEY_2", "NVIDIA_API_KEY_6"],
+        )
+
+    def test_q1_prefers_odd_and_base_only_as_last_resort(self) -> None:
+        odd = clean_env(NVIDIA_API_KEY="base", NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_3="k3")
+        self.assertEqual(key_slots.queue_key_names("issue", odd), ["NVIDIA_API_KEY_1", "NVIDIA_API_KEY_3"])
+        base = clean_env(NVIDIA_API_KEY="base")
+        self.assertEqual(key_slots.queue_key_names("issue", base), ["NVIDIA_API_KEY"])
+
+    def test_q2_missing_fails_closed_without_q1_fallback(self) -> None:
+        env = clean_env(NVIDIA_API_KEY="q1-base-value", NVIDIA_API_KEY_1="q1-odd-value")
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name("service", 5, env)
+        message = str(cm.exception)
+        self.assertIn("Q1", message)
+        self.assertNotIn("q1-base-value", message)
+        self.assertNotIn("q1-odd-value", message)
+
+    def test_unknown_queue_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            key_slots.queue_key_names("legacy", clean_env())
+
+    def test_existing_agent_slot_behaviour_is_untouched(self) -> None:
+        # Q1-путь agent (available_keys/apply_key_slot) не изменился.
+        env = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2")
+        info = key_slots.apply_key_slot(4, env)
+        self.assertEqual(env["NVIDIA_API_KEY"], "k2")
+        self.assertEqual(info["slot"], 2)
+        self.assertEqual(info["source"], "numbered")
+
+
+class ConfigAliasTest(unittest.TestCase):
+    """fah.config.yml: явный alias приоритетен; недоступен — динамика."""
+
+    def test_available_alias_wins_regardless_of_discriminator(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4", VERIFY_STYLE_KEY="alias-value")
+        for disc in (0, 1, 7, 42):
+            with self.subTest(disc=disc):
+                self.assertEqual(
+                    key_slots.select_queue_key_name("service", disc, env, alias="VERIFY_STYLE_KEY"),
+                    "VERIFY_STYLE_KEY",
+                )
+
+    def test_missing_alias_falls_back_to_dynamic_even(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
+        self.assertEqual(
+            key_slots.select_queue_key_name("service", 0, env, alias="GONE_SECRET"),
+            "NVIDIA_API_KEY_2",
+        )
+        self.assertEqual(
+            key_slots.select_queue_key_name("service", 1, env, alias="GONE_SECRET"),
+            "NVIDIA_API_KEY_4",
+        )
+
+    def test_blank_alias_value_counts_as_missing(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", EMPTY_ALIAS="   ")
+        self.assertEqual(
+            key_slots.select_queue_key_name("service", 0, env, alias="EMPTY_ALIAS"),
+            "NVIDIA_API_KEY_2",
+        )
+
+    def test_repo_config_declares_q2_alias(self) -> None:
+        cfg = key_slots.load_key_config(ROOT / "fah.config.yml")
+        self.assertEqual(cfg.get("alias"), "NVIDIA_API_KEY_2")
+        self.assertEqual(cfg.get("queue"), "service")
+
+    def test_missing_config_file_means_dynamic_only(self) -> None:
+        self.assertEqual(key_slots.load_key_config(ROOT / "no" / "such" / "fah.config.yml"), {})
+
+    def test_invalid_config_fails_closed_without_content_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fah.config.yml"
+            path.write_text("providers: [unclosed", encoding="utf-8")
+            with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                key_slots.load_key_config(path)
+            self.assertNotIn("unclosed", str(cm.exception))
+
+    def test_config_queue_mismatch_fails_closed(self) -> None:
+        cfg = {"alias": "NVIDIA_API_KEY_2", "queue": "service"}
+        with self.assertRaises(key_slots.QueueSelectionError):
+            key_slots.resolve_queue_alias(cfg, "issue")
+        self.assertEqual(key_slots.resolve_queue_alias(cfg, "service"), "NVIDIA_API_KEY_2")
+        self.assertEqual(key_slots.resolve_queue_alias({}, "service"), "")
+
+
+class SelectQueueCliTest(unittest.TestCase):
+    """CLI: в $GITHUB_OUTPUT только name=..., значения никогда не печатаются."""
+
+    def _run(self, *argv: str, secrets: dict[str, str] | None = None,
+             github_output: Path | None = None) -> tuple[int, str, str]:
+        env_patch: dict[str, str] = {
+            "ALL_SECRETS_JSON": json.dumps(secrets or {}),
+        }
+        if github_output is not None:
+            env_patch["GITHUB_OUTPUT"] = str(github_output)
+        else:
+            env_patch.pop("GITHUB_OUTPUT", None)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env_patch), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_writes_only_name_line_to_github_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            # Нет конфига → чистая динамическая чётная ротация.
+            code, out, err = self._run(
+                "--queue", "service", "--discriminator", "1",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                secrets={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
+            self.assertEqual(out, "")
+            self.assertIn("NVIDIA_API_KEY_4", err)
+            self.assertNotIn("v2", err)
+            self.assertNotIn("v4", err)
+
+    def test_config_alias_priority_through_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n  nvidia:\n    secret: CUSTOM_Q2_KEY\n    queue: service\n",
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "github-output.txt"
+            code, _, err = self._run(
+                "--queue", "service", "--discriminator", "0", "--config", str(config),
+                secrets={"NVIDIA_API_KEY_2": "v2", "CUSTOM_Q2_KEY": "custom-value"},
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=CUSTOM_Q2_KEY\n")
+            self.assertNotIn("custom-value", err)
+            self.assertNotIn("v2", err)
+
+    def test_empty_queue_fails_closed_with_reason_and_no_values(self) -> None:
+        code, _, err = self._run(
+            "--queue", "service", "--discriminator", "3",
+            secrets={"NVIDIA_API_KEY": "q1-base-value", "NVIDIA_API_KEY_1": "q1-odd-value"},
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Q1", err)
+        self.assertNotIn("q1-base-value", err)
+        self.assertNotIn("q1-odd-value", err)
+
+    def test_invalid_secrets_json_fails_closed_without_content_leak(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"ALL_SECRETS_JSON": '{"NVIDIA_API_KEY_2": "leaked-value"'}), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", "--queue", "service", "--discriminator", "0"])
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", stderr.getvalue())
+        self.assertNotIn("leaked-value", stderr.getvalue())
+
+    def _run_env_mode(self, *argv: str, env: dict[str, str],
+                      github_output: Path | None = None) -> tuple[int, str, str]:
+        # Env-режим (T110): ALL_SECRETS_JSON отсутствует; allowlist приходит
+        # как отдельные переменные окружения (пустые = секрет отсутствует).
+        env_patch = dict(env)
+        env_patch.pop("ALL_SECRETS_JSON", None)
+        if github_output is not None:
+            env_patch["GITHUB_OUTPUT"] = str(github_output)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env_patch, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_env_mode_selects_even_key_and_ignores_empty_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_env_mode(
+                "--queue", "service", "--discriminator", "1",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={
+                    "NVIDIA_API_KEY": "q1-base",
+                    "NVIDIA_API_KEY_2": "v2",
+                    "NVIDIA_API_KEY_4": "",       # отсутствующий секрет → пустая строка
+                    "NVIDIA_API_KEY_6": "v6",
+                    "NVIDIA_API_KEY_16": "",
+                },
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            # Кандидаты: _2 и _6; discriminator 1 → второй кандидат.
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_6\n")
+            self.assertNotIn("v2", err)
+            self.assertNotIn("v6", err)
+
+    def test_env_mode_empty_queue_fails_closed(self) -> None:
+        code, _, err = self._run_env_mode(
+            "--queue", "service", "--discriminator", "3",
+            env={"NVIDIA_API_KEY": "q1-base", "NVIDIA_API_KEY_1": "q1-odd"},
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Q2", err)
+        self.assertNotIn("q1-base", err)
+        self.assertNotIn("q1-odd", err)
+
+    def test_env_mode_alias_priority_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n  nvidia:\n    secret: NVIDIA_API_KEY_4\n    queue: service\n",
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "github-output.txt"
+            code, _, err = self._run_env_mode(
+                "--queue", "service", "--discriminator", "0",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
+            self.assertNotIn("v4", err)
+
+    def test_negative_discriminator_fails_closed_without_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err = self._run(
+                "--queue", "service", "--discriminator", "-5",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                secrets={"NVIDIA_API_KEY_2": "v2-value"},
+            )
+        self.assertEqual(code, 1)
+        self.assertNotIn("v2-value", err)
+
+
+class TestUserWorkflowQueueTest(unittest.TestCase):
+    """test-user.yml берёт ключ динамически: allowlist env + secrets[name] (T110)."""
+
+    ALLOWLIST_KEYS = [
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_2",
+        "NVIDIA_API_KEY_4",
+        "NVIDIA_API_KEY_6",
+        "NVIDIA_API_KEY_8",
+        "NVIDIA_API_KEY_10",
+        "NVIDIA_API_KEY_12",
+        "NVIDIA_API_KEY_14",
+        "NVIDIA_API_KEY_16",
+    ]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = TU_WF.read_text(encoding="utf-8")
+        cls.doc = yaml.safe_load(cls.text)
+        cls.steps = cls.doc["jobs"]["review"]["steps"]
+
+    def _step_by_name(self, name: str) -> dict:
+        return next(s for s in self.steps if s.get("name") == name)
+
+    def test_nvidia_key_step_uses_allowlist_env_and_config(self) -> None:
+        step = next(s for s in self.steps if s.get("id") == "nvidia-key")
+        env = step["env"]
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        for name in self.ALLOWLIST_KEYS:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        self.assertEqual(env["DISCRIMINATOR"], "${{ github.event.inputs.issue }}")
+        run = step["run"]
+        self.assertIn("select-queue", run)
+        self.assertIn("--queue service", run)
+        self.assertIn("--config fah.config.yml", run)
+        self.assertIn("--discriminator", run)
+
+    def test_workflow_has_no_tojson_secrets(self) -> None:
+        # toJSON(secrets) = дамп всех секретов → флаг potentially malicious.
+        self.assertNotIn("toJSON(secrets)", self.text)
+        self.assertNotIn("ALL_SECRETS_JSON", self.text)
+
+    def test_selector_run_block_has_no_literal_secret_names(self) -> None:
+        # Селектор выбирает ключ динамически — литералов ключей в run быть не должно.
+        step = next(s for s in self.steps if s.get("id") == "nvidia-key")
+        for name in self.ALLOWLIST_KEYS:
+            self.assertNotIn(name, step["run"])
+
+    def test_review_steps_use_dynamic_secret_name(self) -> None:
+        expected = "${{ secrets[steps.nvidia-key.outputs.name] }}"
+        review = self._step_by_name("Test user review")
+        self.assertEqual(review["env"]["NVIDIA_API_KEY"], expected)
+        browser = self._step_by_name("Browser-driven multi-step probe")
+        self.assertEqual(browser["env"]["NVIDIA_API_KEY"], expected)
+
+    def test_no_literal_secret_name_outside_allowlist_step(self) -> None:
+        # Литералы секретов допустимы только в allowlist env селектора;
+        # остальные шаги берут ключ через secrets[steps.nvidia-key.outputs.name].
+        for step in self.steps:
+            if step.get("id") == "nvidia-key":
+                continue
+            blob = json.dumps(step)
+            for name in self.ALLOWLIST_KEYS:
+                self.assertNotIn(f"secrets.{name}", blob)
+
+    def test_pyyaml_installed_before_key_selection(self) -> None:
+        install = self._step_by_name("Install dependencies")
+        self.assertIn("PyYAML", install["run"])
+        names = [s.get("name") for s in self.steps]
+        self.assertLess(
+            names.index("Install dependencies"),
+            names.index("Select NVIDIA key (Q2 service queue)"),
+        )
+
+    def test_repo_config_has_no_secret_values(self) -> None:
+        raw = (ROOT / "fah.config.yml").read_text(encoding="utf-8")
+        self.assertNotIn("nvapi", raw.lower())
 
 
 if __name__ == "__main__":

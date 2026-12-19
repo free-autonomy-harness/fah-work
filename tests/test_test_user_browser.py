@@ -1,0 +1,621 @@
+"""T39: browser-driven multi-step test-user — мок-драйвер, без реального Chrome.
+
+Покрытие: полный цикл click→scroll→back→stop (каждый шаг — trace+screenshot),
+fail-closed на неизвестном действии/чужом URL/credential-селекторе, машинная
+таксономия ошибок (transport/model/non_stream/action), redaction, bounded loop,
+отсутствие browser runtime, интеграция с workflow (opt-in вход).
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import test_user_browser as tub  # noqa: E402
+
+FAIN_URL = "https://free-autonomy-harness.github.io/fain/"
+SETTINGS_URL = FAIN_URL + "settings.html"
+OFF_URL = "https://evil.example/page"
+SECRET = "nvapi-abcdef1234567890"
+
+
+class FakeDriver(tub.BrowserDriver):
+    """Скриптованный драйвер: состояния в памяти, без Chrome."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.shot_calls = 0
+        self.screenshot_fail = False
+        self.png = b"\x89PNG-fake-bytes"
+        self._home = {
+            "url": FAIN_URL,
+            "title": "Fain — AI news feed",
+            "scroll_y": 0,
+            "scroll_max_y": 900,
+            "elements": [
+                {"tag": "a", "text": "Settings", "href": "settings.html"},
+                {"tag": "button", "text": "Refresh", "href": ""},
+            ],
+            "digest": "AI news feed, hourly JSON",
+        }
+        self._settings = {
+            "url": SETTINGS_URL,
+            "title": "Fain settings",
+            "scroll_y": 0,
+            "scroll_max_y": 300,
+            "elements": [{"tag": "button", "text": "Save", "href": ""}],
+            "digest": "settings page",
+        }
+        self.state: dict = dict(self._home)
+
+    def _snap(self) -> dict:
+        return {**self.state, "elements": [dict(e) for e in self.state["elements"]]}
+
+    def goto(self, url: str) -> dict:
+        self.calls.append(("goto", url))
+        if url == SETTINGS_URL:
+            self.state = dict(self._settings)
+        else:
+            self.state = dict(self._home)
+            self.state["url"] = url
+        return self._snap()
+
+    def click(self, selector: str) -> dict:
+        self.calls.append(("click", selector))
+        if "Settings" in selector:
+            self.state = dict(self._settings)
+        return self._snap()
+
+    def scroll(self, amount: int) -> dict:
+        self.calls.append(("scroll", amount))
+        self.state["scroll_y"] = min(
+            int(self.state.get("scroll_y") or 0) + int(amount),
+            int(self.state.get("scroll_max_y") or 0),
+        )
+        return self._snap()
+
+    def back(self) -> dict:
+        self.calls.append(("back", None))
+        self.state = dict(self._home)
+        return self._snap()
+
+    def screenshot_png(self) -> bytes:
+        self.shot_calls += 1
+        if self.screenshot_fail:
+            raise tub.BrowserUserError("action", "screenshot failed")
+        return self.png
+
+    def close(self) -> None:
+        self.calls.append(("close", None))
+
+
+class FakeModel(tub.DecisionModel):
+    """Скриптованная модель: JSON-решения, строки (raw), исключения."""
+
+    def __init__(self, decisions) -> None:
+        self.decisions = list(decisions)
+        self.observations: list[dict] = []
+        self.shots: list[bytes | None] = []
+
+    def decide(self, observation, screenshot_png) -> str:
+        self.observations.append(observation)
+        self.shots.append(screenshot_png)
+        item = self.decisions.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, str):
+            return item
+        return json.dumps(item)
+
+
+def read_trace(out_dir: Path) -> list[dict]:
+    lines = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+class BrowserSessionLoopTest(unittest.TestCase):
+    def test_click_scroll_back_stop_full_loop(self) -> None:
+        """Минимальное покрытие T39: click→scroll→back→stop, артефакт на шаг."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            model = FakeModel(
+                [
+                    {"action": "click", "target": "text=Settings", "reason": "open settings"},
+                    {"action": "scroll", "target": "400", "reason": "look below"},
+                    {"action": "back", "reason": "return to feed"},
+                    {"action": "stop", "reason": "done"},
+                ]
+            )
+            manifest = tub.run_browser_session(
+                driver,
+                model,
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=8,
+            )
+            # Исполнитель: goto + click + scroll + back, без лишних действий.
+            self.assertEqual(
+                driver.calls,
+                [("goto", FAIN_URL), ("click", "text=Settings"), ("scroll", 400), ("back", None)],
+            )
+            self.assertTrue(manifest["ok"])
+            self.assertEqual(manifest["stopped_reason"], "model_stop")
+            self.assertEqual(manifest["steps"], 5)
+            self.assertEqual(
+                manifest["actions_seen"],
+                {"goto": 1, "click": 1, "scroll": 1, "back": 1, "stop": 1},
+            )
+            steps = read_trace(out_dir)
+            self.assertEqual([s["action"] for s in steps], ["goto", "click", "scroll", "back", "stop"])
+            for i, step in enumerate(steps, start=1):
+                self.assertEqual(step["step"], i)
+                self.assertTrue(step["ts"].endswith("Z"))
+                self.assertEqual(step["result"], "ok")
+                self.assertIsNone(step["error"])
+                # Каждый шаг: живой screenshot-артефакт + bytes reference.
+                self.assertTrue(step["screenshot"])
+                shot = out_dir / step["screenshot"]
+                self.assertTrue(shot.exists(), step["screenshot"])
+                self.assertEqual(shot.stat().st_size, step["screenshot_bytes"])
+                self.assertGreater(step["screenshot_bytes"], 0)
+                self.assertTrue(step["observation"]["url"])
+            # Модель решала по наблюдению со скриншотом предыдущего шага.
+            self.assertEqual(len(model.observations), 4)
+            self.assertTrue(all(s == driver.png for s in model.shots))
+            # Manifest на диске, машинно-читаемый, без issue-создания.
+            saved = json.loads((out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertTrue(saved["ok"])
+            self.assertTrue(saved["issue_creation"].startswith("none"))
+
+    def test_bounded_max_steps(self) -> None:
+        """Цикл никогда не превышает max_steps; остановка явная, не ошибка."""
+
+        class ScrollForever(tub.DecisionModel):
+            def decide(self, observation, screenshot_png) -> str:
+                return json.dumps({"action": "scroll", "target": "10", "reason": "keep looking"})
+
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            manifest = tub.run_browser_session(
+                driver, ScrollForever(), out_dir, live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL], max_steps=4,
+            )
+            self.assertEqual(manifest["steps"], 4)
+            self.assertEqual(manifest["stopped_reason"], "max_steps_reached")
+            self.assertTrue(manifest["ok"])
+            self.assertEqual(read_trace(out_dir).__len__(), 4)
+            # goto + ровно 3 скролла, пятого шага не было.
+            self.assertEqual(driver.calls, [("goto", FAIN_URL), ("scroll", 10), ("scroll", 10), ("scroll", 10)])
+
+
+class FailClosedPolicyTest(unittest.TestCase):
+    def _run(self, decisions, driver=None, max_steps=8):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name)
+        driver = driver or FakeDriver()
+        manifest = tub.run_browser_session(
+            driver, FakeModel(decisions), out_dir, live_url=FAIN_URL,
+            allowed_prefixes=[FAIN_URL], max_steps=max_steps,
+        )
+        return manifest, read_trace(out_dir), driver
+
+    def test_unknown_action_fail_closed_without_execution(self) -> None:
+        manifest, steps, driver = self._run([{"action": "submit", "target": "form#pay"}])
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "error")
+        err = manifest["error"]
+        self.assertEqual(err["class"], "action")
+        self.assertEqual(err["source"], "policy")
+        self.assertIn("disallowed action", err["message"])
+        self.assertIn("click, scroll, back, stop, goto", err["message"])
+        # Исполнение НЕ начиналось: только стартовый goto.
+        self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+        step = steps[1]
+        self.assertEqual(step["result"], "error")
+        self.assertEqual(step["error"]["class"], "action")
+
+    def test_goto_outside_allowlist_fail_closed(self) -> None:
+        manifest, steps, driver = self._run([{"action": "goto", "target": OFF_URL}])
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["error"]["class"], "action")
+        self.assertEqual(manifest["error"]["source"], "policy")
+        self.assertIn("outside allowlist", manifest["error"]["message"])
+        # Чужой сайт не открывался: goto был только стартовый.
+        self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+    def test_click_landing_outside_allowlist_stops(self) -> None:
+        driver = FakeDriver()
+
+        def click_outside(selector: str) -> dict:
+            FakeDriver.click(driver, selector)
+            driver.state["url"] = OFF_URL
+            return driver._snap()
+
+        driver.click = click_outside  # type: ignore[method-assign]
+        manifest, steps, _ = self._run(
+            [{"action": "click", "target": "text=Settings", "reason": "x"}], driver=driver
+        )
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["error"]["class"], "action")
+        self.assertIn("resulting URL outside allowlist", manifest["error"]["message"])
+        # На чужой странице дальнейших действий нет.
+        self.assertEqual([c[0] for c in driver.calls], ["goto", "click"])
+
+    def test_credential_selector_blocked(self) -> None:
+        manifest, steps, driver = self._run(
+            [{"action": "click", "target": "input[type=password]"}]
+        )
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["error"]["class"], "action")
+        self.assertEqual(manifest["error"]["source"], "policy")
+        self.assertIn("credential/destructive hint", manifest["error"]["message"])
+        self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+
+class ErrorTaxonomyTest(unittest.TestCase):
+    def _run_error(self, decision_exc):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name)
+        manifest = tub.run_browser_session(
+            FakeDriver(), FakeModel([decision_exc]), out_dir, live_url=FAIN_URL,
+            allowed_prefixes=[FAIN_URL], max_steps=8,
+        )
+        return manifest, read_trace(out_dir)
+
+    def test_transport_error_classified(self) -> None:
+        manifest, steps = self._run_error(
+            tub.BrowserUserError("transport", "provider HTTP 502", source="provider")
+        )
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["error"]["class"], "transport")
+        self.assertEqual(steps[1]["error"]["class"], "transport")
+        self.assertEqual(steps[1]["action"], None)
+
+    def test_non_stream_error_classified(self) -> None:
+        manifest, steps = self._run_error(
+            tub.BrowserUserError("non_stream", "stream ended without finish_reason",
+                                 source="provider")
+        )
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["error"]["class"], "non_stream")
+        self.assertIn("finish_reason", manifest["error"]["message"])
+
+    def test_model_error_classified(self) -> None:
+        manifest, _ = self._run_error(
+            tub.BrowserUserError("model", "decision is not valid JSON", source="provider")
+        )
+        self.assertEqual(manifest["error"]["class"], "model")
+
+    def test_artifacts_written_on_driver_failure(self) -> None:
+        """Падение самого драйвера — артефакты с ошибкой, не тихий skip."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+
+            def boom(url: str) -> dict:
+                raise tub.BrowserUserError("action", "goto failed: net::ERR")
+
+            driver.goto = boom  # type: ignore[method-assign]
+            manifest = tub.run_browser_session(
+                driver, FakeModel([]), out_dir, live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL], max_steps=8,
+            )
+            self.assertFalse(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertEqual(len(steps), 1)
+            self.assertEqual(steps[0]["result"], "error")
+            self.assertIn("goto failed", steps[0]["error"]["message"])
+            # Скриншот best-effort: либо отсутствует (драйвер мёртв), либо живой файл.
+            if steps[0]["screenshot"] is not None:
+                self.assertTrue((out_dir / steps[0]["screenshot"]).exists())
+            self.assertTrue((out_dir / tub.MANIFEST_NAME).exists())
+
+    def test_screenshot_failure_is_step_error(self) -> None:
+        """Скриншот обязателен на каждом шаге: сбой — явная ошибка шага."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            driver.screenshot_fail = True
+            manifest = tub.run_browser_session(
+                driver, FakeModel([]), out_dir, live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL], max_steps=8,
+            )
+            self.assertFalse(manifest["ok"])
+            step = read_trace(out_dir)[0]
+            self.assertEqual(step["result"], "error")
+            self.assertIn("screenshot", step["error"]["message"])
+            self.assertIsNone(step["screenshot"])
+
+
+class DecisionParsingTest(unittest.TestCase):
+    def test_parse_decision_json_with_fence(self) -> None:
+        decision = tub.parse_decision('пrelude ```json\n{"action": "stop"}\n``` tail')
+        self.assertEqual(decision["action"], "stop")
+        self.assertEqual(decision["target"], "")
+
+    def test_parse_decision_empty_is_model_error(self) -> None:
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.parse_decision("   ")
+        self.assertEqual(ctx.exception.error_class, "model")
+
+    def test_parse_decision_broken_json_is_model_error(self) -> None:
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.parse_decision("решение: {action: stop}")
+        self.assertEqual(ctx.exception.error_class, "model")
+
+    def test_parse_decision_missing_target_is_model_error(self) -> None:
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.parse_decision('{"action": "click"}')
+        self.assertEqual(ctx.exception.error_class, "model")
+
+    def test_parse_decision_unknown_action_is_action_error(self) -> None:
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.parse_decision('{"action": "pay", "target": "form"}')
+        self.assertEqual(ctx.exception.error_class, "action")
+        self.assertEqual(ctx.exception.source, "policy")
+
+    def test_parse_decision_bad_scroll_target_is_model_error(self) -> None:
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.parse_decision('{"action": "scroll", "target": "down a lot"}')
+        self.assertEqual(ctx.exception.error_class, "model")
+
+
+class ProviderModelTest(unittest.TestCase):
+    def _model(self, **kw):
+        return tub.NvidiaDecisionModel(
+            "k" * 20, model="nvidia/nemotron-3.5-super-vl-120b-a12b", timeout=5, **kw
+        )
+
+    @staticmethod
+    def _sse(lines):
+        class Resp:
+            def __init__(self, lines):
+                self._lines = lines
+
+            def __iter__(self):
+                return iter(self._lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return Resp(lines)
+
+    def test_stream_with_finish_reason(self) -> None:
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"{\\"action\\":\\"stop\\"}"}}]}\n\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        with mock.patch.object(urllib.request, "urlopen", return_value=self._sse(lines)):
+            raw = self._model().decide({"url": FAIN_URL}, b"")
+        self.assertEqual(tub.parse_decision(raw)["action"], "stop")
+
+    def test_stream_without_finish_reason_is_non_stream(self) -> None:
+        lines = [b'data: {"choices":[{"delta":{"content":"{\\"action\\":\\"sto"}}]}\n\n']
+        with mock.patch.object(urllib.request, "urlopen", return_value=self._sse(lines)):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                self._model().decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+        self.assertIn("without finish_reason", ctx.exception.message)
+
+    def test_malformed_chunk_is_non_stream(self) -> None:
+        lines = [b"data: {broken json}\n\n"]
+        with mock.patch.object(urllib.request, "urlopen", return_value=self._sse(lines)):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                self._model().decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+
+    def test_http_error_is_transport(self) -> None:
+        err = urllib.error.HTTPError(tub.NVIDIA_URL, 502, "bad gateway", None, None)
+        with mock.patch.object(urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                self._model().decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "transport")
+
+    def test_timeout_is_transport(self) -> None:
+        with mock.patch.object(urllib.request, "urlopen", side_effect=TimeoutError("t")):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                self._model().decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "transport")
+
+    def test_non_stream_mode_missing_finish_reason(self) -> None:
+        class Resp:
+            def read(self):
+                return b'{"choices":[{"message":{"content":"{\\"action\\":\\"stop\\"}"}}]}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with mock.patch.object(urllib.request, "urlopen", return_value=Resp()):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                self._model(stream=False).decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+
+    def test_missing_api_key_fail_closed(self) -> None:
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.NvidiaDecisionModel("")
+        self.assertEqual(ctx.exception.error_class, "transport")
+
+
+class RuntimeFailClosedTest(unittest.TestCase):
+    def test_missing_playwright_fail_closed(self) -> None:
+        with mock.patch.object(
+            tub.PlaywrightDriver, "_import_sync_api", side_effect=ImportError("no module")
+        ):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                tub.PlaywrightDriver()
+        self.assertEqual(ctx.exception.error_class, "action")
+        self.assertIn("browser runtime unavailable", ctx.exception.message)
+
+    def test_launch_failure_fail_closed(self) -> None:
+        class BrokenPw:
+            def start(self):
+                raise RuntimeError("no display")
+
+        with mock.patch.object(tub.PlaywrightDriver, "_import_sync_api", return_value=BrokenPw):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                tub.PlaywrightDriver()
+        self.assertEqual(ctx.exception.error_class, "action")
+        self.assertIn("browser launch failed", ctx.exception.message)
+
+    def test_main_rejects_live_url_outside_allowlist(self) -> None:
+        rc = tub.main(["--live-url", OFF_URL, "--out-dir", "/tmp/opencode/tub-never"])
+        self.assertEqual(rc, 2)
+
+
+class RedactionTest(unittest.TestCase):
+    def test_secrets_never_reach_artifacts(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            model = FakeModel(
+                [
+                    {
+                        "action": "stop",
+                        "reason": (
+                            f"using key {SECRET}, token=abc12345678 "
+                            "and Authorization: Bearer zyx987654321wvu"
+                        ),
+                    }
+                ]
+            )
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": SECRET}):
+                manifest = tub.run_browser_session(
+                    driver, model, out_dir, live_url=FAIN_URL,
+                    allowed_prefixes=[FAIN_URL], max_steps=8,
+                )
+            self.assertTrue(manifest["ok"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for artifact in (trace_text, manifest_text):
+                for leak in (
+                    SECRET,
+                    "abc12345678",
+                    "zyx987654321wvu",
+                    "Bearer zyx",
+                ):
+                    self.assertNotIn(leak, artifact)
+            # Значение секрета заменено в trace (там живёт reason модели).
+            self.assertIn("***", trace_text)
+            self.assertNotIn(SECRET, json.dumps(manifest))
+
+    def test_urls_recorded_without_query(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            driver.state["url"] = FAIN_URL + "settings.html?token=supersecret"
+            model = FakeModel([{"action": "stop", "reason": "done"}])
+            manifest = tub.run_browser_session(
+                driver, model, out_dir, live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL], max_steps=8,
+            )
+            self.assertTrue(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertNotIn("supersecret", (out_dir / tub.TRACE_NAME).read_text("utf-8"))
+            self.assertNotIn("?", steps[-1]["observation"]["url"])
+
+
+class ModuleBoundariesTest(unittest.TestCase):
+    def test_module_has_no_github_write_surface(self) -> None:
+        """Модуль — только browser evidence: никаких GitHub-мутаций."""
+        source = (SCRIPTS / "test_user_browser.py").read_text(encoding="utf-8")
+        for forbidden in ("create_issue", "add_sub_issue", "reopen_issue", "dispatch_spec_merge"):
+            self.assertNotIn(forbidden, source)
+
+    def test_allowlist_and_error_classes_are_exact(self) -> None:
+        self.assertEqual(
+            tub.ALLOWED_ACTIONS, ("click", "scroll", "back", "stop", "goto")
+        )
+        self.assertEqual(
+            tub.ERROR_CLASSES, ("transport", "model", "non_stream", "action")
+        )
+
+    def test_default_allowlist_is_fain_pages(self) -> None:
+        self.assertEqual(
+            tub.DEFAULT_ALLOWED_PREFIXES, ("https://free-autonomy-harness.github.io/fain/",)
+        )
+        self.assertTrue(tub.url_allowed(FAIN_URL, tub.DEFAULT_ALLOWED_PREFIXES))
+        self.assertTrue(tub.url_allowed(SETTINGS_URL, tub.DEFAULT_ALLOWED_PREFIXES))
+        self.assertFalse(tub.url_allowed(OFF_URL, tub.DEFAULT_ALLOWED_PREFIXES))
+        # Префикс без слэша не должен матчитить чужой путь /fainX.
+        self.assertFalse(
+            tub.url_allowed(
+                "https://free-autonomy-harness.github.io/fainother/",
+                ["https://free-autonomy-harness.github.io/fain/"],
+            )
+        )
+
+
+class WorkflowIntegrationTest(unittest.TestCase):
+    """Интеграция opt-in: default false, отдельный шаг, артефакты в out/."""
+
+    def setUp(self) -> None:
+        text = (ROOT / ".github" / "workflows" / "test-user.yml").read_text(encoding="utf-8")
+        self.text = text
+        self.doc = yaml.safe_load(text)
+
+    def test_browser_steps_input_defaults_false(self) -> None:
+        triggers = self.doc[True] if True in self.doc else self.doc["on"]
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["browser_steps"]["type"], "boolean")
+        self.assertIs(inputs["browser_steps"]["default"], False)
+
+    def test_probe_step_exists_and_is_opt_in(self) -> None:
+        steps = self.doc["jobs"]["review"]["steps"]
+        probe = [s for s in steps if s.get("name") == "Browser-driven multi-step probe"]
+        self.assertEqual(len(probe), 1)
+        self.assertEqual(probe[0]["if"], "github.event.inputs.browser_steps == 'true'")
+        self.assertIn("scripts/test_user_browser.py", probe[0]["run"])
+        self.assertNotIn("continue-on-error", probe[0])
+
+    def test_review_step_and_artifacts_untouched(self) -> None:
+        # Существующие шаги ревью и upload не изменились семантически.
+        self.assertIn("python scripts/test_user.py", self.text)
+        self.assertIn("out/", self.text)
+        steps = self.doc["jobs"]["review"]["steps"]
+        upload = [s for s in steps if "upload-artifact" in str(s.get("uses", ""))]
+        self.assertEqual(len(upload), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

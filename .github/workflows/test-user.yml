@@ -49,6 +49,11 @@ on:
         required: false
         type: boolean
         default: false
+      browser_steps:
+        description: "Browser-driven multi-step probe (read-only, артефакты в out/)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -128,11 +133,36 @@ jobs:
       - name: Install dependencies
         run: |
           pip install playwright==1.49.1
+          pip install 'PyYAML>=6.0,<7'
           python -m playwright install --with-deps chromium
+
+      # Q2 (service) key selection: declarative fah.config.yml alias has
+      # priority when available; otherwise Python enumerates the secret NAMES
+      # from the allowlist env below (even-numbered NVIDIA_API_KEY_2/4/6…),
+      # stable per issue. Only the key NAME reaches outputs/logs — never
+      # values. Missing secrets arrive as empty strings and are ignored.
+      # Fail-closed: no key → step fails, no Q1 fallback.
+      # NOTE: never dump the whole secrets context into env — doing so was
+      # flagged as potentially malicious (runs 50288582895/50288586106,
+      # 2026-12-18); an explicit allowlist is the supported pattern.
+      - name: Select NVIDIA key (Q2 service queue)
+        id: nvidia-key
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+          DISCRIMINATOR: ${{ github.event.inputs.issue }}
+        run: python scripts/key_slots.py select-queue --queue service --discriminator "$DISCRIMINATOR" --config fah.config.yml
 
       - name: Test user review
         env:
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
           MANAGE_TOKEN: ${{ steps.manage-token.outputs.token }}
@@ -169,6 +199,21 @@ jobs:
             ARGS+=(--dry-run)
           fi
           python scripts/test_user.py "${ARGS[@]}"
+
+      # T39: browser-driven multi-step probe (click/scroll/back/stop) — только
+      # по явному opt-in, read-only, без GitHub-мутаций. Fail-closed: ошибка
+      # шага/модели/провайдера роняет job с машинным классом в артефактах,
+      # не превращаясь в тихий skip. Артефакты (trace/manifest/скриншоты)
+      # попадают в тот же upload out/ ниже.
+      - name: Browser-driven multi-step probe
+        if: github.event.inputs.browser_steps == 'true'
+        env:
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          LIVE_URL: ${{ github.event.inputs.live_url }}
+        run: |
+          python scripts/test_user_browser.py \
+            --live-url "$LIVE_URL" \
+            --out-dir out
 
       - name: Upload review artifacts
         if: always()

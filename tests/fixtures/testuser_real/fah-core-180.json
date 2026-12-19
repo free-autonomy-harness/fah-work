@@ -1,0 +1,20 @@
+{
+  "number": 180,
+  "title": "[console] Добавить кнопку «Создать репозиторий» на карточку ишью",
+  "body": "Задача от тестирующего юзера (автономное ревью проекта).\n\nРодитель: free-autonomy-harness/harness-core#48\n\n## Что сделать\n\nРеализовать кнопку с выбором target и полем ввода названия репо, интеграцию с core/repo-new, отображение нового репо в консоли. Проверить: нажатие → создание репо → появление в списке.\n\n## Done when\n\n- [ ] Реализовать кнопку с выбором target и полем ввода названия репо, интеграцию с core/repo-new, отображение нового репо в консоли. Проверить: нажатие → создание репо → появление в списке.\n\n## Мета\n\n- Приоритет: high\n- Источник: скриншот-ревью живого проекта\n\n<!-- harness-summary v1 -->\n## Harness: текущее состояние\n- Продолжение: **2**\n- Завершено: **да ✅**\n- Сабагентов за итерацию: **3**\n- Следующий шаг: External verifier / оператор: живой прогон на проде после merge+deploy (issue → triage → manage/repo-new против реального harness-core, появление карточки в списке, затем mode=delete cleanup и запись в дневник #15). Локальный e2e требует PLAYWRIGHT_CHROMIUM_EXECUTABLE=/opt/hermes/tools/chromium-1248\n- План: Кнопка на карточке issue открывает форму с target и именем репозитория | Завершение repo-new перезагружает dashboard и показывает новый target | Playwright проверяет создание репозитория и его появление в списке | Unit-тесты, typecheck, coverage, build и e2e проходят | README описывает сценарий и внешнюю живую проверку\n<!-- /harness-summary -->\n",
+  "state": "closed",
+  "state_reason": "completed",
+  "labels": [
+    {
+      "name": "harness:done"
+    },
+    {
+      "name": "harness:backlog"
+    },
+    {
+      "name": "target:console"
+    }
+  ],
+  "created_at": "2026-12-12T21:16:01Z",
+  "html_url": "https://github.com/free-autonomy-harness/fah-core/issues/180"
+}

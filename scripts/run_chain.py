@@ -134,6 +134,30 @@ class ChainError(RuntimeError):
     pass
 
 
+# A/B seed-пин: одна переменная на прогон. Значение читается из окружения
+# (agent.yml передаёт vars.HERMES_SEED) и одинаково для всех маршрутов и
+# попыток, поэтому обе ноги A/B, запущенные с одной переменной, получают
+# один seed. Пусто = без пина (прежнее поведение), мусор = явная ошибка.
+SEED_ENV = "HERMES_SEED"
+
+
+def seed_pin() -> int | None:
+    """Seed-пин прогона или None, если HERMES_SEED не задан.
+
+    Диапазон не сужаем сверх формата int (0 и отрицательные валидны) —
+    так же трактует seed потребитель в ab_batch/ab_quality. При некорректном
+    значении не подставляем молча дефолт: обе ноги A/B должны упасть явно,
+    а не разойтись по разным seed.
+    """
+    raw = os.environ.get(SEED_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ChainError(f"{SEED_ENV} must be an integer, got {raw!r}") from exc
+
+
 def hermes_base_url() -> str:
     """HERMES_BASE_URL → нормализованный base URL OpenAI-compatible API ('' если не задан).
 
@@ -213,7 +237,12 @@ def route_environment(route: dict[str, Any]) -> dict[str, str]:
     return {key_env: key}
 
 
-def preflight_route(route: dict[str, Any], *, timeout: int = PREFLIGHT_TIMEOUT_SECONDS) -> dict[str, Any]:
+def preflight_route(
+    route: dict[str, Any],
+    *,
+    timeout: int = PREFLIGHT_TIMEOUT_SECONDS,
+    seed: int | None = None,
+) -> dict[str, Any]:
     """Короткий NVIDIA вызов с жёстким внешним лимитом.
 
     Процесс-обёртка нужен, потому что socket timeout в urllib ограничивает
@@ -229,6 +258,10 @@ def preflight_route(route: dict[str, Any], *, timeout: int = PREFLIGHT_TIMEOUT_S
         "stream": False,
         **route.get("preflight_params", {}),
     }
+    if seed is not None:
+        # Пин прогона важнее per-route значения: у обеих ног A/B должен быть
+        # один сэмплинг, а не разные seed маршрутов цепочки.
+        payload["seed"] = seed
 
     def result(exit_code: int | None, error: str | None) -> dict[str, Any]:
         return {
@@ -936,6 +969,7 @@ def run_route(
     reset: bool = True,
     deadline: float | None = None,
     route_id: str = "",
+    seed: int | None = None,
 ) -> dict[str, Any]:
     # Per-route deadline включает обязательных сабагентов и основной вызов.
     timeout = int(route.get("timeout_seconds") or timeout)
@@ -962,6 +996,12 @@ def run_route(
     env_values["HARNESS_ROUTE_MODEL"] = str(route["model"])
     if deadline is not None:
         env_values["HARNESS_ROUTE_DEADLINE"] = str(time.time() + timeout)
+    if seed is not None:
+        # Пин уходит и внутрь контейнера (агент/субагенты видят одно значение),
+        # но секретом не считается: короткое число в redact-списке вырезало бы
+        # случайные совпадения из логов и транскриптов.
+        env_values[SEED_ENV] = str(seed)
+    secrets = [value for name, value in env_values.items() if name != SEED_ENV]
     env_file.write_text("".join(f"{k}={v}\n" for k, v in env_values.items()), encoding="utf-8")
     env_file.chmod(0o600)
     container_name = f"harness-{uuid.uuid4().hex[:12]}"
@@ -989,15 +1029,19 @@ def run_route(
         activity_state=activity_state,
     )
     try:
-        secrets = list(env_values.values())
         proc = None
         events: list[dict[str, Any]] = []
         summary = ""
         transcript_error = ""
-        # Маршруты с base_url идут сразу в legacy `-z`: endpoint уже лежит в
-        # env (OPENAI_BASE_URL/HERMES_BASE_URL), а usage в transcript-режиме
-        # пока не пишется (у chat нет --usage-file).
-        use_transcript = transcript_supported(image, out_dir) and not base_url
+        # base_url-маршруты (FreeLLMAPI) идут в transcript-режиме, как и
+        # nvidia: `chat --oneshot -q --format stream-json --base-url <url>`
+        # (без --usage-file — его отверг разбор аргументов, run 49807901391).
+        # Прежний принудительный `-z` (3ba5c2e) терял ход внутри образа:
+        # live-прогон 50130733027 — main-turn завершился до первого вызова
+        # модели с outcome "unknown" ("restarted mid-turn"), exit 2. Тот же
+        # образ в transcript-режиме работает (успешные nvidia-прогоны).
+        # `-z` остаётся только fallback'ом, если образ не отдал stream-json.
+        use_transcript = transcript_supported(image, out_dir)
         for attempt_mode in ("transcript", "legacy"):
             if attempt_mode == "transcript" and not use_transcript:
                 continue
@@ -1097,7 +1141,7 @@ def run_route(
             stdout=out,
             stderr=f"timeout after {timeout}s\n{err}",
             events=events,
-            secrets=list(env_values.values()),
+            secrets=secrets,
         )
         return {
             **route_activity_snapshot(),
@@ -1468,6 +1512,12 @@ def _main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # A/B seed-пин: один раз на прогон, до любых вызовов моделей. Мусор в
+    # HERMES_SEED не должен молча превратиться в другой seed у одной из ног.
+    seed = seed_pin()
+    if seed is not None:
+        log(f"seed pin {seed} ({SEED_ENV})")
+
     # P5.1: выбор ключа по issue % N — до первого обращения к NVIDIA_API_KEY.
     # Дальше весь прогон (preflight, контейнеры, сабагенты) видит только
     # выбранный ключ; метка слота пишется в meta.json для наблюдаемости.
@@ -1521,6 +1571,10 @@ def _main(argv: list[str] | None = None) -> int:
     # чтобы baseline-артефакты (и их потребители) оставались как раньше.
     if complexity_level:
         meta["complexity_level"] = complexity_level
+    # Seed-пин читает ab_batch/ab_report из meta; без HERMES_SEED поля нет,
+    # и старые артефакты/потребители остаются как раньше.
+    if seed is not None:
+        meta["seed"] = seed
 
     disabled = {name.strip() for name in args.disabled_routes.split(",") if name.strip() not in ("", "none")}
     available_routes = [r for r in chain if r["name"] not in disabled]
@@ -1550,7 +1604,7 @@ def _main(argv: list[str] | None = None) -> int:
                 break
         log(f"try {route['name']} ({route['provider']}/{route['model']})")
         try:
-            preflight = preflight_route(route)
+            preflight = preflight_route(route, seed=seed)
         except ChainError as exc:
             preflight = {"exit": None, "error": str(exc)}
         attempts.append(
@@ -1636,6 +1690,7 @@ def _main(argv: list[str] | None = None) -> int:
                 reset=reset,
                 deadline=deadline - HANDOFF_RESERVE_SECONDS,
                 route_id=route_id,
+                seed=seed,
             )
         except ChainError as exc:
             attempt = {
