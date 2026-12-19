@@ -655,6 +655,30 @@ class ChainTest(unittest.TestCase):
             self.assertNotIn("supersecret1", tail)
             self.assertIn("***", tail)
 
+    def test_hermes_worker_log_tail_skips_non_regular_file(self) -> None:
+        """F1: FIFO под именем managed-worker.log не открывается (tail пуст)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            os.mkfifo(logs / "managed-worker.log")
+            self.assertEqual(run_chain.hermes_worker_log_tail(out_dir), "")
+
+    def test_hermes_worker_log_tail_redacts_before_truncation(self) -> None:
+        """Defense in depth: секрет на границе обрезки не утекает частично."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            secret = "supersecret1"
+            (logs / "managed-worker.log").write_text(
+                "x" * 10 + secret + "y" * 10, encoding="utf-8"
+            )
+            # chars=20: без redact ДО обрезки в хвост попал бы суффикс секрета.
+            tail = run_chain.hermes_worker_log_tail(out_dir, chars=20, secrets=[secret])
+            self.assertNotIn("ersecret1", tail)
+            self.assertIn("***", tail)
+
     def test_run_route_timeout_redacts_hermes_logs(self) -> None:
         """F2: путь таймаута тоже прогоняет собранные логи Hermes через redact."""
         with tempfile.TemporaryDirectory() as tmp:

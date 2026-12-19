@@ -95,6 +95,8 @@ HANDOFF_RESERVE_SECONDS = 60
 SUBAGENT_RESULT_CHARS = 8000
 # Транскрипт маршрута не должен раздувать артефакт: 2 МБ с запасом.
 TRANSCRIPT_MAX_CHARS = 2_000_000
+# hermes-logs читаются с диска ограниченно: хвост worker-лога не грузим целиком.
+HERMES_LOG_READ_CAP = 1_000_000
 
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
@@ -886,23 +888,28 @@ def hermes_worker_log_tail(
     """Хвост managed-worker.log (traceback падения worker'а) для meta.json.
 
     Defense in depth: читаем только регулярный файл внутри hermes-logs
-    (симлинки и пути за пределами каталога молча игнорируются), а при
-    переданных secrets вырезаем их из хвоста сами — на случай, если
-    redact_hermes_home_logs ещё не успел отработать (напр., путь таймаута).
+    (симлинки, FIFO и прочие не-регулярные файлы, пути за пределами каталога
+    молча игнорируются), а при переданных secrets вырезаем их из ПОЛНОГО
+    прочитанного текста до обрезки хвоста — иначе секрет на границе обрезки
+    утёк бы частично. Сам файл читаем через seek: не больше последних
+    HERMES_LOG_READ_CAP байт, без загрузки всего лога в память.
     """
     logs_dir = out_dir / "hermes-logs"
     path = logs_dir / "managed-worker.log"
-    if path.is_symlink():
+    if path.is_symlink() or not path.is_file():
         return ""
     try:
         if not path.resolve().is_relative_to(logs_dir.resolve()):
             return ""
-        tail = path.read_text(encoding="utf-8", errors="replace")[-chars:]
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max(chars * 4, HERMES_LOG_READ_CAP)))
+            raw = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
-    if secrets:
-        return redact(tail, extra_secrets=list(secrets))
-    return tail
+    text = redact(raw, extra_secrets=list(secrets)) if secrets else raw
+    return text[-chars:]
 
 
 def docker_command(
