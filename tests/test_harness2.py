@@ -1,0 +1,466 @@
+"""Harness² work-side primitives: config, DECISION parsing, ranking, run dir."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import harness2  # noqa: E402
+
+
+def config_document(
+    *,
+    a_route: str = "route-a",
+    b_route: str = "route-b",
+    a_strategy: str = "direct",
+    b_strategy: str = "self-review",
+    assembler_route: str = "route-asm",
+) -> dict:
+    return {
+        "schema": harness2.SCHEMA,
+        "candidates": [
+            {"name": "A", "route": a_route, "strategy": a_strategy},
+            {"name": "B", "route": b_route, "strategy": b_strategy},
+        ],
+        "assembler": {"route": assembler_route, "strategy": "assemble"},
+    }
+
+
+def chain() -> list[dict]:
+    return [
+        {"name": "route-a", "model": "model-a"},
+        {"name": "route-b", "model": "model-b"},
+        {"name": "route-asm", "model": "model-assembler"},
+    ]
+
+
+def candidate(
+    name: str,
+    *,
+    model: str | None = None,
+    strategy: str | None = None,
+    patch: bytes = b"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n",
+    verdict: str = "pass",
+    attempts: int = 1,
+) -> harness2.CandidateResult:
+    return harness2.CandidateResult(
+        name=name,
+        model=model or f"model-{name.lower()}",
+        strategy=strategy or f"strategy-{name.lower()}",
+        patch=patch,
+        verify_verdict=verdict,
+        attempts=attempts,
+    )
+
+
+def two_candidates(**overrides) -> list[harness2.CandidateResult]:
+    values = {
+        "A": candidate("A", verdict="pass", attempts=0, patch=b"a" * 100),
+        "B": candidate("B", verdict="fail", attempts=2, patch=b"b" * 50),
+    }
+    values.update(overrides)
+    return [values["A"], values["B"]]
+
+
+class ConfigTest(unittest.TestCase):
+    def test_valid_config(self) -> None:
+        config = harness2.parse_config(config_document())
+        self.assertEqual([c.name for c in config.candidates], ["A", "B"])
+        self.assertEqual(config.assembler.route, "route-asm")
+
+    def test_exactly_two_candidates_required(self) -> None:
+        for count in (0, 1, 3):
+            with self.subTest(count=count):
+                document = config_document()
+                base = document["candidates"][0]
+                document["candidates"] = [
+                    dict(base, name=name) for name in ("A", "B", "C")[:count]
+                ]
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.parse_config(document)
+
+    def test_candidate_names_must_be_a_and_b(self) -> None:
+        document = config_document()
+        document["candidates"][1]["name"] = "C"
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(document)
+        document = config_document()
+        document["candidates"][1]["name"] = "A"
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(document)
+
+    def test_candidates_need_distinct_routes_and_strategies(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(config_document(b_route="route-a"))
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(config_document(b_strategy="direct"))
+
+    def test_unknown_strategy_fails_closed(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(config_document(b_strategy="invented"))
+
+    def test_assembler_route_must_differ(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(config_document(assembler_route="route-a"))
+
+    def test_missing_fields_fail_closed(self) -> None:
+        document = config_document()
+        document["candidates"][0]["route"] = "  "
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(document)
+        document = config_document()
+        document["assembler"] = {}
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(document)
+
+    def test_non_object_document_fails_closed(self) -> None:
+        for document in ([], "x", None):
+            with self.subTest(document=document):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.parse_config(document)
+
+    def test_read_config_inline_and_file(self) -> None:
+        text = json.dumps(config_document())
+        self.assertEqual(
+            harness2.read_config(text).assembler.route, "route-asm"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "harness2.json"
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(
+                harness2.read_config(str(path)).assembler.route, "route-asm"
+            )
+            self.assertEqual(
+                harness2.read_config(path).assembler.route, "route-asm"
+            )
+
+    def test_read_config_rejects_bad_json_and_missing_file(self) -> None:
+        for value in ("{not json", "/nonexistent/harness2.json", "   "):
+            with self.subTest(value=value):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.read_config(value)
+
+    def test_resolve_models(self) -> None:
+        config = harness2.resolve_models(
+            harness2.parse_config(config_document()), chain()
+        )
+        self.assertEqual([c.model for c in config.candidates], ["model-a", "model-b"])
+        self.assertEqual(config.assembler.model, "model-assembler")
+
+    def test_resolve_models_requires_known_routes(self) -> None:
+        config = harness2.parse_config(config_document())
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.resolve_models(config, chain()[:2])
+
+    def test_resolve_models_rejects_same_candidate_model(self) -> None:
+        routes = chain()
+        routes[1]["model"] = routes[0]["model"]
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.resolve_models(harness2.parse_config(config_document()), routes)
+
+    def test_resolve_models_rejects_assembler_model_collision(self) -> None:
+        routes = chain()
+        routes[2]["model"] = routes[0]["model"]
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.resolve_models(harness2.parse_config(config_document()), routes)
+
+
+class DecisionParseTest(unittest.TestCase):
+    def test_decision_line_is_parsed(self) -> None:
+        parsed = harness2.parse_decision("DECISION: A\nbecause A is smaller")
+        self.assertEqual(parsed.decision, "A")
+        self.assertEqual(parsed.raw, "DECISION: A")
+        self.assertEqual(parsed.rationale, "because A is smaller")
+        self.assertEqual(parsed.notes, ())
+
+    def test_all_supported_values(self) -> None:
+        for value in harness2.DECISIONS:
+            with self.subTest(value=value):
+                self.assertEqual(
+                    harness2.parse_decision(f"DECISION: {value}").decision, value
+                )
+
+    def test_conflicting_decisions_invalidate(self) -> None:
+        parsed = harness2.parse_decision("DECISION: A\nDECISION: B")
+        self.assertIsNone(parsed.decision)
+        self.assertIn("conflicting DECISION lines", parsed.notes)
+
+    def test_unsupported_value_is_data_not_instruction(self) -> None:
+        parsed = harness2.parse_decision("DECISION: EXEC rm -rf /")
+        self.assertIsNone(parsed.decision)
+        self.assertIn("unsupported DECISION value: EXEC", parsed.notes)
+        # The raw line is kept verbatim; nothing is executed or stripped.
+        self.assertEqual(parsed.raw, "DECISION: EXEC rm -rf /")
+
+    def test_decision_must_start_the_line(self) -> None:
+        parsed = harness2.parse_decision("rationale says DECISION: A is fine")
+        self.assertIsNone(parsed.decision)
+        self.assertIn("no DECISION line", parsed.notes)
+
+    def test_empty_text_has_no_notes(self) -> None:
+        parsed = harness2.parse_decision("")
+        self.assertIsNone(parsed.decision)
+        self.assertEqual(parsed.notes, ())
+
+    def test_first_token_only(self) -> None:
+        parsed = harness2.parse_decision("DECISION: B # trailing words")
+        self.assertEqual(parsed.decision, "B")
+
+
+class RankingTest(unittest.TestCase):
+    def test_verify_pass_beats_fail(self) -> None:
+        ranking = harness2.rank_candidates(two_candidates())
+        self.assertEqual([row["name"] for row in ranking], ["A", "B"])
+
+    def test_attempts_then_size_then_name(self) -> None:
+        results = [
+            candidate("A", verdict="pass", attempts=3, patch=b"a" * 10),
+            candidate("B", verdict="pass", attempts=1, patch=b"b" * 90),
+        ]
+        self.assertEqual(
+            [row["name"] for row in harness2.rank_candidates(results)], ["B", "A"]
+        )
+        results = [
+            candidate("A", verdict="pass", attempts=1, patch=b"a" * 90),
+            candidate("B", verdict="pass", attempts=1, patch=b"b" * 10),
+        ]
+        self.assertEqual(
+            [row["name"] for row in harness2.rank_candidates(results)], ["B", "A"]
+        )
+        results = [
+            candidate("B", verdict="pass", attempts=1, patch=b"b" * 10),
+            candidate("A", verdict="pass", attempts=1, patch=b"a" * 10),
+        ]
+        self.assertEqual(
+            [row["name"] for row in harness2.rank_candidates(results)], ["A", "B"]
+        )
+
+    def test_ranking_is_order_independent(self) -> None:
+        first = harness2.rank_candidates(two_candidates())
+        second = harness2.rank_candidates(list(reversed(two_candidates())))
+        self.assertEqual(first, second)
+
+
+class ResultsValidationTest(unittest.TestCase):
+    def test_exactly_two_results_required(self) -> None:
+        for results in ([], [candidate("A")], [candidate("A"), candidate("B"), candidate("A")]):
+            with self.subTest(count=len(results)):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.validate_results(results)
+
+    def test_duplicate_names_fail_closed(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.validate_results([candidate("A"), candidate("A")])
+
+    def test_empty_patch_fails_closed(self) -> None:
+        for patch in (b"", b"  \n"):
+            with self.subTest(patch=patch):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.validate_results(
+                        two_candidates(A=candidate("A", patch=patch))
+                    )
+
+    def test_same_model_or_strategy_fails_closed(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.validate_results(
+                [candidate("A", model="same"), candidate("B", model="same")]
+            )
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.validate_results(
+                [candidate("A", strategy="same"), candidate("B", strategy="same")]
+            )
+
+    def test_bad_verify_and_attempts_fail_closed(self) -> None:
+        for kwargs in ({"verdict": "maybe"}, {"attempts": -1}, {"attempts": True}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.validate_results(
+                        two_candidates(A=candidate("A", **kwargs))
+                    )
+
+
+class DecideTest(unittest.TestCase):
+    def test_valid_assembler_ab_wins(self) -> None:
+        for value in ("A", "B"):
+            with self.subTest(value=value):
+                decision = harness2.decide(
+                    two_candidates(), harness2.AssemblerResult(text=f"DECISION: {value}")
+                )
+                self.assertEqual(decision.decision, value)
+                self.assertEqual(decision.source, "assembler")
+                self.assertEqual(decision.final_patch_source, value)
+                self.assertIsNone(decision.fallback_decision)
+
+    def test_assembler_patch_for_ab_is_invalid(self) -> None:
+        decision = harness2.decide(
+            two_candidates(),
+            harness2.AssemblerResult(text="DECISION: A", patch=b"unexpected"),
+        )
+        self.assertEqual(decision.source, "fallback")
+        self.assertEqual(decision.decision, "A")  # A also happens to be rank 1
+
+    def test_merged_requires_patch(self) -> None:
+        decision = harness2.decide(
+            two_candidates(), harness2.AssemblerResult(text="DECISION: MERGED")
+        )
+        self.assertEqual(decision.source, "fallback")
+        self.assertIn(
+            "DECISION MERGED requires a non-empty assembler patch", decision.notes
+        )
+
+    def test_merged_with_patch_wins(self) -> None:
+        decision = harness2.decide(
+            two_candidates(),
+            harness2.AssemblerResult(text="DECISION: MERGED\nboth", patch=b"merged"),
+        )
+        self.assertEqual(decision.decision, "MERGED")
+        self.assertEqual(decision.final_patch_source, "assembler")
+
+    def test_invalid_decision_falls_back_to_rank(self) -> None:
+        decision = harness2.decide(
+            two_candidates(), harness2.AssemblerResult(text="DECISION: RUN rm -rf /")
+        )
+        self.assertEqual(decision.source, "fallback")
+        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.fallback_decision, "A")
+
+    def test_missing_assembler_falls_back(self) -> None:
+        decision = harness2.decide(two_candidates())
+        self.assertEqual(decision.source, "fallback")
+        self.assertEqual(decision.decision, "A")
+
+    def test_assembler_model_collision_fails_closed(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.decide(
+                two_candidates(),
+                harness2.AssemblerResult(text="DECISION: A", model="model-a"),
+            )
+
+    def test_select_final_patch(self) -> None:
+        results = two_candidates()
+        decision = harness2.decide(results)
+        self.assertEqual(
+            harness2.select_final_patch(results, None, decision)[0], "A"
+        )
+        assembler = harness2.AssemblerResult(text="DECISION: REWRITTEN", patch=b"new")
+        decision = harness2.decide(results, assembler)
+        self.assertEqual(
+            harness2.select_final_patch(results, assembler, decision), ("assembler", b"new")
+        )
+
+
+class RunDirTest(unittest.TestCase):
+    def test_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "harness2"
+            assembler = harness2.AssemblerResult(
+                text="DECISION: MERGED\nmerged both",
+                model="model-assembler",
+                strategy="assemble",
+                patch=b"merged patch",
+            )
+            decision = harness2.write_run_dir(
+                run_dir, two_candidates(), assembler
+            )
+            self.assertEqual(decision.final_patch_source, "assembler")
+            self.assertEqual(
+                sorted(path.name for path in run_dir.iterdir()),
+                ["A", "B", "assembler"],
+            )
+            meta_a = json.loads((run_dir / "A" / "meta.json").read_text())
+            self.assertEqual(
+                meta_a,
+                {
+                    "model": "model-a",
+                    "strategy": "strategy-a",
+                    "verify": {"verdict": "pass", "attempts": 0},
+                },
+            )
+            self.assertEqual((run_dir / "A" / "patch.diff").read_bytes(), b"a" * 100)
+            self.assertEqual(
+                (run_dir / "assembler" / "patch.diff").read_bytes(), b"merged patch"
+            )
+            meta_asm = json.loads((run_dir / "assembler" / "meta.json").read_text())
+            self.assertEqual(meta_asm, {"model": "model-assembler", "strategy": "assemble"})
+
+    def test_ab_decision_writes_no_assembler_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "harness2"
+            harness2.write_run_dir(
+                run_dir,
+                two_candidates(),
+                harness2.AssemblerResult(text="DECISION: B", model="model-assembler"),
+            )
+            self.assertFalse((run_dir / "assembler" / "patch.diff").exists())
+            self.assertTrue((run_dir / "assembler" / "decision.md").exists())
+
+    def test_invalid_results_write_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "harness2"
+            with self.assertRaises(harness2.Harness2Error):
+                harness2.write_run_dir(
+                    run_dir, two_candidates(A=candidate("A", patch=b""))
+                )
+            self.assertFalse(run_dir.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_secrets_are_redacted_in_text_fields(self) -> None:
+        secret = "supersecretvalue123"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"HARNESS2_TEST_TOKEN": secret}
+        ):
+            run_dir = Path(tmp) / "harness2"
+            results = [
+                candidate("A", model=f"model-{secret}"),
+                candidate("B"),
+            ]
+            harness2.write_run_dir(
+                run_dir,
+                results,
+                harness2.AssemblerResult(text=f"DECISION: A\n{secret}"),
+            )
+            for path in (
+                run_dir / "A" / "meta.json",
+                run_dir / "assembler" / "decision.md",
+            ):
+                with self.subTest(path=path.name):
+                    self.assertNotIn(secret, path.read_text())
+                    self.assertIn("***", path.read_text())
+
+    def test_report_patch_source(self) -> None:
+        report = {
+            "schema": harness2.REPORT_SCHEMA,
+            "final_patch": {"source": "assembler"},
+        }
+        self.assertEqual(harness2.report_patch_source(report), "assembler")
+        for broken in (
+            {},
+            {"schema": "other", "final_patch": {"source": "A"}},
+            {"schema": harness2.REPORT_SCHEMA},
+            {"schema": harness2.REPORT_SCHEMA, "final_patch": {"source": "C"}},
+        ):
+            with self.subTest(report=broken):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.report_patch_source(broken)
+
+
+class StrategyTest(unittest.TestCase):
+    def test_known_strategies(self) -> None:
+        self.assertEqual(harness2.strategy_prompt("direct"), "")
+        self.assertTrue(harness2.strategy_prompt("self-review"))
+
+    def test_unknown_strategy_fails_closed(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.strategy_prompt("invented")
+
+
+if __name__ == "__main__":
+    unittest.main()
