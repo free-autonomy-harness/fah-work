@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -410,7 +411,9 @@ def decide(
     """Effective decision: a valid assembler verdict, else deterministic rank.
 
     An assembler patch is only accepted for MERGED/REWRITTEN; for A|B it must
-    be absent/empty. Any malformed output falls back, it never raises.
+    be absent/empty. Malformed assembler output falls back to the ranking;
+    invalid assembler provenance (a model collision) still fails closed with
+    ``Harness2Error``.
     """
     ordered = validate_results(results)
     ranking = rank_candidates(ordered)
@@ -478,6 +481,20 @@ def select_final_patch(
     return source, by_name[source].patch
 
 
+def exit_status(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> int:
+    """Process exit code for calling ``func``: 2 on invalid Harness² input.
+
+    The ``run_chain.py`` wiring calls ``sys.exit(exit_status(...))``; keeping
+    the mapping here makes the fail-closed code testable without spawning a
+    process. Unexpected exceptions are not swallowed.
+    """
+    try:
+        func(*args, **kwargs)
+    except Harness2Error as exc:
+        return exc.exit_code
+    return 0
+
+
 # --------------------------------------------------------------------------- run dir
 def write_run_dir(
     run_dir: Path,
@@ -530,7 +547,12 @@ def write_run_dir(
                 (assembler_dir / DECISION_FILE).write_text(
                     redact(assembler.text), encoding="utf-8"
                 )
-            if decision.final_patch_source == "assembler":
+            # Persist the assembler patch whenever one was produced, even if
+            # the decision was rejected. candidate_report re-applies the same
+            # rules to this directory, so dropping a rejected patch here would
+            # make it accept e.g. "DECISION: A" + patch while decide() falls
+            # back to the ranking.
+            if assembler.patch.strip():
                 (assembler_dir / PATCH_FILE).write_bytes(bytes(assembler.patch))
         if run_dir.exists():
             shutil.rmtree(run_dir)

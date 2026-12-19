@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -70,6 +71,56 @@ def two_candidates(**overrides) -> list[harness2.CandidateResult]:
     return [values["A"], values["B"]]
 
 
+DECISION_RE = re.compile(r"^[ \t]*DECISION[ \t]*:[ \t]*(\S+)")
+
+
+def report_view(run_dir: Path) -> tuple[str, str]:
+    """Mirror fah-shell candidate_report decision rules for a written run dir.
+
+    candidate_report.py lives in another repository, so this keeps a local
+    copy of its documented rules and asserts both sides read the same
+    directory the same way.
+    """
+    candidates = []
+    for name in ("A", "B"):
+        meta = json.loads((run_dir / name / "meta.json").read_text(encoding="utf-8"))
+        candidates.append(
+            (
+                name,
+                meta["verify"]["verdict"],
+                meta["verify"]["attempts"],
+                len((run_dir / name / "patch.diff").read_bytes()),
+            )
+        )
+    ranking = sorted(
+        candidates,
+        key=lambda item: (0 if item[1] == "pass" else 1, item[2], item[3], item[0]),
+    )
+    fallback = ranking[0][0]
+
+    assembler_dir = run_dir / "assembler"
+    decision_path = assembler_dir / "decision.md"
+    patch_path = assembler_dir / "patch.diff"
+    if not decision_path.is_file() and not patch_path.is_file():
+        return fallback, fallback
+    text = decision_path.read_text(encoding="utf-8") if decision_path.is_file() else ""
+    tokens = {
+        match.group(1)
+        for line in text.splitlines()
+        if (match := DECISION_RE.match(line))
+    }
+    decision = next(iter(tokens)) if len(tokens) == 1 else None
+    if decision is not None and decision not in harness2.DECISIONS:
+        decision = None
+    patch_exists = patch_path.is_file()
+    patch_empty = not patch_exists or not patch_path.read_bytes().strip()
+    if decision in ("A", "B") and patch_empty:
+        return decision, decision
+    if decision in ("MERGED", "REWRITTEN") and not patch_empty:
+        return decision, "assembler"
+    return fallback, fallback
+
+
 class ConfigTest(unittest.TestCase):
     def test_valid_config(self) -> None:
         config = harness2.parse_config(config_document())
@@ -126,6 +177,18 @@ class ConfigTest(unittest.TestCase):
             with self.subTest(document=document):
                 with self.assertRaises(harness2.Harness2Error):
                     harness2.parse_config(document)
+
+    def test_wrong_schema_fails_closed(self) -> None:
+        document = config_document()
+        document["schema"] = "harness2-work/v0"
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(document)
+
+    def test_candidates_must_be_a_list(self) -> None:
+        document = config_document()
+        document["candidates"] = 5
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.parse_config(document)
 
     def test_read_config_inline_and_file(self) -> None:
         text = json.dumps(config_document())
@@ -286,6 +349,53 @@ class ResultsValidationTest(unittest.TestCase):
                         two_candidates(A=candidate("A", **kwargs))
                     )
 
+    def test_empty_model_or_strategy_fails_closed(self) -> None:
+        for kwargs in ({"model": "  "}, {"strategy": "  "}):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.validate_results(
+                        two_candidates(A=candidate("A", **kwargs))
+                    )
+
+
+class ExitStatusTest(unittest.TestCase):
+    def test_exit_2_for_invalid_inputs(self) -> None:
+        for count in (0, 1, 3):
+            document = config_document()
+            base = document["candidates"][0]
+            document["candidates"] = [
+                dict(base, name=name) for name in ("A", "B", "C")[:count]
+            ]
+            with self.subTest(case="candidates", count=count):
+                self.assertEqual(
+                    harness2.exit_status(harness2.parse_config, document), 2
+                )
+        for results in (
+            [candidate("A", model="same"), candidate("B", model="same")],
+            [candidate("A", strategy="same"), candidate("B", strategy="same")],
+            two_candidates(A=candidate("A", patch=b"")),
+        ):
+            with self.subTest(results=results):
+                self.assertEqual(
+                    harness2.exit_status(harness2.validate_results, results), 2
+                )
+        routes = chain()
+        routes[1]["model"] = routes[0]["model"]
+        self.assertEqual(
+            harness2.exit_status(
+                harness2.resolve_models,
+                harness2.parse_config(config_document()),
+                routes,
+            ),
+            2,
+        )
+
+    def test_exit_0_for_valid_input(self) -> None:
+        self.assertEqual(
+            harness2.exit_status(harness2.parse_config, config_document()), 0
+        )
+        self.assertEqual(harness2.Harness2Error("boom").exit_code, 2)
+
 
 class DecideTest(unittest.TestCase):
     def test_valid_assembler_ab_wins(self) -> None:
@@ -401,6 +511,55 @@ class RunDirTest(unittest.TestCase):
             )
             self.assertFalse((run_dir / "assembler" / "patch.diff").exists())
             self.assertTrue((run_dir / "assembler" / "decision.md").exists())
+
+    def test_run_dir_semantics_match_candidate_report(self) -> None:
+        assembler_cases = [
+            None,
+            harness2.AssemblerResult(text="DECISION: A"),
+            harness2.AssemblerResult(text="DECISION: B"),
+            harness2.AssemblerResult(text="DECISION: MERGED", patch=b"merged"),
+            harness2.AssemblerResult(text="DECISION: MERGED"),
+            harness2.AssemblerResult(text="DECISION: REWRITTEN", patch=b"rewritten"),
+            harness2.AssemblerResult(text="DECISION: A", patch=b"unexpected"),
+            harness2.AssemblerResult(text="DECISION: B", patch=b"unexpected"),
+            harness2.AssemblerResult(text="DECISION: RUN rm -rf /"),
+            harness2.AssemblerResult(text="DECISION: A\nDECISION: B"),
+            harness2.AssemblerResult(text="", patch=b"orphan"),
+            harness2.AssemblerResult(text="rationale says DECISION: A"),
+        ]
+        # B wins the ranking, so a wrongly accepted A|B declaration diverges.
+        results = [
+            candidate("A", verdict="fail", attempts=8, patch=b"a" * 100),
+            candidate("B", verdict="pass", attempts=2, patch=b"b" * 50),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, assembler in enumerate(assembler_cases):
+                with self.subTest(case=index, assembler=assembler):
+                    run_dir = Path(tmp) / f"case-{index}"
+                    decision = harness2.write_run_dir(run_dir, results, assembler)
+                    self.assertEqual(
+                        (decision.decision, decision.final_patch_source),
+                        report_view(run_dir),
+                    )
+
+    def test_rejected_ab_decision_keeps_assembler_patch(self) -> None:
+        results = [
+            candidate("A", verdict="fail", attempts=8, patch=b"a" * 100),
+            candidate("B", verdict="pass", attempts=2, patch=b"b" * 50),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "harness2"
+            decision = harness2.write_run_dir(
+                run_dir,
+                results,
+                harness2.AssemblerResult(text="DECISION: A", patch=b"unexpected"),
+            )
+            self.assertEqual(decision.source, "fallback")
+            self.assertEqual(decision.decision, "B")
+            self.assertEqual(
+                (run_dir / "assembler" / "patch.diff").read_bytes(), b"unexpected"
+            )
+            self.assertEqual(report_view(run_dir), ("B", "B"))
 
     def test_invalid_results_write_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
