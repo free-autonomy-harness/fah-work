@@ -68,6 +68,8 @@ def record(mode, data=None):
     cap = os.environ.get("FAKE_GITLEAKS_CAPTURE")
     if not cap:
         return
+    with open(cap + ".args", "a") as args_fh:
+        args_fh.write(mode + " " + " ".join(sys.argv[1:]) + "\n")
     Path(cap + ".modes").write_text(
         Path(cap + ".modes").read_text() + mode + "\n"
         if Path(cap + ".modes").exists() else mode + "\n")
@@ -247,6 +249,34 @@ class HelperBehaviorTest(unittest.TestCase):
         path = Path(str(self.capture) + ".modes")
         return path.read_text() if path.exists() else ""
 
+    def args_lines(self) -> list[str]:
+        path = Path(str(self.capture) + ".args")
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_helper_passes_repo_config_to_stdin_scan(self) -> None:
+        # Allowlist expression'ов живёт в .gitleaks.toml корня репо и
+        # передаётся сканеру явно, без опоры на cwd пайплайна.
+        config = ROOT / ".gitleaks.toml"
+        self.assertTrue(config.is_file())
+        (self.out / "patch.diff").write_text(CLEAN_PATCH, encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = self.args_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("stdin "), lines)
+        self.assertIn(f"--config {config}", lines[0])
+
+    def test_helper_passes_repo_config_to_dir_scan(self) -> None:
+        (self.out / "patch.diff").write_text(BINARY_PATCH, encoding="utf-8")
+        blob = self.workspace / "assets" / "blob.dat"
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(b"\x00\x01LEAKMARKER\x00")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        dir_lines = [l for l in self.args_lines() if l.startswith("dir ")]
+        self.assertEqual(len(dir_lines), 1, self.args_lines())
+        self.assertIn(f"--config {ROOT / '.gitleaks.toml'}", dir_lines[0])
+
     def test_context_fixture_secret_is_not_flagged(self) -> None:
         # Предсуществующая фикстура в context-строке: агент её не добавлял.
         (self.out / "patch.diff").write_text(CLEAN_PATCH, encoding="utf-8")
@@ -352,6 +382,17 @@ class HelperBehaviorTest(unittest.TestCase):
         self.assertIn("error", report)
 
 
+class ConfigTest(unittest.TestCase):
+    def test_config_extends_defaults_and_scopes_allowlist(self) -> None:
+        # Конфиг не выключает правила: штатный набор расширяется, а
+        # allowlist сужен до expression-токена secrets.<IDENT>.
+        text = (ROOT / ".gitleaks.toml").read_text(encoding="utf-8")
+        self.assertIn("useDefault = true", text)
+        self.assertIn('regexTarget = "secret"', text)
+        self.assertIn(r"^secrets\.", text)
+        self.assertNotIn("[[rules]]", text)
+
+
 @unittest.skipUnless(shutil.which("gitleaks"), "real gitleaks binary not in PATH")
 class RealGitleaksBinaryTest(unittest.TestCase):
     """Интеграция с настоящим gitleaks 8.30.x (в CI может отсутствовать)."""
@@ -385,6 +426,24 @@ class RealGitleaksBinaryTest(unittest.TestCase):
         self.assertTrue(report)
         self.assertTrue(all(f["Secret"] == "REDACTED" for f in report))
         self.assertTrue(all(f["File"] == "app.py" for f in report))
+
+    def test_real_binary_expression_is_not_flagged_but_key_is(self) -> None:
+        # Регрессия #322 (fah-core): ${{ secrets.* }} в добавленной строке —
+        # ссылка, а не секрет; настоящий по форме ключ по-прежнему ловится.
+        expression = "${{ secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 }}"
+        (self.out / "patch.diff").write_text(
+            make_patch(added=f"NVIDIA_API_KEY: {expression}"), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(
+            json.loads((self.out / "gitleaks.json").read_text()), [])
+
+        fake_key = "nvapi-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        (self.out / "patch.diff").write_text(
+            make_patch(added=f"NVIDIA_API_KEY: {fake_key}"), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads((self.out / "gitleaks.json").read_text()))
 
 
 if __name__ == "__main__":
