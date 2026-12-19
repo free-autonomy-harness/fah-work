@@ -28,7 +28,9 @@ EXPECTED = {
     },
     "check-models.yml": {
         "smoke": GUARD,
-        "gate": f"always() && ({GUARD})",
+        # gate в main сохраняет always() && !cancelled() (отменённый прогон
+        # не публикует переменную), guard добавлен третьим слагаемым.
+        "gate": f"${{{{ always() && !cancelled() && ({GUARD}) }}}}",
     },
     "cost-report.yml": {
         "report": GUARD,
