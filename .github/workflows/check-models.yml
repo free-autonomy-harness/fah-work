@@ -61,6 +61,8 @@ jobs:
           fi
 
   smoke:
+    # Аудит 2026-12-19: только default branch (main) — job читает secrets.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 80
@@ -132,7 +134,8 @@ jobs:
     # Отменённый прогон не публикует переменную; при упавшем smoke gate
     # всё равно запускается, чтобы честно показать причину (publish_smoke
     # пишет HERMES_DISABLED_ROUTES только когда все результаты успешны).
-    if: ${{ always() && !cancelled() }}
+    # Аудит 2026-12-19: только default branch (main) — job создаёт App-токен.
+    if: ${{ always() && !cancelled() && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

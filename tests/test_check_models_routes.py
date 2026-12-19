@@ -23,6 +23,12 @@ ROOT = Path(__file__).resolve().parents[1]
 WF = ROOT / ".github" / "workflows" / "check-models.yml"
 CHAIN = ROOT / "scripts" / "model_chain.json"
 
+# Job-level guard: dispatch-only джобы с секретами запускаются только с main.
+DISPATCH_REF_GUARD = (
+    "github.event_name != 'workflow_dispatch' "
+    "|| github.ref == 'refs/heads/main'"
+)
+
 
 def _plan_script() -> str:
     doc = yaml.safe_load(WF.read_text(encoding="utf-8")) or {}
@@ -103,7 +109,12 @@ class CheckModelsRoutesTest(unittest.TestCase):
         # Один прогон check-models на набор, без гонки за переменную.
         self.assertIn("work-check-models-", doc["concurrency"]["group"])
         gate = doc["jobs"]["gate"]
-        self.assertEqual(gate["if"], "${{ always() && !cancelled() }}")
+        # gate сохраняет always() && !cancelled() (отменённый прогон не
+        # публикует переменную), guard добавлен третьим слагаемым.
+        self.assertEqual(
+            gate["if"],
+            f"${{{{ always() && !cancelled() && ({DISPATCH_REF_GUARD}) }}}}",
+        )
         token = next(s for s in gate["steps"] if s.get("id") == "app")
         permissions = {k: v for k, v in token["with"].items() if k.startswith("permission-")}
         self.assertEqual(permissions, {"permission-actions": "write"})
