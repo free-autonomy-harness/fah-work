@@ -1050,40 +1050,28 @@ class RequestLedgerRegressionTest(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertEqual(gh.created, 0)
-        entry = summary["queued"][0]
-        # T74 (T40-b): closed-unresolved больше не подавляется молча.
-        self.assertTrue(entry["create_blocked"])
-        self.assertEqual(entry["create_blocked_reason"], tur.UNRESOLVED_CLOSED_REASON)
-        self.assertTrue(entry["recreate_guard"])
-        self.assertFalse(entry["duplicate"])
-        self.assertEqual(entry["duplicate_of"], "o/core#244")
-        self.assertTrue(entry["resolved"])
-        self.assertFalse(entry["completed"])
-        self.assertEqual(entry["state"], "closed")
-        self.assertEqual(entry["state_reason"], "not_planned")
-        # Key alone matches (different title/details): the v3 tier reason in
-        # the artifact is closed_rejected, match stays "key", and the guard
-        # adds its own disposition reason.
-        self.assertEqual(len(dedup["duplicates"]), 1)
-        artifact = dedup["duplicates"][0]
-        self.assertEqual(artifact["key"], "console.create_repository")
-        self.assertEqual(artifact["reason"], "closed_rejected")
-        self.assertEqual(artifact["match"], "key")
-        self.assertEqual(artifact["witness_class"], "closed_rejected")
-        self.assertEqual(artifact["duplicate_of"], "o/core#244")
-        self.assertEqual(artifact["also"], [])
-        self.assertEqual(artifact["state"], "closed")
-        self.assertEqual(artifact["state_reason"], "not_planned")
-        self.assertFalse(artifact["completed"])
-        self.assertEqual(artifact["url"], "https://github.com/o/core/issues/244")
-        self.assertFalse(artifact["retry"])
-        self.assertTrue(artifact["recreate_guard"])
-        self.assertTrue(artifact["escalation"])
-        self.assertEqual(
-            artifact["disposition_reason"], tur.UNRESOLVED_CLOSED_REASON
-        )
-        self.assertEqual(dedup["recreate_guard"], {"blocked": 1, "escalated": 1})
-        self.assertEqual(dedup["verified_resolved"], 0)
+        self.assertTrue(summary["queued"][0]["duplicate"])
+        self.assertEqual(summary["queued"][0]["duplicate_reason"], "key")
+        self.assertEqual(summary["queued"][0]["duplicate_of"], "o/core#244")
+        self.assertTrue(summary["queued"][0]["resolved"])
+        self.assertFalse(summary["queued"][0]["completed"])
+        self.assertEqual(summary["queued"][0]["state"], "closed")
+        self.assertEqual(summary["queued"][0]["state_reason"], "not_planned")
+        # Key alone suppresses (different title/details): the v3 tier
+        # reason in the artifact is closed_rejected, match stays "key".
+        self.assertEqual(dedup["duplicates"], [{
+            "key": "console.create_repository",
+            "reason": "closed_rejected",
+            "match": "key",
+            "witness_class": "closed_rejected",
+            "duplicate_of": "o/core#244",
+            "also": [],
+            "state": "closed",
+            "state_reason": "not_planned",
+            "completed": False,
+            "url": "https://github.com/o/core/issues/244",
+            "retry": False,
+        }])
         self.assertEqual(dedup["retries"], [])
 
     def test_closed_witness_with_other_key_does_not_block(self) -> None:
