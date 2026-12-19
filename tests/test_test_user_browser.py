@@ -8,6 +8,7 @@ fail-closed на неизвестном действии/чужом URL/credenti
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -164,7 +165,7 @@ class BrowserSessionLoopTest(unittest.TestCase):
             )
             steps = read_trace(out_dir)
             self.assertEqual([s["action"] for s in steps], ["goto", "click", "scroll", "back", "stop"])
-            for i, step in enumerate(steps, start=1):
+            for i, step in enumerate(steps, start=0):
                 self.assertEqual(step["step"], i)
                 self.assertTrue(step["ts"].endswith("Z"))
                 self.assertEqual(step["result"], "ok")
@@ -615,6 +616,516 @@ class WorkflowIntegrationTest(unittest.TestCase):
         steps = self.doc["jobs"]["review"]["steps"]
         upload = [s for s in steps if "upload-artifact" in str(s.get("uses", ""))]
         self.assertEqual(len(upload), 1)
+
+
+class BrowserHardeningT95Test(unittest.TestCase):
+    """T95 (code-slice T55): 7 нитов ревью fah-work#37."""
+
+    def test_dot_segments_normalized_before_allowlist_and_goto(self) -> None:
+        import tempfile
+
+        self.assertFalse(
+            tub.url_allowed(
+                "https://free-autonomy-harness.github.io/fain/../admin",
+                [FAIN_URL],
+            )
+        )
+        self.assertTrue(
+            tub.url_allowed(
+                "https://free-autonomy-harness.github.io/fain/./sub/../settings.html",
+                [FAIN_URL],
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            model = FakeModel(
+                [
+                    {
+                        "action": "goto",
+                        "target": FAIN_URL + "../admin",
+                        "reason": "traversal",
+                    }
+                ]
+            )
+            manifest = tub.run_browser_session(
+                driver,
+                model,
+                out_dir,
+                live_url=FAIN_URL + "./sub/../",
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            # Начальный goto получил канонический URL, traversal-goto не вызывался.
+            self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+    def test_userinfo_stripped_from_trace_target_and_artifacts(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            model = FakeModel(
+                [
+                    {
+                        "action": "goto",
+                        "target": "https://bob:p4ssw0rd@free-autonomy-harness.github.io/fain/settings.html?token=tok123",
+                        "reason": "check https://carol:pw99@example.com/path",
+                    },
+                    {"action": "stop", "reason": "done"},
+                ]
+            )
+            manifest = tub.run_browser_session(
+                driver,
+                model,
+                out_dir,
+                live_url="https://alice:s3cr3t@free-autonomy-harness.github.io/fain/",
+                allowed_prefixes=[FAIN_URL],
+                max_steps=5,
+            )
+            self.assertTrue(manifest["ok"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for leak in ("alice", "s3cr3t", "bob", "p4ssw0rd", "carol", "pw99", "tok123"):
+                self.assertNotIn(leak, trace_text)
+                self.assertNotIn(leak, manifest_text)
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[0]["target"], FAIN_URL)
+            self.assertEqual(steps[1]["target"], SETTINGS_URL)
+
+    def test_incomplete_read_classified_explicitly(self) -> None:
+        import tempfile
+
+        model = tub.NvidiaDecisionModel("k" * 20, timeout=5)
+        with mock.patch.object(
+            urllib.request,
+            "urlopen",
+            side_effect=http.client.IncompleteRead(b"partial", 100),
+        ):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                model.decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+        self.assertIn("IncompleteRead", ctx.exception.message)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel([http.client.IncompleteRead(b"part", 50)]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[1]["result"], "error")
+            self.assertEqual(steps[1]["error"]["class"], "non_stream")
+            self.assertIn("IncompleteRead", steps[1]["error"]["message"])
+
+    def test_attribute_error_classified_explicitly(self) -> None:
+        import tempfile
+
+        class BadStreamResp:
+            def __iter__(self):
+                return iter([b'data: {"choices":[{"delta":"not-a-dict"}]}\n\n'])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        model = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=True)
+        with mock.patch.object(urllib.request, "urlopen", return_value=BadStreamResp()):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                model.decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "model")
+        self.assertIn("AttributeError", ctx.exception.message)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel([AttributeError("'NoneType' object has no attribute 'get'")]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[1]["result"], "error")
+            self.assertEqual(steps[1]["error"]["class"], "action")
+            self.assertIn("AttributeError", steps[1]["error"]["message"])
+
+    def test_response_body_cap_enforced_non_stream_and_stream(self) -> None:
+        class HugeResp:
+            def read(self, amt=-1):
+                return b"x" * (tub.MAX_RESPONSE_BYTES + 1 if amt < 0 else amt)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        model_full = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=False)
+        with mock.patch.object(urllib.request, "urlopen", return_value=HugeResp()):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                model_full.decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+        self.assertIn("cap", ctx.exception.message)
+
+        chunk = b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+        repeat = (tub.MAX_RESPONSE_BYTES // len(chunk)) + 2
+
+        class HugeStreamResp:
+            def __iter__(self):
+                return iter([chunk] * repeat)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        model_stream = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=True)
+        with mock.patch.object(urllib.request, "urlopen", return_value=HugeStreamResp()):
+            with self.assertRaises(tub.BrowserUserError) as ctx2:
+                model_stream.decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx2.exception.error_class, "non_stream")
+        self.assertIn("cap", ctx2.exception.message)
+
+    def test_generic_selector_rejected_and_scoped_allowed(self) -> None:
+        import tempfile
+
+        for generic in ("a", "button", "div", "*", "div > a", "a[href]", "role=button", "text="):
+            self.assertTrue(tub.is_generic_selector(generic), generic)
+        for specific in (
+            "text=Settings",
+            'role=button[name="Save"]',
+            "button#save",
+            "a.nav-link",
+            'a[href="settings.html"]',
+            'main > button:has-text("Save")',
+        ):
+            self.assertFalse(tub.is_generic_selector(specific), specific)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            manifest = tub.run_browser_session(
+                driver,
+                FakeModel([{"action": "click", "target": "button", "reason": "any"}]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertEqual(manifest["error"]["source"], "policy")
+            self.assertIn("too generic", manifest["error"]["message"])
+            self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+    def test_initial_goto_writes_step_zero(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel([{"action": "stop", "reason": "done"}]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertTrue(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[0]["step"], 0)
+            self.assertEqual(steps[0]["action"], "goto")
+            self.assertEqual(steps[0]["screenshot"], "browser-steps/step-000.png")
+            self.assertTrue((out_dir / "browser-steps" / "step-000.png").exists())
+
+    def test_stop_screenshot_failure_is_explicit_error(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+
+            class FailOnStopModel(FakeModel):
+                def decide(self, observation, screenshot_png) -> str:
+                    driver.screenshot_fail = True
+                    return super().decide(observation, screenshot_png)
+
+            manifest = tub.run_browser_session(
+                driver,
+                FailOnStopModel([{"action": "stop", "reason": "done"}]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["stopped_reason"], "error")
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[1]["action"], "stop")
+            self.assertEqual(steps[1]["result"], "error")
+            self.assertEqual(steps[1]["error"]["class"], "action")
+            self.assertIn("screenshot", steps[1]["error"]["message"])
+            self.assertIsNone(steps[1]["screenshot"])
+
+
+class ReviewFixes47Test(unittest.TestCase):
+    """Блокеры ревью PR #47: userinfo любой схемы, encoded dot-segments, caps, CLI scrub."""
+
+    def test_userinfo_masked_for_non_http_schemes(self) -> None:
+        ftp = "ftp://bob:p4ssw0rd@example.com/x?token=tok12345"
+        # record_url: userinfo и query не попадают в артефакт ни для одной схемы.
+        self.assertEqual(tub.record_url(ftp), "ftp://example.com/x")
+        self.assertEqual(
+            tub.record_url("ws://alice:s3cr3t@example.com/socket"),
+            "ws://example.com/socket",
+        )
+        # scrub: маскировка в свободном тексте (reason/message), а не только http.
+        for url, leak in (
+            (ftp, "p4ssw0rd"),
+            ("ws://alice:s3cr3t@example.com/socket", "s3cr3t"),
+            ("custom+v1://carol:pw99@example.com/a", "pw99"),
+        ):
+            masked = tub.scrub(f"target {url} failed")
+            self.assertNotIn(leak, masked, masked)
+            self.assertIn("***@", masked)
+
+    def test_non_http_userinfo_never_reaches_artifacts(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel(
+                    [
+                        {
+                            "action": "goto",
+                            "target": "ftp://bob:p4ssw0rd@example.com/x?token=tok12345",
+                            "reason": "check https://carol:pw99@example.com/path",
+                        }
+                    ]
+                ),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for leak in ("bob", "p4ssw0rd", "carol", "pw99", "tok12345"):
+                self.assertNotIn(leak, trace_text)
+                self.assertNotIn(leak, manifest_text)
+
+    def test_percent_encoded_and_backslash_dot_segments(self) -> None:
+        for traversal in (
+            FAIN_URL + "%2e%2e/admin",
+            FAIN_URL + "%2E%2E/admin",
+            FAIN_URL + ".%2e/admin",
+            FAIN_URL + "..\\admin",
+            FAIN_URL + "%2e%2e%5cadmin",
+        ):
+            self.assertFalse(tub.url_allowed(traversal, [FAIN_URL]), traversal)
+            recorded = tub.record_url(traversal)
+            self.assertFalse(recorded.lower().startswith(FAIN_URL.lower()), recorded)
+        # Легитимный путь с внутренним dot-segment остаётся разрешённым.
+        self.assertEqual(
+            tub.record_url(FAIN_URL + "sub/%2e%2e/settings.html"), SETTINGS_URL
+        )
+        self.assertTrue(tub.url_allowed(FAIN_URL + "sub/%2e%2e/settings.html", [FAIN_URL]))
+
+    def test_encoded_traversal_goto_rejected_before_driver(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            manifest = tub.run_browser_session(
+                driver,
+                FakeModel(
+                    [
+                        {
+                            "action": "goto",
+                            "target": FAIN_URL + "%2e%2e/admin",
+                            "reason": "encoded traversal",
+                        }
+                    ]
+                ),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+    def test_full_body_typeerror_fallback_capped(self) -> None:
+        class NoArgHugeResp:
+            def read(self):  # no amt parameter -> TypeError-fallback
+                return b"x" * (tub.MAX_RESPONSE_BYTES + 1)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        model = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=False)
+        with mock.patch.object(urllib.request, "urlopen", return_value=NoArgHugeResp()):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                model.decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+        self.assertIn("cap", ctx.exception.message)
+
+    def test_stream_line_cap_enforced(self) -> None:
+        huge_line = b"data: " + b"x" * (tub.MAX_STREAM_LINE_BYTES + 1) + b"\n"
+
+        class HugeLineResp:
+            def __iter__(self):
+                return iter([huge_line])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        model = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=True)
+        with mock.patch.object(urllib.request, "urlopen", return_value=HugeLineResp()):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                model.decide({"url": FAIN_URL}, b"")
+        self.assertEqual(ctx.exception.error_class, "non_stream")
+        self.assertIn("line", ctx.exception.message)
+        self.assertIn("cap", ctx.exception.message)
+
+    def test_main_allowlist_error_is_scrubbed(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = tub.main(
+                [
+                    "--live-url",
+                    FAIN_URL,
+                    "--allow-prefix",
+                    "ftp://bob:p4ssw0rd@example.com/x?token=tok12345",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        output = err.getvalue()
+        self.assertIn("[test-user-browser]", output)
+        for leak in ("bob", "p4ssw0rd", "tok12345"):
+            self.assertNotIn(leak, output)
+
+
+class RereviewFixes47Test(unittest.TestCase):
+    """Повторное ревью PR #47: scheme-relative userinfo, CLI scrub, битый IPv6."""
+
+    def test_scheme_relative_authority_never_reaches_artifacts(self) -> None:
+        import tempfile
+
+        scheme_rel = "//bob:p4ssw0rd@example.com/x?token=t"
+        # record_url: у scheme-relative authority тоже нет userinfo и query.
+        self.assertEqual(tub.record_url(scheme_rel), "//example.com/x")
+        # scrub: userinfo маскируется и без схемы (свободный текст reason/message).
+        masked = tub.scrub(f"redirect to {scheme_rel}")
+        self.assertNotIn("bob", masked)
+        self.assertNotIn("p4ssw0rd", masked)
+        self.assertIn("***@", masked)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel(
+                    [
+                        {
+                            "action": "goto",
+                            "target": scheme_rel,
+                            "reason": "scheme-relative redirect",
+                        }
+                    ]
+                ),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for leak in ("bob", "p4ssw0rd", "token="):
+                self.assertNotIn(leak, trace_text)
+                self.assertNotIn(leak, manifest_text)
+
+    def test_main_off_allowlist_live_url_message_is_scrubbed(self) -> None:
+        # userinfo спрятан в пути: record_url его не снимает, scrub обязан.
+        live = "https://evil.example/next/https://bob:p4ssw0rd@other.example/x?token=tok12345"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = tub.main(["--live-url", live, "--out-dir", "/tmp/opencode/tub-never"])
+        self.assertEqual(rc, 2)
+        output = err.getvalue()
+        self.assertIn("outside allowlist", output)
+        self.assertIn("***@", output)
+        for leak in ("bob", "p4ssw0rd", "tok12345"):
+            self.assertNotIn(leak, output)
+
+    def test_malformed_ipv6_bracket_is_safe_fallback(self) -> None:
+        import tempfile
+
+        broken = "https://bob:p4ssw0rd@[::1/x?token=tok12345"
+        recorded = tub.record_url(broken)  # не должно кидать ValueError
+        self.assertTrue(recorded.startswith("https://"), recorded)
+        self.assertNotIn("bob", recorded)
+        self.assertNotIn("p4ssw0rd", recorded)
+        self.assertNotIn("tok12345", recorded)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            original_goto = driver.goto
+
+            def goto_broken(url: str) -> dict:
+                original_goto(url)
+                driver.state["url"] = broken
+                return driver._snap()
+
+            driver.goto = goto_broken  # type: ignore[method-assign]
+            manifest = tub.run_browser_session(
+                driver,
+                FakeModel([]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["stopped_reason"], "error")
+            self.assertIn("outside allowlist", manifest["error"]["message"])
+            trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            for leak in ("bob", "p4ssw0rd", "tok12345"):
+                self.assertNotIn(leak, trace_text)
+                self.assertNotIn(leak, manifest_text)
 
 
 if __name__ == "__main__":

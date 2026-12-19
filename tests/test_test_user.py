@@ -1027,34 +1027,33 @@ class ModelChainTest(unittest.TestCase):
         for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):
             self.assertIn(model.strip(), known, model)
 
+    def test_default_chain_skips_retired_models(self) -> None:
+        """Снятая провайдером модель не должна оставаться в fallback-цепочке.
+
+        Регрессия live run 50422936582: mistral-large-4 отвечал HTTP 410 Gone,
+        тратя попытку цепочки впустую.
+        """
+        retired = {"mistralai/mistral-large-4-1t-a52b"}
+        for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):
+            self.assertNotIn(model.strip(), retired, model)
+
     def test_review_budget_is_enough_for_reasoning_model(self) -> None:
         self.assertGreaterEqual(tu.REVIEW_MAX_TOKENS, 4096)
 
 
 class RequirementsSourceTest(unittest.TestCase):
-    def test_spec_md_takes_priority_when_present(self) -> None:
-        class GH:
-            def get_file(self, repo, path, ref="main"):
-                assert repo == "o/sandbox" and path == "SPEC.md"
-                return "# SPEC: требования проекта\n- base path"
-            def get_issue(self, repo, number):
-                raise AssertionError("issue must not be read when SPEC exists")
+    """§2.8 / T18: founding-issue state решает, что authoritative."""
 
-        text, source = tu.requirements_source(
-            GH(), issue_repo="o/core", issue=13, spec_repo="o/sandbox"
-        )
-        self.assertIn("SPEC: требования проекта", text)
-        self.assertIn("надзор после done", source)
-
-    def test_spec_read_by_target_client_when_issue_client_has_no_access(self) -> None:
-        """C2: SPEC.md читается target-токеном; issue-токен на target получает 403."""
+    def test_t18_closed_founding_issue_with_target_token_uses_spec(self) -> None:
+        """T18-2: founding closed + TARGET_TOKEN + SPEC → source = SPEC.md."""
 
         class IssueGH:
             def get_file(self, repo, path, ref="main"):
                 raise AssertionError("issue token must not read target SPEC.md")
 
             def get_issue(self, repo, number):
-                raise AssertionError("SPEC found, issue must not be read")
+                assert repo == "o/core" and number == 13
+                return {"state": "closed", "title": "t", "body": "b"}
 
         class SpecGH:
             def get_file(self, repo, path, ref="main"):
@@ -1068,11 +1067,54 @@ class RequirementsSourceTest(unittest.TestCase):
             spec_repo="o/sandbox",
             spec_gh=SpecGH(),  # type: ignore[arg-type]
         )
-        self.assertIn("SPEC: требования проекта", text)
-        self.assertIn("o/sandbox@main", source)
+        self.assertEqual(text, "# SPEC: требования проекта\n- base path")
+        self.assertEqual(source, "SPEC.md из o/sandbox@main (founding issue closed)")
+
+    def test_t18_open_founding_issue_is_authoritative_spec_not_read(self) -> None:
+        """T18-1: founding open + SPEC есть → source = issue, GET SPEC не идёт."""
+
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError(
+                    "SPEC.md must not be read while founding issue is open"
+                )
+
+            def get_issue(self, repo, number):
+                return {"state": "open", "title": "[sandbox] fix", "body": "требования"}
+
+        text, source = tu.requirements_source(
+            GH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=13,
+            spec_repo="o/sandbox",
+            spec_gh=GH(),  # type: ignore[arg-type]
+        )
+        self.assertEqual(text, "# [sandbox] fix\n\nтребования")
+        self.assertEqual(source, "issue o/core#13 (open)")
+
+    def test_t18_closed_founding_issue_without_target_token_skips_spec(self) -> None:
+        """T18-3: founding closed без TARGET_TOKEN → issue + unavailable, без GET."""
+
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError("no TARGET_TOKEN: SPEC must not be requested")
+
+            def get_issue(self, repo, number):
+                return {"state": "closed", "title": "t", "body": "b"}
+
+        text, source = tu.requirements_source(
+            GH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=5,
+            spec_repo="o/sandbox",
+        )
+        self.assertEqual(text, "# t\n\nb")
+        self.assertEqual(
+            source, "issue o/core#5 (SPEC.md unavailable: no TARGET_TOKEN)"
+        )
 
     def test_missing_spec_falls_back_to_issue_through_issue_client(self) -> None:
-        """C2: target-клиент без SPEC.md не мешает fallback на issue-репо."""
+        """target-клиент без SPEC.md не мешает fallback на issue-репо."""
 
         class SpecGH:
             def get_file(self, repo, path, ref="main"):
@@ -1083,7 +1125,7 @@ class RequirementsSourceTest(unittest.TestCase):
                 raise AssertionError("spec client is the one to ask for SPEC")
 
             def get_issue(self, repo, number):
-                return {"title": "t", "body": "b"}
+                return {"state": "closed", "title": "t", "body": "b"}
 
         text, source = tu.requirements_source(
             IssueGH(),  # type: ignore[arg-type]
@@ -1093,20 +1135,28 @@ class RequirementsSourceTest(unittest.TestCase):
             spec_gh=SpecGH(),  # type: ignore[arg-type]
         )
         self.assertEqual(text, "# t\n\nb")
-        self.assertIn("o/core#5", source)
+        self.assertEqual(source, "issue o/core#5 (SPEC.md unavailable: error)")
 
-    def test_falls_back_to_issue_when_spec_missing(self) -> None:
-        class GH:
+    def test_spec_read_error_falls_back_to_issue(self) -> None:
+        """Ошибка чтения SPEC.md fail-soft: ревью от issue, прогон не падает."""
+
+        class SpecGH:
             def get_file(self, repo, path, ref="main"):
-                return None
+                raise RuntimeError("api down")
+
+        class IssueGH:
             def get_issue(self, repo, number):
-                return {"title": "[sandbox] fix", "body": "требования"}
+                return {"state": "closed", "title": "t", "body": "b"}
 
         text, source = tu.requirements_source(
-            GH(), issue_repo="o/core", issue=13, spec_repo="o/sandbox"
+            IssueGH(),  # type: ignore[arg-type]
+            issue_repo="o/core",
+            issue=5,
+            spec_repo="o/sandbox",
+            spec_gh=SpecGH(),  # type: ignore[arg-type]
         )
-        self.assertIn("[sandbox] fix", text)
-        self.assertIn("o/core#13", source)
+        self.assertEqual(text, "# t\n\nb")
+        self.assertEqual(source, "issue o/core#5 (SPEC.md unavailable: error)")
 
     def test_no_spec_repo_means_issue(self) -> None:
         class GH:
@@ -1117,7 +1167,7 @@ class RequirementsSourceTest(unittest.TestCase):
 
         text, source = tu.requirements_source(GH(), issue_repo="o/core", issue=5)
         self.assertEqual(text, "# t\n\nb")
-        self.assertIn("#5", source)
+        self.assertEqual(source, "issue o/core#5")
 
 
 class ImageTest(unittest.TestCase):
@@ -2233,6 +2283,10 @@ class MainRobustnessTest(unittest.TestCase):
 
         target_gh.get_file = target_get_file
         issue_gh.get_file = issue_get_file
+        # §2.8: SPEC.md читается только когда учредительное issue закрыто (done).
+        issue_gh.get_issue = lambda repo, number: {
+            "state": "closed", "title": "t", "body": "b"
+        }
         clients = {"issue": issue_gh, "target": target_gh}
         rc, captured, _ = self._run(
             issue_gh,

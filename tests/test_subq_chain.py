@@ -187,8 +187,13 @@ class RouteContainerEnvTest(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 env_path = Path(cmd[cmd.index("--env-file") + 1])
                 env_texts.append(env_path.read_text(encoding="utf-8"))
+                # Валидное stream-json событие: transcript-режим принят с первой
+                # попытки и legacy-ретрай не запускается (иначе env-file два).
                 return subprocess.CompletedProcess(
-                    args=cmd, returncode=0, stdout="OK", stderr=""
+                    args=cmd,
+                    returncode=0,
+                    stdout='{"type": "system", "subtype": "init"}\n',
+                    stderr="",
                 )
 
             env = {

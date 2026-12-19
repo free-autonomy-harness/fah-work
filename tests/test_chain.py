@@ -76,16 +76,36 @@ class ChainTest(unittest.TestCase):
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
-        match = re.search(r"timeout-minutes:\s*\$\{\{\s*vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*(\d+)", workflow)
-        self.assertIsNotNone(match, "agent.yml: не найден лимит job'а в минутах")
-        job_minutes = int(match.group(1))
+        # Один источник значения: plan читает переменную, нормализует её и
+        # отдаёт output; job-level timeout только приводит строку к числу.
+        self.assertIsNotNone(
+            re.search(
+                r"timeout-minutes:\s*\$\{\{\s*fromJSON\(needs\.plan\.outputs\.timeout\)\s*\}\}",
+                workflow,
+            ),
+            "agent.yml: timeout job'а должен брать нормализованный output plan",
+        )
+        self.assertEqual(
+            workflow.count("vars.HARNESS_AGENT_TIMEOUT_MINUTES"),
+            1,
+            "agent.yml: HARNESS_AGENT_TIMEOUT_MINUTES должен читаться только в plan",
+        )
+        default = re.search(
+            r"JOB_TIMEOUT_MINUTES:\s*\$\{\{\s*vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*'(\d+)'\s*\}\}",
+            workflow,
+        )
+        self.assertIsNotNone(default, "agent.yml: не найден дефолт лимита job'а в минутах")
+        job_minutes = int(default.group(1))
         route_timeouts = [int(r["timeout_seconds"]) for r in chain]
         total = sum(route_timeouts)
-        # Общий бюджет цепочки — меньше лимита job'а: он нужен, чтобы цепочка
-        # остановилась мягко и отдала артефакт.
-        budget_match = re.search(r'HARNESS_CHAIN_BUDGET_SECONDS:\s*"(\d+)"', workflow)
-        self.assertIsNotNone(budget_match, "agent.yml: не задан HARNESS_CHAIN_BUDGET_SECONDS")
-        budget = int(budget_match.group(1))
+        # Сумма маршрутов может превышать лимит job'а (7 x 55 мин = 385 > 360):
+        # это штатно, цепочку мягко останавливает HARNESS_CHAIN_BUDGET_SECONDS
+        # до Upload harness output. Поэтому жёсткого assertLess на сумму нет.
+        # Общий бюджет цепочки выводится из того же лимита job'а (plan:
+        # лимит минус 20 минут запаса) и тоже меньше лимита: цепочка должна
+        # остановиться мягко и отдать артефакт.
+        self.assertIn("budget=$(( (JOB_MINUTES - 20) * 60 ))", workflow)
+        budget = (job_minutes - 20) * 60
         self.assertLess(budget / 60, job_minutes)
         self.assertGreaterEqual(
             budget,
@@ -188,8 +208,14 @@ class ChainTest(unittest.TestCase):
             # Финальный ответ legacy-режима не потерян.
             self.assertIn("OK", (out / "route-r-answer.md").read_text())
 
-    def test_run_route_with_base_url_goes_straight_to_legacy(self) -> None:
-        """base_url-маршрут: без transcript-попытки, сразу `-z` (run 49807901391)."""
+    def test_run_route_with_base_url_uses_transcript_first(self) -> None:
+        """base_url-маршрут (FreeLLMAPI): transcript-режим с --base-url, без --usage-file.
+
+        Live run 50130733027: принудительный `-z` терял ход внутри образа
+        (outcome "unknown", exit 2 до первого вызова модели). Тот же образ в
+        transcript-режиме работает, а `chat` принимает --base-url и отвергал
+        только --usage-file (run 49807901391), которого в transcript-команде нет.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = root / "out"
@@ -206,6 +232,67 @@ class ChainTest(unittest.TestCase):
                 calls.append(list(cmd))
                 env_path = Path(cmd[cmd.index("--env-file") + 1])
                 env_texts.append(env_path.read_text(encoding="utf-8"))
+                stdout = "\n".join([
+                    json.dumps({"type": "system", "subtype": "init", "model": "auto"}),
+                    json.dumps({"type": "result", "session_id": "s1", "exit_code": 0, "text": "OK"}),
+                ])
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=stdout, stderr="",
+                )
+
+            env = {
+                "FREELLMAPI_KEY": "secret",
+                "HERMES_BASE_URL": "http://localhost:3001/v1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(len(calls), 1)
+            # Transcript-режим: chat + stream-json + --base-url, без --usage-file.
+            self.assertIn("chat", calls[0])
+            self.assertIn("--format", calls[0])
+            self.assertIn("stream-json", calls[0])
+            self.assertIn("--base-url", calls[0])
+            self.assertIn("http://localhost:3001/v1", calls[0])
+            self.assertNotIn("--usage-file", calls[0])
+            self.assertNotIn("-z", calls[0])
+            self.assertEqual(attempt["exit"], 0)
+            # Endpoint уехал и в env-файл контейнера, а не только в argv.
+            self.assertEqual(len(env_texts), 1)
+            self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", env_texts[0])
+            self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", env_texts[0])
+
+    def test_run_route_with_base_url_falls_back_to_legacy_without_stream_json(self) -> None:
+        """Если transcript-попытка не дала событий (старый образ), fallback на `-z` остаётся.
+
+        При этом endpoint и в fallback'е идёт через env (у `-z` нет --base-url),
+        а usage-файл остаётся только у `-z`.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {
+                "name": "r", "provider": "freellmapi", "model": "auto",
+                "key_env": "FREELLMAPI_KEY",
+            }
+            calls: list[list[str]] = []
+
+            env_texts: list[str] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                env_path = Path(cmd[cmd.index("--env-file") + 1])
+                env_texts.append(env_path.read_text(encoding="utf-8"))
+                if len(calls) == 1:
+                    # Аргпarse старого образа/ошибка старта: ни одного события.
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=2, stdout="", stderr="usage: hermes ...",
+                    )
                 return subprocess.CompletedProcess(
                     args=cmd, returncode=0, stdout="OK", stderr="",
                 )
@@ -221,16 +308,20 @@ class ChainTest(unittest.TestCase):
                     route, prompt="p", base=root / "base", workspace=root / "ws",
                     out_dir=out, timeout=10, image="img",
                 )
-            self.assertEqual(len(calls), 1)
-            self.assertIn("-z", calls[0])
-            self.assertNotIn("--format", calls[0])
-            self.assertNotIn("--base-url", calls[0])
-            self.assertIn("--usage-file", calls[0])
+            self.assertEqual(len(calls), 2)
+            # Вторая попытка — legacy `-z`: с usage-file, без --base-url.
+            self.assertIn("-z", calls[1])
+            self.assertNotIn("--format", calls[1])
+            self.assertNotIn("--base-url", calls[1])
+            self.assertIn("--usage-file", calls[1])
+            # Endpoint и в fallback'е уехал в env-файл контейнера, а не в argv.
+            self.assertEqual(len(env_texts), 2)
+            for text in env_texts:
+                self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", text)
+                self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", text)
             self.assertEqual(attempt["exit"], 0)
-            # Endpoint уехал в env-файл контейнера, а не в argv.
-            self.assertEqual(len(env_texts), 1)
-            self.assertIn("HERMES_BASE_URL=http://localhost:3001/v1", env_texts[0])
-            self.assertIn("OPENAI_BASE_URL=http://localhost:3001/v1", env_texts[0])
+            # Финальный ответ legacy-режима не потерян.
+            self.assertIn("OK", (out / "route-r-answer.md").read_text())
 
     def test_run_route_does_not_retry_legacy_after_agent_started(self) -> None:
         """Если агент стартовал, повторять нельзя: работа уже идёт."""
@@ -466,6 +557,350 @@ class ChainTest(unittest.TestCase):
         joined = " ".join(cmd)
         self.assertIn("HERMES_WRITE_SAFE_ROOT=/workspace", joined)
         self.assertIn("/opt/data", joined)
+
+    def test_docker_command_mounts_hermes_home_logs(self) -> None:
+        """Логи Hermes (/opt/data/logs) собираются на хост: иначе traceback
+        упавшего managed worker'а пропадает с одноразовым контейнером."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            route = {
+                "name": "nvidia",
+                "provider": "nvidia",
+                "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY",
+            }
+            cmd = run_chain.docker_command(
+                route,
+                prompt="hi",
+                workspace=Path(tmp) / "ws",
+                out_dir=out_dir,
+                env_file=Path(tmp) / "env",
+                image="image@sha256:abc",
+                container_name="harness-test",
+            )
+            self.assertTrue((out_dir / "hermes-logs").is_dir())
+            self.assertIn(f"{out_dir / 'hermes-logs'}:/opt/data/logs", cmd)
+
+    def test_hermes_home_logs_redacted_and_tail_surfaced(self) -> None:
+        """Секреты вырезаются из собранных логов; хвост managed-worker.log
+        попадает в attempt при падении маршрута."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "managed-worker.log").write_text(
+                "Traceback ...\nKeyError: auto\nAuthorization: Bearer supersecret1\n",
+                encoding="utf-8",
+            )
+            run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+            text = (logs / "managed-worker.log").read_text(encoding="utf-8")
+            self.assertNotIn("supersecret1", text)
+            self.assertIn("KeyError: auto", text)
+            tail = run_chain.hermes_worker_log_tail(out_dir)
+            self.assertIn("KeyError: auto", tail)
+            self.assertNotIn("supersecret1", tail)
+            # Нет файла — пустой хвост, не исключение.
+            self.assertEqual(run_chain.hermes_worker_log_tail(Path(tmp) / "empty"), "")
+
+    def test_run_route_failure_carries_worker_log(self) -> None:
+        """Падение маршрута отдаёт хвост managed-worker.log в attempt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            (logs / "managed-worker.log").write_text(
+                "managed worker failed\nValueError: bad model\n", encoding="utf-8"
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=stdout, stderr="boom",
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(attempt["exit"], 1)
+            self.assertIn("ValueError: bad model", attempt["worker_log"])
+
+    def test_hermes_home_logs_symlink_escape_is_contained(self) -> None:
+        """F1: симлинки в hermes-logs не ведут чтение/запись за пределы каталога.
+
+        Логи монтируются в контейнер: «лог»-симлинк (или симлинк-каталог) на
+        произвольный файл хоста не должен ни прочитаться, ни перезаписаться
+        redact'ом.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            # Файл-симлинк на секретный файл хоста (под видом managed-worker.log).
+            host_file = root / "host-secret.txt"
+            host_file.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            (logs / "managed-worker.log").symlink_to(host_file)
+            # Каталог-симлинк с ещё одним логом внутри.
+            host_dir = root / "host-dir"
+            host_dir.mkdir()
+            (host_dir / "gateway.log").write_text("gateway supersecret1\n", encoding="utf-8")
+            (logs / "sub").symlink_to(host_dir, target_is_directory=True)
+            # Обычный лог внутри каталога редактируется как раньше.
+            own_log = logs / "gateway-stdio.log"
+            own_log.write_text("plain supersecret1 tail\n", encoding="utf-8")
+
+            run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            # Хост-файлы за пределами hermes-logs не прочитаны и не переписаны.
+            self.assertIn("supersecret1", host_file.read_text(encoding="utf-8"))
+            self.assertIn("supersecret1", (host_dir / "gateway.log").read_text(encoding="utf-8"))
+            # Свои логи отредактированы штатно.
+            self.assertNotIn("supersecret1", own_log.read_text(encoding="utf-8"))
+            # Хвост worker-log не читает симлинк: пусто, хост-файл не тронут.
+            self.assertEqual(run_chain.hermes_worker_log_tail(out_dir), "")
+            self.assertIn("supersecret1", host_file.read_text(encoding="utf-8"))
+
+    def test_hermes_worker_log_tail_redacts_itself(self) -> None:
+        """F3: хвост managed-worker.log вырезает секреты сам (defense in depth)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "managed-worker.log").write_text(
+                "ValueError: bad model\nkey=supersecret1\n", encoding="utf-8"
+            )
+            tail = run_chain.hermes_worker_log_tail(out_dir, secrets=["supersecret1"])
+            self.assertIn("ValueError: bad model", tail)
+            self.assertNotIn("supersecret1", tail)
+            self.assertIn("***", tail)
+
+    def test_hermes_worker_log_tail_skips_non_regular_file(self) -> None:
+        """F1: FIFO под именем managed-worker.log не открывается и удаляется."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            fifo = logs / "managed-worker.log"
+            os.mkfifo(fifo)
+            self.assertEqual(run_chain.hermes_worker_log_tail(out_dir), "")
+            # FIFO не остаётся в артефактном каталоге (упаковка не зависнет).
+            self.assertFalse(fifo.exists())
+
+    def test_hermes_home_logs_removes_symlinks_and_fifo(self) -> None:
+        """Симлинки и FIFO удаляются из hermes-logs: упаковка артефакта их не увидит."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            host_file = root / "host-secret.txt"
+            host_file.write_text("host supersecret1\n", encoding="utf-8")
+            host_dir = root / "host-dir"
+            host_dir.mkdir()
+            (host_dir / "gateway.log").write_text("supersecret1\n", encoding="utf-8")
+            file_link = logs / "managed-worker.log"
+            file_link.symlink_to(host_file)
+            dir_link = logs / "sub"
+            dir_link.symlink_to(host_dir, target_is_directory=True)
+            fifo = logs / "gateway.fifo"
+            os.mkfifo(fifo)
+            own_log = logs / "gateway-stdio.log"
+            own_log.write_text("plain supersecret1 tail\n", encoding="utf-8")
+
+            run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            # Симлинки (файл и каталог) и FIFO удалены из каталога артефакта.
+            self.assertFalse(file_link.is_symlink())
+            self.assertFalse(file_link.exists())
+            self.assertFalse(dir_link.is_symlink())
+            self.assertFalse(fifo.exists())
+            # Хост-цели не тронуты, свой регулярный лог отредактирован.
+            self.assertIn("supersecret1", host_file.read_text(encoding="utf-8"))
+            self.assertIn("supersecret1", (host_dir / "gateway.log").read_text(encoding="utf-8"))
+            self.assertNotIn("supersecret1", own_log.read_text(encoding="utf-8"))
+
+    def test_hermes_home_logs_read_error_fails_closed(self) -> None:
+        """OSError при чтении: сырой лог удалён, ошибка помечена в логе и файле."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            bad = logs / "gateway-stdio.log"
+            bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            original_read_text = Path.read_text
+
+            def flaky_read(self, *args, **kwargs):
+                if Path(self) == bad:
+                    raise OSError(13, "permission denied")
+                return original_read_text(self, *args, **kwargs)
+
+            stdout = io.StringIO()
+            with mock.patch.object(Path, "read_text", flaky_read), \
+                    contextlib.redirect_stdout(stdout):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            # Неотредактированный файл НЕ остался в артефактном каталоге.
+            self.assertFalse(bad.exists())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("gateway-stdio.log", errors[0])
+            self.assertIn("redaction failed", errors[0])
+            # Ошибка видна вызывающему: маркер в логе и в файле рядом с артефактом.
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(encoding="utf-8")
+            self.assertIn("gateway-stdio.log", marker)
+            self.assertIn("gateway-stdio.log", stdout.getvalue())
+            # Содержимое лога (секрет) никуда не утекло.
+            self.assertNotIn("supersecret1", marker)
+            self.assertNotIn("supersecret1", stdout.getvalue())
+
+    def test_hermes_home_logs_write_error_fails_closed(self) -> None:
+        """OSError при перезаписи: файл тоже удаляется, а не остаётся сырым."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            bad = logs / "gateway-stdio.log"
+            bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            original_write_text = Path.write_text
+
+            def flaky_write(self, *args, **kwargs):
+                if Path(self) == bad:
+                    raise OSError(28, "no space left on device")
+                return original_write_text(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "write_text", flaky_write):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertFalse(bad.exists())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("redaction failed", errors[0])
+
+    def test_hermes_home_logs_redacts_env_without_extra_secrets(self) -> None:
+        """Пустой secrets: redact всё равно вызывается и сканирует env."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            log_file = logs / "gateway-stdio.log"
+            log_file.write_text("token=envsecret12345\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ, {"HARNESS_TEST_TOKEN": "envsecret12345"}, clear=False
+            ):
+                run_chain.redact_hermes_home_logs(out_dir, [])
+            text = log_file.read_text(encoding="utf-8")
+            self.assertNotIn("envsecret12345", text)
+            self.assertIn("***", text)
+
+    def test_hermes_worker_log_tail_redacts_env_without_secrets(self) -> None:
+        """Пустой secrets: хвост worker-лога тоже проходит через redact (env)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "managed-worker.log").write_text(
+                "ValueError: bad model\ntoken=envsecret12345\n", encoding="utf-8"
+            )
+            with mock.patch.dict(
+                os.environ, {"HARNESS_TEST_TOKEN": "envsecret12345"}, clear=False
+            ):
+                tail = run_chain.hermes_worker_log_tail(out_dir)
+            self.assertIn("ValueError: bad model", tail)
+            self.assertNotIn("envsecret12345", tail)
+            self.assertIn("***", tail)
+
+    def test_run_route_surfaces_hermes_logs_redaction_errors(self) -> None:
+        """Ошибка редакции логов Hermes видна вызывающему в attempt."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            raw_log = logs / "gateway-stdio.log"
+            raw_log.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=stdout, stderr="boom",
+                )
+
+            original_read_text = Path.read_text
+
+            def flaky_read(self, *args, **kwargs):
+                if Path(self) == raw_log:
+                    raise OSError(13, "permission denied")
+                return original_read_text(self, *args, **kwargs)
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run), \
+                    mock.patch.object(Path, "read_text", flaky_read):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(attempt["exit"], 1)
+            self.assertTrue(attempt["hermes_logs_errors"])
+            self.assertFalse(raw_log.exists())
+
+    def test_hermes_worker_log_tail_redacts_before_truncation(self) -> None:
+        """Defense in depth: секрет на границе обрезки не утекает частично."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            secret = "supersecret1"
+            (logs / "managed-worker.log").write_text(
+                "x" * 10 + secret + "y" * 10, encoding="utf-8"
+            )
+            # chars=20: без redact ДО обрезки в хвост попал бы суффикс секрета.
+            tail = run_chain.hermes_worker_log_tail(out_dir, chars=20, secrets=[secret])
+            self.assertNotIn("ersecret1", tail)
+            self.assertIn("***", tail)
+
+    def test_run_route_timeout_redacts_hermes_logs(self) -> None:
+        """F2: путь таймаута тоже прогоняет собранные логи Hermes через redact."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            worker_log = logs / "managed-worker.log"
+            worker_log.write_text(
+                "managed worker failed\nAuthorization: Bearer supersecret1\n",
+                encoding="utf-8",
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+
+            def raise_timeout(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, 10, output=stdout, stderr="partial boom")
+
+            def fake_subprocess_run(cmd, **kwargs):
+                # docker rm -f по таймауту; в песочнице docker может отсутствовать.
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_subprocess_run), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=raise_timeout):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertIsNone(attempt["exit"])
+            self.assertIn("timeout after 10s", attempt["error"])
+            # Логи Hermes отредактированы и на пути таймаута.
+            self.assertNotIn("supersecret1", worker_log.read_text(encoding="utf-8"))
 
     def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()
