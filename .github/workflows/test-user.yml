@@ -77,11 +77,11 @@ jobs:
     # 20 минут этот сценарий не покрывали и job убивался до вердикта.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -90,13 +90,21 @@ jobs:
         env:
           ISSUE_REPO: ${{ github.event.inputs.issue_repo }}
           SPEC_REPO: ${{ github.event.inputs.spec_repo }}
+          OWNER: ${{ github.repository_owner }}
+          IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
         run: |
-          echo "issue_name=${ISSUE_REPO##*/}" >> "$GITHUB_OUTPUT"
-          echo "spec_name=${SPEC_REPO##*/}" >> "$GITHUB_OUTPUT"
+          # Единый helper (repo_scope.py): owner/name формат, owner, immune-list.
+          # spec_repo опционален: пустой вход допустим (--allow-empty).
+          issue_name=$(python3 scripts/repo_scope.py \
+            --repo "$ISSUE_REPO" --owner "$OWNER" --immune-list "$IMMUNE_LIST")
+          spec_name=$(python3 scripts/repo_scope.py \
+            --repo "$SPEC_REPO" --owner "$OWNER" --immune-list "$IMMUNE_LIST" --allow-empty)
+          echo "issue_name=$issue_name" >> "$GITHUB_OUTPUT"
+          echo "spec_name=$spec_name" >> "$GITHUB_OUTPUT"
 
       - name: Issue token (комментарий/задачи в core)
         id: issue-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -107,7 +115,7 @@ jobs:
       - name: Target token (SPEC PR при done)
         id: target-token
         if: github.event.inputs.spec_repo != ''
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -122,7 +130,7 @@ jobs:
       - name: Manage token (merge SPEC PR)
         id: manage-token
         if: github.event.inputs.spec_repo != '' && github.event.inputs.merge_spec == 'true'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -132,8 +140,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install playwright==1.49.1
-          pip install 'PyYAML>=6.0,<7'
+          python -m pip install playwright==1.49.1
+          python -m pip install 'PyYAML>=6.0,<7'
           python -m playwright install --with-deps chromium
 
       # Q2 (service) key selection: declarative fah.config.yml alias has
@@ -217,7 +225,7 @@ jobs:
 
       - name: Upload review artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: test-user-${{ github.event.inputs.issue }}
           # Includes the rebuilt out/test-user-ledger.json materialized view

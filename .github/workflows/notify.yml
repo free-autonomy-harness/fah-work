@@ -8,6 +8,12 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  # Один notify на завершившийся прогон агента: повторный запуск не должен
+  # дважды диспатчить publish/интеграции.
+  group: work-notify-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
 jobs:
   notify:
     runs-on: ubuntu-latest
@@ -15,12 +21,12 @@ jobs:
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Download agent artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: harness-output
@@ -36,7 +42,7 @@ jobs:
 
       - name: Core dispatch token
         id: core-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -69,7 +75,7 @@ jobs:
         # должны ронять notify — его главная работа, dispatch core/publish.
         if: steps.integrations.outputs.skip != 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -79,7 +85,6 @@ jobs:
           # repository_dispatch требует Contents: write — одних Actions мало
           # (живой факт 2026-12-11: 403 Resource not accessible by integration).
           permission-contents: write
-          permission-actions: write
 
       - name: Dispatch core/publish
         env:

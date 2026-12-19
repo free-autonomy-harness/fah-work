@@ -29,6 +29,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: work-provider-smoke-${{ inputs.mode }}-${{ inputs.providers || 'all' }}
+  cancel-in-progress: false
+
 jobs:
   plan:
     runs-on: ubuntu-latest
@@ -37,7 +41,7 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       list: ${{ steps.plan.outputs.list }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -46,41 +50,35 @@ jobs:
           PROVIDERS: ${{ inputs.providers }}
         run: |
           set -euo pipefail
-          # Literal allowlist, exact match по строке (не regex) — как в
-          # check-models.yml; плюс charset-гард: только [a-z0-9_].
-          ALL='["anyapi","cheapllm","kiwi","tokenreply","tavily","exa","cohere","groq","mistral","zai","firecrawl","opencode","agnes","routeway","bazaarlink"]'
-          if [ -z "${PROVIDERS//[[:space:]]/}" ]; then
-            echo "matrix=$ALL" >> "$GITHUB_OUTPUT"
-            echo "list=anyapi,cheapllm,kiwi,tokenreply,tavily,exa,cohere,groq,mistral,zai,firecrawl,opencode,agnes,routeway,bazaarlink" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          items=""
-          list=""
-          seen=""
-          IFS=',' read -r -a parts <<< "$PROVIDERS"
-          for raw in "${parts[@]}"; do
-            # Обрезаем только края: внутренние пробелы отвергнет charset-гард.
-            name="${raw#"${raw%%[![:space:]]*}"}"
-            name="${name%"${name##*[![:space:]]}"}"
-            [ -z "$name" ] && continue
-            case "$name" in
-              *[!a-z0-9_]*) echo "invalid provider name: $name" >&2; exit 1;;
-            esac
-            case "$seen" in *"|$name|"*) continue;; esac
-            case "$ALL" in
-              *"\"$name\""*) ;;
-              *) echo "unknown provider: $name" >&2; exit 1;;
-            esac
-            seen="$seen|$name|"
-            items="$items,\"$name\""
-            list="${list:+$list,}$name"
-          done
-          if [ -z "$items" ]; then
-            echo "no valid providers in input: $PROVIDERS" >&2
-            exit 1
-          fi
-          echo "matrix=[${items#,}]" >> "$GITHUB_OUTPUT"
-          echo "list=$list" >> "$GITHUB_OUTPUT"
+          # Единственный источник allowlist и имён секретов — PROVIDERS в
+          # scripts/provider_smoke.py. Matrix-элемент несёт provider+secret,
+          # чтобы job получил ТОЛЬКО свой ключ (secrets[matrix.secret]).
+          python3 - "$PROVIDERS" <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import sys
+
+          sys.path.insert(0, "scripts")
+          import provider_smoke
+
+          providers = provider_smoke.PROVIDERS
+          raw = sys.argv[1] if len(sys.argv) > 1 else ""
+          names = [part.strip() for part in raw.split(",") if part.strip()] if raw.strip() else list(providers)
+          selected: list[str] = []
+          for name in names:
+              if name in selected:
+                  continue
+              if name not in providers:
+                  sys.exit(f"unknown provider: {name}")
+              selected.append(name)
+          if not selected:
+              sys.exit(f"no valid providers in input: {raw}")
+          entries = [
+              {"provider": name, "secret": providers[name].secret_env}
+              for name in selected
+          ]
+          print("matrix=" + json.dumps(entries))
+          print("list=" + ",".join(selected))
+          PY
 
   smoke-matrix:
     if: inputs.mode == 'matrix'
@@ -89,34 +87,30 @@ jobs:
     timeout-minutes: 10
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
-        provider: ${{ fromJSON(needs.plan.outputs.matrix) }}
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Auth smoke (${{ matrix.provider }})
         env:
           PROVIDER: ${{ matrix.provider }}
-          ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
-          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
-          KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
-          TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
-          TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}
-          EXA_API_KEY_1: ${{ secrets.EXA_API_KEY_1 }}
-          COHERE_API_KEY_1: ${{ secrets.COHERE_API_KEY_1 }}
-          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
-          MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
-          ZAI_API_KEY_1: ${{ secrets.ZAI_API_KEY_1 }}
-          FIRECRAWL_API_KEY_1: ${{ secrets.FIRECRAWL_API_KEY_1 }}
-          OPENCODE_API_KEY_1: ${{ secrets.OPENCODE_API_KEY_1 }}
-          AGNES_API_KEY_1: ${{ secrets.AGNES_API_KEY_1 }}
-          ROUTEWAY_API_KEY_1: ${{ secrets.ROUTEWAY_API_KEY_1 }}
-          BAZAARLINK_API_KEY_1: ${{ secrets.BAZAARLINK_API_KEY_1 }}
+          # Ровно один секрет: имя берётся из matrix (PROVIDERS), значение
+          # подставляет GitHub; остальные ключи в эту job не попадают.
+          SECRET_NAME: ${{ matrix.secret }}
+          PROVIDER_KEY: ${{ secrets[matrix.secret] }}
         run: |
+          set -euo pipefail
+          if [ -z "${PROVIDER_KEY:-}" ]; then
+            echo "::error::secret ${SECRET_NAME} is not configured for ${PROVIDER} (fail-closed)"
+            exit 1
+          fi
+          export "${SECRET_NAME}=${PROVIDER_KEY}"
           set +e
           python3 scripts/provider_smoke.py --provider "$PROVIDER" --json-out "result-$PROVIDER.json"
           rc=$?
@@ -125,7 +119,7 @@ jobs:
           exit $rc
       - name: Upload sanitized result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: provider-smoke-${{ matrix.provider }}
           path: result-${{ matrix.provider }}.json
@@ -138,10 +132,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Auth smoke (all)
@@ -171,7 +165,7 @@ jobs:
           exit $rc
       - name: Upload sanitized result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: provider-smoke-all
           path: result-all.json

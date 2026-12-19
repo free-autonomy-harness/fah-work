@@ -190,6 +190,38 @@ class ResolveTokenReposTest(unittest.TestCase):
         result = resolve("free-autonomy-harness/harness.sandbox_1.2", ISSUE)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    # --- раздельные списки для двух токенов -------------------------------
+
+    def emit(self, which: str, target: str = TARGET, issue: str = ISSUE):
+        return run_resolver(
+            "--target-repo", target,
+            "--issue-repo", issue,
+            "--owner", OWNER,
+            "--immune-list", IMMUNE,
+            "--emit", which,
+        )
+
+    def test_emit_target_returns_only_target(self) -> None:
+        result = self.emit("target")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "harness-sandbox")
+
+    def test_emit_issue_returns_only_issue(self) -> None:
+        result = self.emit("issue")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "harness-core")
+
+    def test_emit_issue_still_validates_target(self) -> None:
+        """Даже если target не нужен, его immune/owner-проверка не отключается."""
+        result = self.emit("issue", target=VERIFY)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("immune", result.stderr.lower())
+
+    def test_emit_target_still_validates_issue(self) -> None:
+        result = self.emit("target", issue=MANAGE)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("immune", result.stderr.lower())
+
     def test_missing_required_arguments_fail(self) -> None:
         result = run_resolver("--target-repo", TARGET)
         self.assertNotEqual(result.returncode, 0)

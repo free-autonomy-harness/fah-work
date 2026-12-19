@@ -290,12 +290,16 @@ class WorkflowLanguageTest(unittest.TestCase):
         cls.on = cls.doc.get("on", cls.doc.get(True))
         cls.steps = cls.doc["jobs"]["agent"]["steps"]
 
-    def test_input_exists_with_safe_default(self) -> None:
+    def test_input_moved_to_vars_to_keep_dispatch_inputs_under_limit(self) -> None:
+        # У workflow_dispatch максимум 10 inputs: A/B-флаги P5.5/P5.2 живут
+        # в vars, а промпт-шаг читает их оттуда.
         inputs = self.on["workflow_dispatch"]["inputs"]
-        flag = inputs["en_prompt_ru_response"]
-        self.assertEqual(flag["type"], "choice")
-        self.assertEqual(set(flag["options"]), {"off", "on"})
-        self.assertEqual(flag["default"], "off")
+        self.assertNotIn("en_prompt_ru_response", inputs)
+        self.assertLessEqual(len(inputs), 10)
+        prompt_step = next(s for s in self.steps if s.get("name") == "Build prompt")
+        expression = prompt_step["env"]["EN_PROMPT_RU_RESPONSE"]
+        self.assertIn("vars.HARNESS_EN_PROMPT_RU_RESPONSE", expression)
+        self.assertIn("'0'", expression)
 
     def test_prompt_and_chain_steps_receive_the_flag(self) -> None:
         prompt_step = next(s for s in self.steps if s.get("name") == "Build prompt")
@@ -312,7 +316,7 @@ class WorkflowLanguageTest(unittest.TestCase):
         """core/dispatch не передаёт input → EN-режим выключен."""
         prompt_step = next(s for s in self.steps if s.get("name") == "Build prompt")
         expression = prompt_step["env"]["EN_PROMPT_RU_RESPONSE"]
-        self.assertIn("inputs.en_prompt_ru_response", expression)
+        self.assertIn("vars.HARNESS_EN_PROMPT_RU_RESPONSE", expression)
         self.assertIn("'0'", expression)
 
 
@@ -325,8 +329,7 @@ class WorkflowExpressionTest(unittest.TestCase):
 
     def test_no_modulo_operator_in_workflow_expressions(self) -> None:
         import yaml
-        from pathlib import Path
-        text = Path(".github/workflows/agent.yml").read_text(encoding="utf-8")
+        text = WORKFLOW.read_text(encoding="utf-8")
         doc = yaml.safe_load(text)
         self.assertIsNotNone(doc)
         # в expression-блоках не должно быть оператора % (GitHub не поддерживает)

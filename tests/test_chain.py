@@ -66,20 +66,37 @@ class ChainTest(unittest.TestCase):
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
-        match = re.search(r"timeout-minutes:\s*\$\{\{\s*vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*(\d+)", workflow)
-        self.assertIsNotNone(match, "agent.yml: не найден лимит job'а в минутах")
-        job_minutes = int(match.group(1))
+        # Один источник значения: plan читает переменную, нормализует её и
+        # отдаёт output; job-level timeout только приводит строку к числу.
+        self.assertIsNotNone(
+            re.search(
+                r"timeout-minutes:\s*\$\{\{\s*fromJSON\(needs\.plan\.outputs\.timeout\)\s*\}\}",
+                workflow,
+            ),
+            "agent.yml: timeout job'а должен брать нормализованный output plan",
+        )
+        self.assertEqual(
+            workflow.count("vars.HARNESS_AGENT_TIMEOUT_MINUTES"),
+            1,
+            "agent.yml: HARNESS_AGENT_TIMEOUT_MINUTES должен читаться только в plan",
+        )
+        default = re.search(
+            r"JOB_TIMEOUT_MINUTES:\s*\$\{\{\s*vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*'(\d+)'\s*\}\}",
+            workflow,
+        )
+        self.assertIsNotNone(default, "agent.yml: не найден дефолт лимита job'а в минутах")
+        job_minutes = int(default.group(1))
         total = sum(int(r["timeout_seconds"]) for r in chain)
         self.assertLess(
             total / 60,
             job_minutes,
             f"сумма бюджетов маршрутов {total / 60:.0f} мин >= лимита job'а {job_minutes} мин",
         )
-        # Общий бюджет цепочки — тоже меньше лимита job'а: он нужен, чтобы
-        # цепочка остановилась мягко и отдала артефакт.
-        budget_match = re.search(r'HARNESS_CHAIN_BUDGET_SECONDS:\s*"(\d+)"', workflow)
-        self.assertIsNotNone(budget_match, "agent.yml: не задан HARNESS_CHAIN_BUDGET_SECONDS")
-        budget = int(budget_match.group(1))
+        # Общий бюджет цепочки выводится из того же лимита job'а (plan:
+        # лимит минус 20 минут запаса) и тоже меньше лимита: цепочка должна
+        # остановиться мягко и отдать артефакт.
+        self.assertIn("budget=$(( (JOB_MINUTES - 20) * 60 ))", workflow)
+        budget = (job_minutes - 20) * 60
         self.assertLess(budget / 60, job_minutes)
         self.assertGreaterEqual(
             budget,

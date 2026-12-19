@@ -1,63 +1,38 @@
 #!/usr/bin/env python3
 """Resolve the repository scope for ``actions/create-github-app-token``.
 
-Печатает в stdout comma-separated список **имён** репозиториев (без owner),
-которому токен получит доступ. Вызывается work/agent workflow ДО
-``actions/create-github-app-token``; результат передаётся в
-``steps.resolve.outputs.repositories``.
+Печатает в stdout comma-separated список **имён** репозиториев (без owner).
+Вызывается work/agent workflow ДО ``actions/create-github-app-token``;
+результат передаётся в токены как ``steps.resolve.outputs.target`` и
+``steps.resolve.outputs.issue``.
 
-Валидация (любой сбой -> сообщение в stderr и exit 2):
-  * формат ``owner/name`` по regex ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$;
-  * owner совпадает с ``--owner`` (если он передан) — иначе exit 2;
-  * пустые значения отклоняются;
-  * репозитории из immune-list (по умолчанию fah-verify и
-    fah-manage-settings) отклоняются — токен агента не должен получать
-    доступ к слою проверки.
+Два независимых списка: target-токен (checkout target) получает только
+target-репо, issue-токен (комментарии/прогресс) — только issue-репо.
+``--emit`` выбирает, какой список напечатать (``both`` — старый формат:
+target,issue с дедупликацией).
 
-Список дедуплицируется (target == issue -> одна запись), порядок:
-сначала target, затем issue. Наружу отдаются имена без owner: action
+Валидация (любой сбой -> сообщение в stderr и exit 2) общая с
+``repo_scope.py``: формат ``owner/name``, совпадение owner, immune-list
+(fah-verify, fah-manage-settings). Наружу отдаются имена без owner: action
 ``create-github-app-token`` с параметром ``owner`` ожидает именно имена —
 ``owner/name`` он превращает в ``/repos/<owner>/<owner>%2F<name>/installation``
-(живой баг: все dispatch'и work/agent падали с 404, run 47694918907). Пустые элементы immune-list — тоже exit 2
-(fail-closed: immune-фильтр нельзя тихо выключить).
+(живой баг: все dispatch'и work/agent падали с 404, run 47694918907).
 """
 from __future__ import annotations
 
 import argparse
-import re
 import sys
-from typing import NoReturn
+from pathlib import Path
 
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-DEFAULT_IMMUNE_LIST = (
-    "free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify"
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.repo_scope import (  # noqa: E402
+    DEFAULT_IMMUNE_LIST,
+    parse_immune_list,
+    validate_repo,
 )
-
-
-def fail(message: str) -> NoReturn:
-    print(f"resolve_token_repos: {message}", file=sys.stderr)
-    raise SystemExit(2)
-
-
-def parse_repo(value: str | None, flag: str) -> str:
-    repo = (value or "").strip()
-    if not repo:
-        fail(f"{flag} is empty (expected 'owner/name')")
-    if not REPO_RE.match(repo):
-        fail(f"{flag} {repo!r} is not in 'owner/name' format (^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$)")
-    return repo
-
-
-def parse_immune_list(raw: str) -> list[str]:
-    entries: list[str] = []
-    for item in (raw or "").split(","):
-        item = item.strip()
-        if not item:
-            fail("--immune-list contains an empty entry (refusing to run without the immune filter)")
-        if not REPO_RE.match(item):
-            fail(f"--immune-list entry {item!r} is not in 'owner/name' format")
-        entries.append(item.lower())
-    return entries
 
 
 def main() -> int:
@@ -76,30 +51,36 @@ def main() -> int:
         default=DEFAULT_IMMUNE_LIST,
         help="comma-separated список immune-репозиториев (default: %(default)s)",
     )
+    parser.add_argument(
+        "--emit",
+        choices=("both", "target", "issue"),
+        default="both",
+        help="какой список печатать: both (target,issue), target или issue",
+    )
     args = parser.parse_args()
 
     immune = set(parse_immune_list(args.immune_list))
-    owner = (args.owner or "").strip().lower()
+    target = validate_repo(args.target_repo, "--target-repo", owner=args.owner, immune=immune)
+    issue = validate_repo(args.issue_repo, "--issue-repo", owner=args.owner, immune=immune)
 
-    repos: list[str] = []
-    seen: set[str] = set()
-    for flag, value in (("--target-repo", args.target_repo), ("--issue-repo", args.issue_repo)):
-        repo = parse_repo(value, flag)
-        if repo.lower() in immune:
-            fail(f"{flag} {repo!r} is an immune repository and cannot be granted to the agent token")
-        repo_owner, name = repo.split("/", 1)
-        if owner and repo_owner.lower() != owner:
-            fail(
-                f"{flag} {repo!r} belongs to {repo_owner!r}, expected owner {args.owner!r}"
-            )
-        key = repo.lower()
-        if key in seen:
-            continue  # дедупликация target == issue
-        seen.add(key)
+    def name(repo: str) -> str:
         # create-github-app-token с `owner:` ждёт имена без owner.
-        repos.append(name)
+        return repo.split("/", 1)[1]
 
-    print(",".join(repos))
+    if args.emit == "target":
+        print(name(target))
+    elif args.emit == "issue":
+        print(name(issue))
+    else:
+        repos: list[str] = []
+        seen: set[str] = set()
+        for repo in (target, issue):
+            key = repo.lower()
+            if key in seen:
+                continue  # дедупликация target == issue
+            seen.add(key)
+            repos.append(name(repo))
+        print(",".join(repos))
     return 0
 
 
