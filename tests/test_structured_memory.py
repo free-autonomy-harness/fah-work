@@ -339,3 +339,39 @@ class StrictValidationTest(unittest.TestCase):
     def test_strict_keeps_valid_lesson(self):
         out = memory.validate_lesson(lesson(), strict=True)
         self.assertEqual(out["id"], "pages-source-only")
+
+
+class ProvenanceTest(unittest.TestCase):
+    """T123: provenance в ALLOWED (не REQUIRED), форма проверяется."""
+
+    def test_provenance_optional_for_live_snapshot(self) -> None:
+        base = lesson()
+        self.assertNotIn("provenance", base)
+        validated = memory.validate_lesson(base)
+        self.assertNotIn("provenance", validated)
+
+    def test_provenance_validated_when_present(self) -> None:
+        provenance = {"run": "run-46763530140", "issue": 10, "pr": 42}
+        validated = memory.validate_lesson(lesson(provenance=provenance))
+        self.assertEqual(validated["provenance"], provenance)
+
+    def test_provenance_shape_rejected(self) -> None:
+        cases = [
+            "run-1",
+            {"issue": 10},
+            {"run": ""},
+            {"run": "run-46763530140", "unknown": 1},
+            {"run": "run-46763530140", "issue": 0},
+            {"run": "run-46763530140", "pr": True},
+        ]
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                memory.validate_lesson(lesson(provenance=value))
+
+    def test_provenance_references_must_match(self) -> None:
+        with self.assertRaisesRegex(ValueError, "provenance.run"):
+            memory.validate_lesson(lesson(provenance={"run": "run-999"}))
+        with self.assertRaisesRegex(ValueError, "provenance.issue"):
+            memory.validate_lesson(
+                lesson(provenance={"run": "run-46763530140", "issue": 11})
+            )

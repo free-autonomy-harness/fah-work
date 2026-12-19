@@ -2,9 +2,8 @@
 
 The canonical copy lives in fah-shell (publisher decides quarantine);
 this work copy is derived. EXPECTED_SHA256 is the sha256 of the canonical
-fah-shell post-PR-A bytes (PR-A: fah-shell#20, head
-358f44e84daef60bd25b2e590c3d633ac61f0243, scripts/structured_memory.py
-fetched via contents API at that head).
+fah-shell bytes at the T123 schema change (provenance in ALLOWED), which this
+work copy mirrors byte-for-byte.
 """
 
 import hashlib
@@ -12,10 +11,10 @@ import os
 import unittest
 from pathlib import Path
 
-# sha256 of canonical fah-shell scripts/structured_memory.py post-PR-A
-# (fah-shell#20 head 358f44e84daef60bd25b2e590c3d633ac61f0243).
+# sha256 of canonical fah-shell scripts/structured_memory.py with T123
+# provenance support (fah-shell PR #45 head).
 EXPECTED_SHA256 = (
-    "0afce4a6474e8fd6e0e4c9aea8c60cdc9c97a94ce5124e2c7d1c7089ff78a633"
+    "f2100a383ffa9d34fc4293e4b3efd7c81bb413dde68b911c85bf57ecbaa20167"
 )
 
 WORK_ROOT = Path(__file__).resolve().parents[1]
