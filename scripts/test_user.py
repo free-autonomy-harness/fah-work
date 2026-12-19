@@ -20,6 +20,7 @@ import datetime
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -33,6 +34,7 @@ from typing import Any
 
 from issue_summary import strip_run_summary
 import test_user_memory as tum
+from redact import redact
 from test_user_requests import (
     UNRESOLVED_CLOSED_REASON,
     Disposition,
@@ -886,6 +888,229 @@ DEFAULT_MODEL_CHAIN = (
 # (finish_reason=length, content пустой). Даём запас.
 REVIEW_MAX_TOKENS = 6144
 
+# --- Resilience review-цепочки: per-attempt timeout, retry/backoff, бюджет ---
+# Канонические env-имена — HARNESS_REVIEW_*; имена из дизайна
+# (HARNESS_TEST_USER_*) принимаются как алиасы.
+NVIDIA_MODELS_URL = NVIDIA_URL.removesuffix("/chat/completions") + "/models"
+
+
+def _env_number(names: tuple[str, ...], default: float, *, low: float, high: float) -> float:
+    """Первое валидное env-значение из names, с clamp в [low, high]."""
+    for name in names:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        return max(low, min(high, value))
+    return default
+
+
+ATTEMPT_TIMEOUT_SECONDS = int(_env_number(
+    ("HARNESS_REVIEW_ATTEMPT_TIMEOUT_SECONDS", "HARNESS_TEST_USER_ATTEMPT_TIMEOUT"),
+    90, low=10, high=600,
+))
+REVIEW_ATTEMPTS = int(_env_number(
+    ("HARNESS_REVIEW_ATTEMPTS", "HARNESS_TEST_USER_ATTEMPTS"), 2, low=1, high=5,
+))
+BACKOFF_BASE_SECONDS = _env_number(
+    ("HARNESS_REVIEW_BACKOFF_SECONDS", "HARNESS_TEST_USER_BACKOFF"),
+    2.0, low=0.0, high=60.0,
+)
+BACKOFF_CAP_SECONDS = _env_number(
+    ("HARNESS_REVIEW_BACKOFF_CAP_SECONDS", "HARNESS_TEST_USER_BACKOFF_CAP"),
+    10.0, low=0.0, high=120.0,
+)
+# Жёсткий дедлайн всей review-цепочки: 720 s = прежний худший случай 4 × 180.
+REVIEW_CHAIN_BUDGET_SECONDS = int(_env_number(
+    ("HARNESS_REVIEW_CHAIN_BUDGET_SECONDS", "HARNESS_TEST_USER_REVIEW_BUDGET"),
+    720, low=60, high=1800,
+))
+MIN_ATTEMPT_SECONDS = 5
+PREFLIGHT_ENABLED = (
+    os.environ.get("HARNESS_REVIEW_PREFLIGHT")
+    or os.environ.get("HARNESS_TEST_USER_PREFLIGHT")
+    or "1"
+).strip().lower() not in ("0", "false", "no", "off")
+RETRYABLE_HTTP_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
+def _now() -> float:
+    """Монотонные часы; тесты патчат эту обёртку."""
+    return time.monotonic()
+
+
+def _sleep(seconds: float) -> None:
+    """Пауза перед retry; тесты патчат эту обёртку (реальных sleep нет)."""
+    time.sleep(seconds)
+
+
+def _http_error_detail(exc: urllib.error.HTTPError, *, limit: int = 300) -> str:
+    """detail/error.message из тела HTTP-ошибки, без ключей и полного тела."""
+    body = ""
+    try:
+        raw = exc.read()
+        body = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    except Exception:  # noqa: BLE001 — тело ошибки best-effort
+        body = ""
+    detail = ""
+    if body:
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                detail = str(err.get("message") or "")
+            elif isinstance(err, str):
+                detail = err
+            detail = str(data.get("detail") or detail or "")
+    if not detail:
+        detail = f"{exc.code} {exc.reason or ''}".strip()
+    detail = redact(detail)
+    # NVIDIA-ключи в тексте ошибки маскируются даже если их нет в env.
+    detail = re.sub(r"nvapi-[A-Za-z0-9._-]+", "nvapi-***", detail)
+    return detail[:limit]
+
+
+def _classify_review_error(exc: BaseException) -> tuple[str, int | None, str]:
+    """(kind, status, detail): kind = retryable | permanent.
+
+    Пустой content и непарсимый вердикт классифицируются отдельно в
+    review_with_fallback (kind ``invalid``, без retry).
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        status = int(exc.code)
+        detail = _http_error_detail(exc)
+        retryable = status in RETRYABLE_HTTP_STATUS or status >= 500
+        return ("retryable" if retryable else "permanent"), status, detail
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "retryable", None, "timeout"
+    if isinstance(exc, urllib.error.URLError):
+        return "retryable", None, f"network: {exc.reason}"
+    if isinstance(exc, json.JSONDecodeError):
+        return "retryable", None, "truncated JSON response"
+    return "permanent", None, f"{type(exc).__name__}: {exc}"
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """Retry-After (секунды) из 429/503; HTTP-date не поддерживается."""
+    if not isinstance(exc, urllib.error.HTTPError) or exc.headers is None:
+        return None
+    try:
+        raw = exc.headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return None
+
+
+def _backoff_delay(attempt: int, retry_after: float | None, remaining: float) -> float:
+    """min(cap, max(exp, Retry-After), остаток бюджета минус MIN_ATTEMPT)."""
+    exponential = BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1))
+    wanted = exponential if retry_after is None else max(exponential, retry_after)
+    delay = min(BACKOFF_CAP_SECONDS, wanted)
+    delay = min(delay, max(0.0, remaining - MIN_ATTEMPT_SECONDS))
+    return max(0.0, delay)
+
+
+def _attempt_note(kind: str, status: int | None, detail: str, timeout: int) -> str:
+    if status is not None:
+        return f"HTTP {status}: {detail}" if kind == "permanent" else f"HTTP {status}"
+    if detail == "timeout":
+        return f"timeout ({timeout}s)"
+    return detail[:80]
+
+
+def _summarize_attempts(notes: list[str]) -> str:
+    """Схлопнуть подряд идущие одинаковые заметки: 'HTTP 503 ×2'."""
+    collapsed: list[tuple[str, int]] = []
+    for note in notes:
+        if collapsed and collapsed[-1][0] == note:
+            collapsed[-1] = (note, collapsed[-1][1] + 1)
+        else:
+            collapsed.append((note, 1))
+    return "; ".join(f"{note} ×{count}" if count > 1 else note for note, count in collapsed)
+
+
+def _render_chain_error(
+    errors: list[str],
+    *,
+    key_rejected: bool,
+    saw_retryable: bool,
+    elapsed: float,
+    attempts: int,
+    models: int,
+    budget: float,
+) -> str:
+    lines = [
+        f"all review models failed after {elapsed:.0f}s "
+        f"({attempts} attempts, {models} models, budget={budget:.0f}s):"
+    ]
+    lines.extend(f"  {error}" for error in (errors or ["no models configured"]))
+    if key_rejected:
+        lines.append(
+            "hint: NVIDIA API key rejected (HTTP 401/403) by the provider — "
+            "check NVIDIA_API_KEY, the secret slot and quota"
+        )
+    elif saw_retryable:
+        lines.append(
+            "hint: provider NVIDIA is unavailable or the key/quota is exhausted — "
+            "check status and NVIDIA_API_KEY"
+        )
+    return "\n".join(lines)
+
+
+def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
+    """Дешёвый GET /v1/models: множество advertised id или None (fail-open).
+
+    Best-effort: 401/403 — fail-closed RuntimeError (вердикт всё равно
+    невозможен); сеть/429/5xx/timeout — одна строка в лог и идём в цепочку.
+    """
+    req = urllib.request.Request(
+        NVIDIA_MODELS_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": "harness-test-user/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise RuntimeError(
+                f"NVIDIA API key rejected (HTTP {exc.code}) by preflight; "
+                "check NVIDIA_API_KEY / secret slot / quota"
+            ) from exc
+        print(
+            f"[test-user] preflight: /v1/models -> HTTP {exc.code}; continuing (fail-open)",
+            file=sys.stderr,
+        )
+        return None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        print(
+            f"[test-user] preflight: /v1/models failed: {type(exc).__name__}; "
+            "continuing (fail-open)",
+            file=sys.stderr,
+        )
+        return None
+    items = data.get("data") if isinstance(data, dict) else None
+    advertised = {
+        str(item["id"]) for item in (items or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    return advertised or None
+
 
 def review_with_fallback(
     api_key: str,
@@ -897,43 +1122,117 @@ def review_with_fallback(
     models: list[str],
     evidence: str = "",
     is_valid: Any = None,
+    budget_seconds: float | None = None,
+    preflight: bool = False,
 ) -> tuple[str, str, list[str]]:
-    """Цепочка моделей: VL с картинками, текстовые с дайджестом HTML.
+    """Цепочка моделей с retry/backoff и жёстким бюджетом времени.
 
-    Возвращает (content, model_used, errors). Пустой content, ошибка API или
-    невалидный вердикт (is_valid) — переход к следующей модели; все попытки
-    логируются.
+    Возвращает (content, model_used, errors). Retryable-ошибки (5xx/429/
+    timeout/сеть) повторяются до REVIEW_ATTEMPTS раз с паузой
+    ``_backoff_delay``; permanent (410/404, 400/422, 401/403) сразу переходят
+    к следующей модели; пустой content/невалидный вердикт (is_valid) — тоже.
+    Каждая попытка логируется без ключей и тел ответов.
     """
     digest = html_digest(html) if html else ""
+    budget = float(REVIEW_CHAIN_BUDGET_SECONDS if budget_seconds is None else budget_seconds)
+    started = _now()
+    deadline = started + max(0.0, budget)
+    if preflight:
+        advertised = preflight_models(api_key)
+        if advertised:
+            for model in models:
+                model = model.strip()
+                if model and model not in advertised:
+                    print(
+                        f"[test-user] preflight: model={model} not advertised by /v1/models",
+                        file=sys.stderr,
+                    )
     errors: list[str] = []
+    retired: set[str] = set()
+    key_rejected = False
+    saw_retryable = False
+    attempts_total = 0
+    models_tried = 0
     for model in models:
         model = model.strip()
-        if not model:
+        if not model or model in retired:
             continue
-        try:
-            content = nvidia_vision_call(
-                api_key,
-                prompt=prompt,
-                issue_text=issue_text,
-                screenshots=screenshots,
-                evidence=evidence,
-                model=model,
-            )
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            errors.append(f"{model}: {type(exc).__name__}: {str(exc)[:200]}")
-            print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+        if _now() >= deadline:
+            errors.append(f"{model}: not tried (budget exhausted)")
             continue
-        if not content.strip():
-            errors.append(f"{model}: empty content")
-            print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
-            continue
-        if is_valid is not None and not is_valid(content):
-            errors.append(f"{model}: unparseable verdict: {content[:150]!r}")
-            print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
-            continue
-        return content, model, errors
+        models_tried += 1
+        notes: list[str] = []
+        for attempt in range(1, REVIEW_ATTEMPTS + 1):
+            remaining = deadline - _now()
+            if remaining <= MIN_ATTEMPT_SECONDS:
+                notes.append("budget exhausted")
+                break
+            timeout = max(1, min(ATTEMPT_TIMEOUT_SECONDS, int(remaining)))
+            attempt_started = _now()
+            attempts_total += 1
+            try:
+                content = nvidia_vision_call(
+                    api_key,
+                    prompt=prompt,
+                    issue_text=issue_text,
+                    screenshots=screenshots,
+                    evidence=evidence,
+                    model=model,
+                    timeout=timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 — классифицируем ниже
+                kind, status, detail = _classify_review_error(exc)
+                elapsed = _now() - attempt_started
+                print(
+                    f"[test-user] review attempt model={model} "
+                    f"attempt={attempt}/{REVIEW_ATTEMPTS} timeout={timeout}s "
+                    f"-> {detail} ({kind}, {elapsed:.1f}s)",
+                    file=sys.stderr,
+                )
+                key_rejected = key_rejected or status in (401, 403)
+                saw_retryable = saw_retryable or kind == "retryable"
+                if status in (404, 410):
+                    retired.add(model)  # модель снята/не существует: больше не зовём
+                notes.append(_attempt_note(kind, status, detail, timeout))
+                if kind != "retryable" or attempt == REVIEW_ATTEMPTS:
+                    break
+                delay = _backoff_delay(
+                    attempt, _retry_after_seconds(exc), deadline - _now()
+                )
+                if delay <= 0:
+                    notes.append("no budget for retry")
+                    break
+                print(
+                    f"[test-user] retry model={model} in {delay:.1f}s ({detail[:80]})",
+                    file=sys.stderr,
+                )
+                _sleep(delay)
+                continue
+            if not content.strip():
+                notes.append("empty content")
+                break
+            if is_valid is not None and not is_valid(content):
+                notes.append(f"unparseable verdict: {content[:150]!r}")
+                break
+            return content, model, errors
+        errors.append(f"{model}: {_summarize_attempts(notes) or 'failed'}")
+        print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+    elapsed = _now() - started
+    print(
+        f"[test-user] review chain exhausted in {elapsed:.0f}s: "
+        f"{models_tried} models, {attempts_total} attempts, budget={budget:.0f}s",
+        file=sys.stderr,
+    )
     raise RuntimeError(
-        "all review models failed: " + " | ".join(errors or ["no models configured"])
+        _render_chain_error(
+            errors,
+            key_rejected=key_rejected,
+            saw_retryable=saw_retryable,
+            elapsed=elapsed,
+            attempts=attempts_total,
+            models=models_tried,
+            budget=budget,
+        )
     )
 
 
@@ -2743,6 +3042,7 @@ def main(argv: list[str] | None = None) -> int:
             models=models,
             evidence=evidence,
             is_valid=verdict_is_parseable,
+            preflight=PREFLIGHT_ENABLED,
         )
     except RuntimeError as exc:
         (args.out_dir / "review-errors.txt").write_text(

@@ -963,8 +963,9 @@ class FallbackChainTest(unittest.TestCase):
             side_effect=[
                 "",  # a: пустой content
                 __import__("urllib").error.URLError("boom"),  # b: сетевая ошибка
+                __import__("urllib").error.URLError("boom"),  # b: retry (сеть retryable)
             ],
-        ):
+        ), mock.patch.object(tu, "_sleep"):
             with self.assertRaisesRegex(RuntimeError, "all review models failed"):
                 tu.review_with_fallback(
                     "key", prompt="p", issue_text="i", screenshots=[], html=b"",

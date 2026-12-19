@@ -1,0 +1,287 @@
+"""Retry/backoff и бюджет review-цепочки test-user (design 2026-12-19).
+
+Все тесты герметичны: fake transport (nvidia_vision_call), fake clock
+(_now/_sleep), никаких реальных sleep; сеть только там, где urlopen
+preflight явно патчится.
+"""
+from __future__ import annotations
+
+import io
+import os
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import test_user as tu  # noqa: E402
+
+
+def _http_error(
+    status: int,
+    body: str = "",
+    headers: dict | None = None,
+) -> urllib.error.HTTPError:
+    fp = io.BytesIO(body.encode("utf-8")) if body else None
+    return urllib.error.HTTPError(
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        status,
+        f"HTTP {status}",
+        headers or {},
+        fp,
+    )
+
+
+class FakeClock:
+    """Монотонные часы: sleep двигает время, стоимость вызова задаёт тест."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def now_fn(self) -> float:
+        return self.now
+
+    def sleep_fn(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class FakeTransport:
+    """side_effect-подобная очередь исходов с записью model/timeout/at."""
+
+    def __init__(self, clock: FakeClock, outcomes: list, cost=None) -> None:
+        self.clock = clock
+        self.outcomes = list(outcomes)
+        self.calls: list[dict] = []
+        self.cost = cost  # callable(timeout) -> seconds, двигает часы
+
+    def __call__(
+        self, api_key, *, prompt, issue_text, screenshots,
+        evidence="", model, timeout=180,
+    ):
+        self.calls.append({"model": model, "timeout": timeout, "at": self.clock.now})
+        if self.cost is not None:
+            self.clock.advance(self.cost(timeout))
+        value = self.outcomes.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+class ReviewRetryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock()
+        self._patchers: list = []
+        self._patch("_now", self.clock.now_fn)
+        self._patch("_sleep", self.clock.sleep_fn)
+        self._patch("ATTEMPT_TIMEOUT_SECONDS", 90)
+        self._patch("REVIEW_ATTEMPTS", 2)
+        self._patch("BACKOFF_BASE_SECONDS", 2.0)
+        self._patch("BACKOFF_CAP_SECONDS", 10.0)
+        self._patch("REVIEW_CHAIN_BUDGET_SECONDS", 720)
+
+    def _patch(self, name: str, value) -> None:
+        patcher = mock.patch.object(tu, name, value)
+        patcher.start()
+        self._patchers.append(patcher)
+
+    def tearDown(self) -> None:
+        for patcher in reversed(self._patchers):
+            patcher.stop()
+
+    def run_chain(
+        self,
+        outcomes: list,
+        *,
+        models: tuple[str, ...] = ("m",),
+        budget: float | None = None,
+        cost=None,
+        is_valid=None,
+        preflight: bool = False,
+    ):
+        transport = FakeTransport(self.clock, outcomes, cost)
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
+            result = tu.review_with_fallback(
+                "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                models=list(models), is_valid=is_valid,
+                budget_seconds=budget, preflight=preflight,
+            )
+        return transport, result
+
+    # 1
+    def test_503_retries_same_model_then_succeeds(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(503), "ok"],
+        )
+        self.assertEqual(content, "ok")
+        self.assertEqual(used, "m")
+        self.assertEqual([call["model"] for call in transport.calls], ["m", "m"])
+        self.assertEqual(self.clock.sleeps, [2.0])
+        self.assertEqual(errors, [])
+
+    # 2
+    def test_timeout_exhausts_attempts_then_next_model(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [TimeoutError(), TimeoutError(), "ok"], models=("a", "b"),
+        )
+        self.assertEqual(used, "b")
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertTrue(all(call["timeout"] <= 90 for call in transport.calls))
+        self.assertEqual(self.clock.sleeps, [2.0])
+        self.assertTrue(any("timeout" in error for error in errors))
+
+    # 3
+    def test_410_skips_without_retry_and_retires_duplicate(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(410, '{"detail": "model EOL 2026-12-15"}'), "ok"],
+            models=("a", "a", "b"),
+        )
+        self.assertEqual(used, "b")
+        # повторный дубль a после 410 не зовётся
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "b"])
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("410", errors[0])
+        self.assertIn("EOL", errors[0])
+
+    # 4
+    def test_all_models_failed_is_actionable_and_redacted(self) -> None:
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-supersecret-123"}):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.run_chain(
+                    [
+                        _http_error(503),
+                        TimeoutError(),
+                        _http_error(410, '{"detail": "gone nvapi-supersecret-123"}'),
+                        _http_error(429),
+                        _http_error(429),
+                    ],
+                    models=("a", "b", "c"),
+                )
+        message = str(ctx.exception)
+        for model in ("a", "b", "c"):
+            self.assertIn(model, message)
+        for reason in ("HTTP 503", "timeout", "HTTP 410", "HTTP 429"):
+            self.assertIn(reason, message)
+        self.assertIn("NVIDIA_API_KEY", message)
+        self.assertNotIn("supersecret", message)
+
+    # 5
+    def test_chain_budget_is_enforced(self) -> None:
+        transport = FakeTransport(
+            self.clock, [TimeoutError()] * 20, lambda timeout: timeout,
+        )
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
+            with self.assertRaises(RuntimeError) as ctx:
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=["a", "b", "c", "d"], budget_seconds=200,
+                )
+        self.assertLessEqual(self.clock.now, 200)
+        self.assertTrue(all(call["at"] < 200 for call in transport.calls))
+        self.assertLessEqual(sum(self.clock.sleeps), 200)
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertIn("budget", str(ctx.exception))
+
+    # 6
+    def test_attempt_timeout_shrinks_to_remaining_budget(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [TimeoutError(), "ok"], budget=120, cost=lambda timeout: timeout,
+        )
+        self.assertEqual(used, "m")
+        self.assertEqual(len(transport.calls), 2)
+        self.assertLessEqual(transport.calls[1]["timeout"], 30)
+
+    # 7
+    def test_retry_after_is_capped(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(429, headers={"Retry-After": "120"}), "ok"],
+        )
+        self.assertEqual(used, "m")
+        self.assertEqual(self.clock.sleeps, [10.0])
+
+    # 8
+    def test_401_is_permanent_and_preflight_401_fails_fast(self) -> None:
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_chain([_http_error(401, '{"detail": "invalid key"}')])
+        self.assertIn("NVIDIA_API_KEY", str(ctx.exception))
+        with mock.patch.object(
+            tu, "preflight_models",
+            side_effect=RuntimeError(
+                "NVIDIA API key rejected (HTTP 401) by preflight; "
+                "check NVIDIA_API_KEY / secret slot / quota"
+            ),
+        ), mock.patch.object(tu, "nvidia_vision_call") as call:
+            with self.assertRaisesRegex(RuntimeError, "key rejected"):
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=["m"], preflight=True,
+                )
+            call.assert_not_called()
+
+    # 9
+    def test_preflight_fail_open_keeps_chain(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            side_effect=urllib.error.URLError("dns boom"),
+        ), mock.patch.object(sys, "stderr", stderr):
+            transport, (content, used, errors) = self.run_chain(
+                ["ok"], preflight=True,
+            )
+        self.assertEqual(used, "m")
+        self.assertEqual(content, "ok")
+        preflight_lines = [
+            line for line in stderr.getvalue().splitlines() if "preflight" in line
+        ]
+        self.assertEqual(len(preflight_lines), 1)
+
+    # 10
+    def test_success_first_attempt_no_sleep(self) -> None:
+        transport, (content, used, errors) = self.run_chain(["ok"])
+        self.assertEqual(used, "m")
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(self.clock.sleeps, [])
+
+    # 11
+    def test_http_error_detail_extracts_and_redacts(self) -> None:
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-env-secret-value"}):
+            detail = tu._http_error_detail(_http_error(
+                410,
+                '{"detail": "model EOL; auth nvapi-env-secret-value", '
+                '"key": "nvapi-body-secret"}',
+            ))
+        self.assertIn("EOL", detail)
+        self.assertNotIn("secret", detail)
+        self.assertNotIn("nvapi-body-secret", detail)
+
+    # 12
+    def test_url_error_is_retried(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [
+                urllib.error.URLError("boom"),
+                urllib.error.URLError("boom"),
+                "ok",
+            ],
+            models=("a", "b"),
+        )
+        self.assertEqual(used, "b")
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertEqual(self.clock.sleeps, [2.0])
+
+    # 13
+    def test_review_budget_fits_job_timeout(self) -> None:
+        # Худший случай: review-бюджет + скриншоты + live + SPEC merge + API.
+        other_steps = 240 + 45 + 240 + 120
+        self.assertLess(tu.REVIEW_CHAIN_BUDGET_SECONDS + other_steps, 45 * 60)
+
+
+if __name__ == "__main__":
+    unittest.main()
