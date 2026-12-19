@@ -388,11 +388,12 @@ def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
 
     Нумерация читается без обрыва на дыре: живые ключи после пропуска не
     теряются. Слот: ``HARNESS_KEY_SLOT`` из окружения (CI), иначе
-    ``issue % N`` по числу доступных ключей. Если CI передал слот, у
-    которого нет своего нумерованного ключа, — fail-closed
-    (:class:`KeySlotError`), без подмены чужим ключом. Мутирует переданный
-    env (по умолчанию ``os.environ``): дальше весь прогон видит только
-    выбранный ключ. Возвращает описание выбора без значения ключа.
+    ``issue % N``, где N — та же ёмкость, что у :func:`slot_count`
+    (живые ключи × лимит на ключ). Если CI передал слот, у которого нет
+    своего нумерованного ключа, — fail-closed (:class:`KeySlotError`), без
+    подмены чужим ключом. Мутирует переданный env (по умолчанию
+    ``os.environ``): дальше весь прогон видит только выбранный ключ.
+    Возвращает описание выбора без значения ключа.
     """
     target = os.environ if env is None else env  # type: ignore[assignment]
     numbered = _numbered_names(PROVIDER_NVIDIA, target)
@@ -401,6 +402,8 @@ def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
     keys = discover_provider_keys(PROVIDER_NVIDIA, target)
     ordered = [keys[index] for index in sorted(keys)]
     total = len(ordered)
+    # Та же ёмкость, что у slot_count(): ключи × лимит (или коридор 1).
+    capacity = provider_slot_count(PROVIDER_NVIDIA, target)
     forced = _live(target.get(SLOT_ENV))
     if _ASCII_INDEX_RE.match(forced):
         slot = int(forced)
@@ -408,10 +411,8 @@ def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
             # Граница слота = ключи × лимит на ключ (как resolve_key_for_slot),
             # а не только число ключей: 1 ключ с лимитом 2 даёт слоты 1..2.
             resolve_key_for_slot(PROVIDER_NVIDIA, slot, target)
-    elif total:
-        slot = slot_for_issue(issue, total)
     else:
-        slot = slot_for_issue(issue, DEFAULT_SLOTS)
+        slot = slot_for_issue(issue, capacity)
     if total:
         name = ordered[(slot - 1) % total]
         target[SINGLE_KEY] = _live(target.get(name))
@@ -423,7 +424,7 @@ def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
     if not numbered and slots_report.isdigit() and int(slots_report) >= 1:
         reported = int(slots_report)
     else:
-        reported = max(total, DEFAULT_SLOTS)
+        reported = capacity
     return {
         "slot": slot,
         "slots": reported,

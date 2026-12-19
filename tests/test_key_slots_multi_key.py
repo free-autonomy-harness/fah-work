@@ -102,6 +102,37 @@ class SubqDiscoveryTest(unittest.TestCase):
             key_slots.discover_provider_keys("acme", clean_env())
 
 
+class CanonicalIndexTest(unittest.TestCase):
+    """Ведущий ноль (_01/_02) не канон ни в discovery, ни в alias, ни в слоте."""
+
+    def test_leading_zero_key_is_never_selected(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY_01="leading-zero-value",
+            NVIDIA_API_KEY_3="k3",
+        )
+        # discovery и очередь видят только канонический _3.
+        self.assertEqual(
+            key_slots.discover_provider_keys("nvidia", env),
+            {3: "NVIDIA_API_KEY_3"},
+        )
+        self.assertEqual(
+            key_slots.queue_key_names("issue", env), ["NVIDIA_API_KEY_3"]
+        )
+        # Alias с ведущим нулём отвергается, даже если переменная живая.
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name(
+                "issue", 0, env, alias="NVIDIA_API_KEY_01"
+            )
+        self.assertNotIn("leading-zero-value", str(cm.exception))
+
+    def test_leading_zero_is_not_a_slot_key(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_01="leading-zero-value")
+        info = key_slots.apply_key_slot(1, env)
+        self.assertFalse(info["configured"])
+        self.assertEqual(info["source"], "none")
+        self.assertNotIn("NVIDIA_API_KEY", env)
+
+
 class DeclarativeLimitTest(unittest.TestCase):
     def test_unit_limit_without_declaration(self) -> None:
         self.assertEqual(
@@ -179,6 +210,40 @@ class DeclarativeLimitTest(unittest.TestCase):
         with self.assertRaises(key_slots.KeySlotError) as cm:
             key_slots.provider_key_limit("subq", clean_env(), config)
         self.assertNotIn("five-secret", str(cm.exception))
+
+    def test_discovery_and_slot_count_agree_on_holey_numbering(self) -> None:
+        # Дырявая нумерация: _2/_4 без _1 и без base. Discovery, slot_count
+        # и resolve_key_for_slot обязаны описывать одно и то же множество.
+        env = clean_env(SUBQ_API_KEY_2=VALUE_2, SUBQ_API_KEY_4=VALUE_4)
+        discovered = key_slots.discover_provider_keys("subq", env)
+        self.assertEqual(discovered, {2: "SUBQ_API_KEY_2", 4: "SUBQ_API_KEY_4"})
+        for limit_env, limit in (({}, 1), ({"HARNESS_KEY_LIMIT_SUBQ": "5"}, 5)):
+            with self.subTest(limit=limit):
+                probe = clean_env(SUBQ_API_KEY_2=VALUE_2, SUBQ_API_KEY_4=VALUE_4,
+                                  **limit_env)
+                slots = key_slots.provider_slot_count("subq", probe, config={})
+                self.assertEqual(slots, len(discovered) * limit)
+                names = [
+                    key_slots.resolve_key_for_slot("subq", slot, probe, config={})["name"]
+                    for slot in range(1, slots + 1)
+                ]
+                # Каждый живой ключ получает ровно limit слотов, без потерь.
+                for name in discovered.values():
+                    self.assertEqual(names.count(name), limit)
+                with self.assertRaises(key_slots.KeySlotError):
+                    key_slots.resolve_key_for_slot("subq", slots + 1, probe, config={})
+
+    def test_slot_count_wraps_holey_discovery_for_nvidia(self) -> None:
+        # base = ключ 1, _2 и _4 живые: slot_count не теряет base и _4.
+        env = clean_env(NVIDIA_API_KEY="base", NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
+        discovered = key_slots.discover_provider_keys("nvidia", env)
+        self.assertEqual(len(discovered), 3)
+        self.assertEqual(key_slots.slot_count(env, config={}), len(discovered))
+        self.assertEqual(
+            {key_slots.resolve_key_for_slot("nvidia", slot, env, config={})["name"]
+             for slot in range(1, len(discovered) + 1)},
+            set(discovered.values()),
+        )
 
 
 class SlotMappingTest(unittest.TestCase):
@@ -265,6 +330,16 @@ class ApplyProviderSlotTest(unittest.TestCase):
         with self.assertRaises(key_slots.KeySlotError):
             key_slots.apply_provider_key_slot("subq", 1, env, config={})
 
+    def test_empty_numbered_key_is_not_a_slot(self) -> None:
+        # _2 пуст: это не слот. Forced slot 2 за ёмкостью (1 живой ключ × 1)
+        # fail-closed, а не wrap на живой _4.
+        env = clean_env(
+            SUBQ_API_KEY_2="", SUBQ_API_KEY_4=VALUE_4, HARNESS_KEY_SLOT="2",
+        )
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.apply_provider_key_slot("subq", 1, env, config={})
+        self.assertNotIn("SUBQ_API_KEY", env)
+
     def test_no_keys_fails_closed(self) -> None:
         with self.assertRaises(key_slots.KeySlotError):
             key_slots.apply_provider_key_slot("subq", 1, clean_env())
@@ -340,6 +415,33 @@ class LegacyAgentSlotTest(unittest.TestCase):
         )
         with self.assertRaises(key_slots.KeySlotError):
             key_slots.apply_key_slot(1, env)
+
+    def test_empty_numbered_key_is_not_replaced_by_next(self) -> None:
+        # _2 пуст: ёмкость = 1 живой ключ × 1. Forced slot 2 fail-closed,
+        # без подмены пустого слота живым _1.
+        env = clean_env(
+            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="", HARNESS_KEY_SLOT="2"
+        )
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.apply_key_slot(1, env)
+        self.assertNotIn("NVIDIA_API_KEY", env)
+
+    def test_apply_reports_same_capacity_as_slot_count(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_1="k1", HARNESS_KEY_LIMIT_NVIDIA="2")
+        info = key_slots.apply_key_slot(1, env)
+        self.assertEqual(info["slots"], key_slots.slot_count(env, config={}))
+        self.assertEqual(info["slots"], 2)
+
+    def test_local_slot_uses_slot_count_capacity(self) -> None:
+        # 2 ключа × лимит 2 = 4 слота: issue 3 → слот 3 (не 1), ключ по кругу.
+        env = clean_env(
+            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2",
+            HARNESS_KEY_LIMIT_NVIDIA="2",
+        )
+        info = key_slots.apply_key_slot(3, env)
+        self.assertEqual(info["slot"], 3)
+        self.assertEqual(info["slots"], 4)
+        self.assertEqual(env["NVIDIA_API_KEY"], "k1")
 
 
 class SubqQueueTest(unittest.TestCase):
