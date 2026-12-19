@@ -45,16 +45,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Download agent artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           name: ${{ inputs.artifact_name }}
@@ -62,15 +62,23 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifact
 
-      - name: Resolve core repo name
+      - name: Validate issue repo
         id: core
         env:
           ISSUE_REPO: ${{ inputs.issue_repo }}
-        run: echo "name=${ISSUE_REPO##*/}" >> "$GITHUB_OUTPUT"
+          OWNER: ${{ github.repository_owner }}
+          IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
+        run: |
+          # Единый helper (repo_scope.py): owner/name формат, owner, immune-list.
+          name=$(python3 scripts/repo_scope.py \
+            --repo "$ISSUE_REPO" \
+            --owner "$OWNER" \
+            --immune-list "$IMMUNE_LIST")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - name: Core token (комментарий в issue)
         id: core-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}

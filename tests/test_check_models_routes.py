@@ -42,6 +42,7 @@ def _run(script: str, route: str) -> tuple[int, str, str]:
         proc = subprocess.run(
             ["bash", "-euo", "pipefail", "-c", script],
             env=env,
+            cwd=str(ROOT),  # plan читает scripts/model_chain.json из checkout
             capture_output=True,
             text=True,
             check=False,
@@ -90,15 +91,24 @@ class CheckModelsRoutesTest(unittest.TestCase):
         for route in self.routes:
             self.assertIn(route, output)
 
-    def test_whitelist_matches_chain(self) -> None:
-        """Добавили маршрут в цепочку — обязаны добавить в whitelist plan-шага."""
-        for route in self.routes:
-            self.assertIn(
-                f'"{route}"',
-                self.script,
-                f"маршрут {route} есть в model_chain.json, но не в whitelist "
-                "check-models — dispatch по нему упадёт",
-            )
+    def test_whitelist_comes_from_chain_file(self) -> None:
+        """Список ALL не дублируется в YAML: plan читает model_chain.json."""
+        self.assertIn("model_chain.json", self.script)
+        self.assertNotIn("kimi-k31-pro-nvidia", self.script)
+
+    def test_workflow_guards(self) -> None:
+        doc = yaml.safe_load(WF.read_text(encoding="utf-8")) or {}
+        # Параллельный smoke не бомбит общий ключ всеми маршрутами.
+        self.assertEqual(doc["jobs"]["smoke"]["strategy"]["max-parallel"], 3)
+        # Один прогон check-models на набор, без гонки за переменную.
+        self.assertIn("work-check-models-", doc["concurrency"]["group"])
+        gate = doc["jobs"]["gate"]
+        self.assertEqual(gate["if"], "${{ always() && !cancelled() }}")
+        token = next(s for s in gate["steps"] if s.get("id") == "app")
+        permissions = {k: v for k, v in token["with"].items() if k.startswith("permission-")}
+        self.assertEqual(permissions, {"permission-actions": "write"})
+        # actions:write нужен только App-токену, не GITHUB_TOKEN workflow.
+        self.assertEqual(doc["permissions"], {"contents": "read"})
 
 
 if __name__ == "__main__":

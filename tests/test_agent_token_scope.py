@@ -76,8 +76,8 @@ class AgentTokenScopeTest(unittest.TestCase):
         self.assertNotEqual(repositories.lower(), "all")
         self.assertEqual(
             repositories,
-            "${{ steps.resolve.outputs.repositories }}",
-            "token scope must come from the resolve step (guarded script)",
+            "${{ steps.resolve.outputs.target }}",
+            "target token scope must come from the target list of the resolve step",
         )
 
         # Resolve-шаг идёт ДО первого create-github-app-token и считает scope
@@ -139,6 +139,21 @@ class AgentTokenScopeTest(unittest.TestCase):
                 self.assertIn("/", repo)
                 self.assertNotIn(repo.lower(), IMMUNE_REPOS)
                 self.assertTrue(repo.rsplit("/", 1)[-1])
+
+    def test_two_tokens_have_separate_scopes(self) -> None:
+        """Target-токен видит только target, issue-токен — только issue-репо."""
+        issue_token = next(step for step in self.steps if step.get("id") == "issue-token")
+        self.assertEqual(
+            issue_token["with"]["repositories"],
+            "${{ steps.resolve.outputs.issue }}",
+        )
+        self.assertEqual(
+            self.target_token["with"]["repositories"],
+            "${{ steps.resolve.outputs.target }}",
+        )
+        # Резолвер вызывается для каждого списка отдельно (--emit).
+        self.assertIn("--emit target", self.resolve_step["run"])
+        self.assertIn("--emit issue", self.resolve_step["run"])
 
     def test_all_agent_tokens_have_explicit_repository_scope(self) -> None:
         token_steps = [

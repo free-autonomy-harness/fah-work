@@ -31,12 +31,26 @@ class CostReportWorkflowTest(unittest.TestCase):
         for name in ("run_id", "issue_repo", "issue"):
             self.assertIn(name, inputs)
 
-    def test_repositories_uses_resolved_repo_name(self) -> None:
+    def test_repositories_uses_validated_repo_name(self) -> None:
         """`repositories:` не должен получать owner/name напрямую."""
         self.assertNotIn("repositories: ${{ inputs.issue_repo }}", self.text)
         self.assertIn("repositories: ${{ steps.core.outputs.name }}", self.text)
-        # имя вырезается из owner/name
-        self.assertIn("${ISSUE_REPO##*/}", self.text)
+        # Валидация owner/immune и вырезание имени — единый helper.
+        self.assertIn("scripts/repo_scope.py", self.text)
+        self.assertNotIn("${ISSUE_REPO##*/}", self.text)
+
+    def test_issue_repo_is_validated_before_token(self) -> None:
+        steps = self.doc["jobs"]["report"]["steps"]
+        ids = [step.get("id") for step in steps]
+        self.assertLess(ids.index("core"), next(
+            i for i, step in enumerate(steps)
+            if str(step.get("uses", "")).startswith("actions/create-github-app-token")
+        ))
+        validate = next(step for step in steps if step.get("id") == "core")
+        self.assertEqual(validate["env"]["ISSUE_REPO"], "${{ inputs.issue_repo }}")
+        self.assertEqual(validate["env"]["OWNER"], "${{ github.repository_owner }}")
+        self.assertIn("fah-verify", validate["env"]["IMMUNE_LIST"])
+        self.assertIn("fah-manage-settings", validate["env"]["IMMUNE_LIST"])
 
     def test_token_step_declares_owner_separately(self) -> None:
         steps = self.doc["jobs"]["report"]["steps"]

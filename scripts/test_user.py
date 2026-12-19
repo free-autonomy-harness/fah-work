@@ -845,7 +845,9 @@ DEFAULT_MODEL_CHAIN = (
     "nvidia/nemotron-3.5-super-vl-120b-a12b,"  # vision: скриншоты
     "moonshotai/kimi-k3.1-pro,"                # текст: дайджест HTML
     "minimaxai/minimax-m3.1-flash,"
-    "mistralai/mistral-large-4-1t-a52b,"
+    # mistral-large-4 снят провайдером (HTTP 410 Gone, run 50422936582);
+    # заменён на GLM 5.3 Flash из model_chain.json.
+    "z-ai/glm-5.3-flash,"
 )
 # Nemotron VL — reasoning-модель: при max_tokens=2048 всё съедало мышление
 # (finish_reason=length, content пустой). Даём запас.

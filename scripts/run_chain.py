@@ -1033,10 +1033,15 @@ def run_route(
         events: list[dict[str, Any]] = []
         summary = ""
         transcript_error = ""
-        # Маршруты с base_url идут сразу в legacy `-z`: endpoint уже лежит в
-        # env (OPENAI_BASE_URL/HERMES_BASE_URL), а usage в transcript-режиме
-        # пока не пишется (у chat нет --usage-file).
-        use_transcript = transcript_supported(image, out_dir) and not base_url
+        # base_url-маршруты (FreeLLMAPI) идут в transcript-режиме, как и
+        # nvidia: `chat --oneshot -q --format stream-json --base-url <url>`
+        # (без --usage-file — его отверг разбор аргументов, run 49807901391).
+        # Прежний принудительный `-z` (3ba5c2e) терял ход внутри образа:
+        # live-прогон 50130733027 — main-turn завершился до первого вызова
+        # модели с outcome "unknown" ("restarted mid-turn"), exit 2. Тот же
+        # образ в transcript-режиме работает (успешные nvidia-прогоны).
+        # `-z` остаётся только fallback'ом, если образ не отдал stream-json.
+        use_transcript = transcript_supported(image, out_dir)
         for attempt_mode in ("transcript", "legacy"):
             if attempt_mode == "transcript" and not use_transcript:
                 continue

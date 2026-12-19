@@ -176,58 +176,74 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(slot["default"], "")
         self.assertFalse(slot["required"])
 
-    def test_concurrency_group_is_slot_based(self) -> None:
-        # P5.1: прогоны от core/dispatch попадают в группу слота (1 прогон
-        # на слот → не больше N параллельных); ручные запуски без slot —
-        # в прежнюю per-issue группу. % в GitHub expressions не работает,
-        # поэтому сама группа арифметики не содержит.
-        group = self.doc["concurrency"]["group"]
-        self.assertIn("work-agent-slot-", group)
-        self.assertIn("inputs.key_slot", group)
-        self.assertIn("format('work-agent-{0}-{1}', inputs.target, inputs.issue)", group)
-        self.assertEqual(self.doc["concurrency"]["cancel-in-progress"], False)
-        steps = self.doc["jobs"]["agent"]["steps"]
-        slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
-        run = slot_step["run"]
-        # Слот всегда считается в bash: KEY_SLOT от dispatch приоритетен,
-        # иначе issue % SLOTS с маппингом 0 → N (как slot_for_issue).
-        self.assertIn("SLOT=$((ISSUE_N % SLOTS))", run)
-        self.assertIn('if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi', run)
-        self.assertIn('SLOT="${KEY_SLOT:-}"', run)
+    def test_workflow_concurrency_is_per_issue(self) -> None:
+        # Два агента одной issue не параллелятся, даже если один прогон
+        # пришёл с key_slot, а другой (ручной) — без него.
+        concurrency = self.doc["concurrency"]
+        self.assertEqual(
+            concurrency["group"], "work-agent-${{ inputs.target }}-${{ inputs.issue }}"
+        )
+        self.assertEqual(concurrency["cancel-in-progress"], False)
 
-    def test_no_arithmetic_operators_in_expressions(self) -> None:
-        # GitHub expressions не поддерживают % — вся арифметика только в bash.
-        import re
+    def test_job_concurrency_is_resolved_slot(self) -> None:
+        # Сериализация по ключу: слот разрешён в plan (inputs.key_slot или
+        # issue % N), job-level concurrency видит needs.outputs.
+        agent = self.doc["jobs"]["agent"]
+        self.assertEqual(agent["needs"], "plan")
+        self.assertEqual(
+            agent["concurrency"]["group"], "work-agent-slot-${{ needs.plan.outputs.slot }}"
+        )
+        self.assertEqual(agent["concurrency"]["cancel-in-progress"], False)
 
-        text = WF.read_text(encoding="utf-8")
-        for expr in re.findall(r"\$\{\{.*?\}\}", text):
-            self.assertNotIn("%", expr, msg=expr)
-
-    def test_key_slot_step_computes_one_based_slot(self) -> None:
+    def test_slot_step_computes_one_based_slot_in_plan(self) -> None:
         # Слот 1..N, тот же счёт, что в scripts/key_slots.py и core/dispatch.
-        steps = self.doc["jobs"]["agent"]["steps"]
+        steps = self.doc["jobs"]["plan"]["steps"]
         slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
         self.assertEqual(slot_step["env"]["KEY_SLOT"], "${{ inputs.key_slot }}")
         self.assertIn("HARNESS_KEY_SLOTS", slot_step["env"]["KEY_SLOTS"])
+        self.assertIn("JOB_TIMEOUT_MINUTES", slot_step["env"])
         script = slot_step["run"]
         self.assertIn("% SLOTS", script)
         self.assertIn("-eq 0", script)
         self.assertIn("SLOT=$SLOTS", script)
+        # Нормализованный KEY_SLOTS, лимит job'а и бюджет цепочки уходят в outputs.
+        self.assertIn('echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"', script)
+        self.assertIn('"budget=$(( (JOB_MINUTES - 20) * 60 ))"', script)
+        self.assertEqual(
+            self.doc["jobs"]["plan"]["outputs"]["timeout"],
+            "${{ steps.key-slot.outputs.timeout }}",
+        )
 
-    def test_secret_lookup_uses_bash_computed_slot(self) -> None:
+    def test_secret_lookup_uses_resolved_slot_and_fails_closed(self) -> None:
         steps = self.doc["jobs"]["agent"]["steps"]
         run_step = next(s for s in steps if s.get("name") == "Run Hermes model chain")
         env = run_step["env"]
         self.assertEqual(
-            env["NVIDIA_API_KEY"],
-            "${{ secrets[format('NVIDIA_API_KEY_{0}', steps.key-slot.outputs.slot)] || secrets.NVIDIA_API_KEY }}",
+            env["SLOT_KEY"],
+            "${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] }}",
         )
-        self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ steps.key-slot.outputs.slot }}")
+        self.assertEqual(env["SINGLE_KEY"], "${{ secrets.NVIDIA_API_KEY }}")
+        self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ needs.plan.outputs.slot }}")
+        self.assertEqual(env["HARNESS_KEY_SLOTS"], "${{ needs.plan.outputs.slots }}")
+        # Нет секрета слота → шаг падает, а не берёт чужой ключ.
+        self.assertIn("fail-closed", run_step["run"])
+        self.assertIn('exit 1', run_step["run"])
 
     def test_only_selected_key_is_exposed_to_the_job(self) -> None:
         # job env не должен перечислять NVIDIA_API_KEY_1..N поимённо
         text = WF.read_text(encoding="utf-8")
         self.assertNotIn("secrets.NVIDIA_API_KEY_2", text)
+
+    def test_no_arithmetic_operators_in_expressions(self) -> None:
+        # GitHub expressions не поддерживают арифметику (%/*/-): она только
+        # в bash (plan: слот и бюджет цепочки).
+        import re
+
+        text = WF.read_text(encoding="utf-8")
+        for expr in re.findall(r"\$\{\{.*?\}\}", text):
+            self.assertNotIn("%", expr, msg=expr)
+            self.assertNotRegex(expr, r"\d\s*[*/+-]\s*\d", msg=expr)
 
 
 class RunChainKeySlotTest(unittest.TestCase):
@@ -348,29 +364,29 @@ class ConfigAliasTest(unittest.TestCase):
     """fah.config.yml: явный alias приоритетен; недоступен — динамика."""
 
     def test_available_alias_wins_regardless_of_discriminator(self) -> None:
-        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4", VERIFY_STYLE_KEY="alias-value")
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
         for disc in (0, 1, 7, 42):
             with self.subTest(disc=disc):
                 self.assertEqual(
-                    key_slots.select_queue_key_name("service", disc, env, alias="VERIFY_STYLE_KEY"),
-                    "VERIFY_STYLE_KEY",
+                    key_slots.select_queue_key_name("service", disc, env, alias="NVIDIA_API_KEY_4"),
+                    "NVIDIA_API_KEY_4",
                 )
 
     def test_missing_alias_falls_back_to_dynamic_even(self) -> None:
         env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
         self.assertEqual(
-            key_slots.select_queue_key_name("service", 0, env, alias="GONE_SECRET"),
+            key_slots.select_queue_key_name("service", 0, env, alias="NVIDIA_API_KEY_8"),
             "NVIDIA_API_KEY_2",
         )
         self.assertEqual(
-            key_slots.select_queue_key_name("service", 1, env, alias="GONE_SECRET"),
+            key_slots.select_queue_key_name("service", 1, env, alias="NVIDIA_API_KEY_8"),
             "NVIDIA_API_KEY_4",
         )
 
     def test_blank_alias_value_counts_as_missing(self) -> None:
-        env = clean_env(NVIDIA_API_KEY_2="k2", EMPTY_ALIAS="   ")
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_6="   ")
         self.assertEqual(
-            key_slots.select_queue_key_name("service", 0, env, alias="EMPTY_ALIAS"),
+            key_slots.select_queue_key_name("service", 0, env, alias="NVIDIA_API_KEY_6"),
             "NVIDIA_API_KEY_2",
         )
 
@@ -396,6 +412,56 @@ class ConfigAliasTest(unittest.TestCase):
             key_slots.resolve_queue_alias(cfg, "issue")
         self.assertEqual(key_slots.resolve_queue_alias(cfg, "service"), "NVIDIA_API_KEY_2")
         self.assertEqual(key_slots.resolve_queue_alias({}, "service"), "")
+
+
+class ConfigAliasQueueValidationTest(unittest.TestCase):
+    """T111: alias из конфига обязан принадлежать запрошенной очереди."""
+
+    def test_q1_base_alias_rejected_for_q2_without_reading_it(self) -> None:
+        # NVIDIA_API_KEY = Q1 (base): для Q2-потребителя это отказ,
+        # значение не читается и не попадает в сообщение.
+        env = clean_env(NVIDIA_API_KEY="q1-base-value", NVIDIA_API_KEY_2="k2")
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name("service", 0, env, alias="NVIDIA_API_KEY")
+        self.assertIn("Q1", str(cm.exception))
+        self.assertNotIn("q1-base-value", str(cm.exception))
+
+    def test_q1_odd_alias_rejected_for_q2(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_1="q1-odd-value", NVIDIA_API_KEY_2="k2")
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name("service", 0, env, alias="NVIDIA_API_KEY_1")
+        self.assertNotIn("q1-odd-value", str(cm.exception))
+
+    def test_q2_even_alias_rejected_for_q1(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="q2-value")
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name("issue", 0, env, alias="NVIDIA_API_KEY_2")
+        self.assertNotIn("q2-value", str(cm.exception))
+
+    def test_valid_even_alias_selected_for_q2(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
+        self.assertEqual(
+            key_slots.select_queue_key_name("service", 3, env, alias="NVIDIA_API_KEY_4"),
+            "NVIDIA_API_KEY_4",
+        )
+
+    def test_valid_base_alias_selected_for_q1(self) -> None:
+        env = clean_env(NVIDIA_API_KEY="base")
+        self.assertEqual(
+            key_slots.select_queue_key_name("issue", 0, env, alias="NVIDIA_API_KEY"),
+            "NVIDIA_API_KEY",
+        )
+
+    def test_garbage_alias_rejected_without_echoing_it(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2", GARBAGE_ALIAS="garbage-value")
+        with self.assertRaises(key_slots.QueueSelectionError) as cm:
+            key_slots.select_queue_key_name("service", 0, env, alias="GARBAGE_ALIAS")
+        self.assertNotIn("garbage-value", str(cm.exception))
+
+    def test_alias_with_non_ascii_digits_rejected(self) -> None:
+        env = clean_env(NVIDIA_API_KEY_2="k2")
+        with self.assertRaises(key_slots.QueueSelectionError):
+            key_slots.select_queue_key_name("service", 0, env, alias="NVIDIA_API_KEY_٢")
 
 
 class SelectQueueCliTest(unittest.TestCase):
@@ -437,19 +503,20 @@ class SelectQueueCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "fah.config.yml"
             config.write_text(
-                "providers:\n  nvidia:\n    secret: CUSTOM_Q2_KEY\n    queue: service\n",
+                "providers:\n  nvidia:\n    secret: NVIDIA_API_KEY_4\n    queue: service\n",
                 encoding="utf-8",
             )
             output = Path(tmp) / "github-output.txt"
+            # Динамика по disc 0 выбрала бы _2; alias из конфига приоритетен.
             code, _, err = self._run(
                 "--queue", "service", "--discriminator", "0", "--config", str(config),
-                secrets={"NVIDIA_API_KEY_2": "v2", "CUSTOM_Q2_KEY": "custom-value"},
+                secrets={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
                 github_output=output,
             )
             self.assertEqual(code, 0)
-            self.assertEqual(output.read_text(encoding="utf-8"), "name=CUSTOM_Q2_KEY\n")
-            self.assertNotIn("custom-value", err)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
             self.assertNotIn("v2", err)
+            self.assertNotIn("v4", err)
 
     def test_empty_queue_fails_closed_with_reason_and_no_values(self) -> None:
         code, _, err = self._run(
@@ -470,6 +537,147 @@ class SelectQueueCliTest(unittest.TestCase):
         self.assertIn("not valid JSON", stderr.getvalue())
         self.assertNotIn("leaked-value", stderr.getvalue())
 
+    def _run_controlled(self, *argv: str, env: dict[str, str]) -> tuple[int, str, str]:
+        # Полностью контролируемое окружение: проверяем приоритет источников.
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_invalid_alias_fails_before_writing_github_output(self) -> None:
+        # Q1-base alias при queue service → отказ ДО записи name= в $GITHUB_OUTPUT.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n  nvidia:\n    secret: NVIDIA_API_KEY\n    queue: service\n",
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_controlled(
+                "--queue", "service", "--discriminator", "0", "--config", str(config),
+                env={
+                    "NVIDIA_API_KEY": "q1-base-value",
+                    "NVIDIA_API_KEY_2": "v2",
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("queue", err)
+            self.assertNotIn("q1-base-value", err)
+            self.assertNotIn("v2", err)
+            self.assertEqual(out, "")
+            self.assertFalse(output.exists())
+
+    def test_empty_json_does_not_fall_back_to_env(self) -> None:
+        # "{}" задан → JSON-режим: os.environ-ключи НЕ подмешиваются.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_controlled(
+                "--queue", "service", "--discriminator", "0",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={
+                    "ALL_SECRETS_JSON": "{}",
+                    "NVIDIA_API_KEY_2": "env-value",
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("Q2", err)
+            self.assertNotIn("env-value", err)
+            self.assertEqual(out, "")
+            self.assertFalse(output.exists())
+
+    def test_invalid_json_does_not_fall_back_to_env(self) -> None:
+        code, out, err = self._run_controlled(
+            "--queue", "service", "--discriminator", "0",
+            env={
+                "ALL_SECRETS_JSON": '{"NVIDIA_API_KEY_2": "leaked-value"',
+                "NVIDIA_API_KEY_2": "env-value",
+            },
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", err)
+        self.assertNotIn("env-value", err)
+        self.assertNotIn("leaked-value", err)
+        self.assertEqual(out, "")
+
+    def test_blank_json_uses_env_mode(self) -> None:
+        # Env-режим только при отсутствии/пустом ALL_SECRETS_JSON.
+        for blank in ("", "   "):
+            with self.subTest(blank=repr(blank)):
+                code, out, err = self._run_controlled(
+                    "--queue", "service", "--discriminator", "0",
+                    "--config", "/nonexistent/fah.config.yml",
+                    env={"ALL_SECRETS_JSON": blank, "NVIDIA_API_KEY_2": "v2"},
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(out, "name=NVIDIA_API_KEY_2\n")
+                self.assertNotIn("v2", err)
+
+    def _run_env_mode(self, *argv: str, env: dict[str, str],
+                      github_output: Path | None = None) -> tuple[int, str, str]:
+        # Env-режим (T110): ALL_SECRETS_JSON отсутствует; allowlist приходит
+        # как отдельные переменные окружения (пустые = секрет отсутствует).
+        env_patch = dict(env)
+        env_patch.pop("ALL_SECRETS_JSON", None)
+        if github_output is not None:
+            env_patch["GITHUB_OUTPUT"] = str(github_output)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env_patch, clear=True), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_env_mode_selects_even_key_and_ignores_empty_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_env_mode(
+                "--queue", "service", "--discriminator", "1",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={
+                    "NVIDIA_API_KEY": "q1-base",
+                    "NVIDIA_API_KEY_2": "v2",
+                    "NVIDIA_API_KEY_4": "",       # отсутствующий секрет → пустая строка
+                    "NVIDIA_API_KEY_6": "v6",
+                    "NVIDIA_API_KEY_16": "",
+                },
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            # Кандидаты: _2 и _6; discriminator 1 → второй кандидат.
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_6\n")
+            self.assertNotIn("v2", err)
+            self.assertNotIn("v6", err)
+
+    def test_env_mode_empty_queue_fails_closed(self) -> None:
+        code, _, err = self._run_env_mode(
+            "--queue", "service", "--discriminator", "3",
+            env={"NVIDIA_API_KEY": "q1-base", "NVIDIA_API_KEY_1": "q1-odd"},
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Q2", err)
+        self.assertNotIn("q1-base", err)
+        self.assertNotIn("q1-odd", err)
+
+    def test_env_mode_alias_priority_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n  nvidia:\n    secret: NVIDIA_API_KEY_4\n    queue: service\n",
+                encoding="utf-8",
+            )
+            output = Path(tmp) / "github-output.txt"
+            code, _, err = self._run_env_mode(
+                "--queue", "service", "--discriminator", "0",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                github_output=output,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
+            self.assertNotIn("v4", err)
+
     def test_negative_discriminator_fails_closed_without_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             code, _, err = self._run(
@@ -482,7 +690,19 @@ class SelectQueueCliTest(unittest.TestCase):
 
 
 class TestUserWorkflowQueueTest(unittest.TestCase):
-    """test-user.yml берёт ключ динамически: toJSON(secrets) + secrets[name]."""
+    """test-user.yml берёт ключ динамически: allowlist env + secrets[name] (T110)."""
+
+    ALLOWLIST_KEYS = [
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_2",
+        "NVIDIA_API_KEY_4",
+        "NVIDIA_API_KEY_6",
+        "NVIDIA_API_KEY_8",
+        "NVIDIA_API_KEY_10",
+        "NVIDIA_API_KEY_12",
+        "NVIDIA_API_KEY_14",
+        "NVIDIA_API_KEY_16",
+    ]
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -493,15 +713,29 @@ class TestUserWorkflowQueueTest(unittest.TestCase):
     def _step_by_name(self, name: str) -> dict:
         return next(s for s in self.steps if s.get("name") == name)
 
-    def test_nvidia_key_step_uses_tojson_secrets_and_config(self) -> None:
+    def test_nvidia_key_step_uses_allowlist_env_and_config(self) -> None:
         step = next(s for s in self.steps if s.get("id") == "nvidia-key")
-        self.assertEqual(step["env"]["ALL_SECRETS_JSON"], "${{ toJSON(secrets) }}")
-        self.assertEqual(step["env"]["DISCRIMINATOR"], "${{ github.event.inputs.issue }}")
+        env = step["env"]
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        for name in self.ALLOWLIST_KEYS:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        self.assertEqual(env["DISCRIMINATOR"], "${{ github.event.inputs.issue }}")
         run = step["run"]
         self.assertIn("select-queue", run)
         self.assertIn("--queue service", run)
         self.assertIn("--config fah.config.yml", run)
         self.assertIn("--discriminator", run)
+
+    def test_workflow_has_no_tojson_secrets(self) -> None:
+        # toJSON(secrets) = дамп всех секретов → флаг potentially malicious.
+        self.assertNotIn("toJSON(secrets)", self.text)
+        self.assertNotIn("ALL_SECRETS_JSON", self.text)
+
+    def test_selector_run_block_has_no_literal_secret_names(self) -> None:
+        # Селектор выбирает ключ динамически — литералов ключей в run быть не должно.
+        step = next(s for s in self.steps if s.get("id") == "nvidia-key")
+        for name in self.ALLOWLIST_KEYS:
+            self.assertNotIn(name, step["run"])
 
     def test_review_steps_use_dynamic_secret_name(self) -> None:
         expected = "${{ secrets[steps.nvidia-key.outputs.name] }}"
@@ -510,9 +744,15 @@ class TestUserWorkflowQueueTest(unittest.TestCase):
         browser = self._step_by_name("Browser-driven multi-step probe")
         self.assertEqual(browser["env"]["NVIDIA_API_KEY"], expected)
 
-    def test_no_literal_secret_name_in_workflow(self) -> None:
-        # Литерал secrets.NVIDIA_API_KEY не зашивается — только secrets[name].
-        self.assertNotIn("secrets.NVIDIA_API_KEY", self.text)
+    def test_no_literal_secret_name_outside_allowlist_step(self) -> None:
+        # Литералы секретов допустимы только в allowlist env селектора;
+        # остальные шаги берут ключ через secrets[steps.nvidia-key.outputs.name].
+        for step in self.steps:
+            if step.get("id") == "nvidia-key":
+                continue
+            blob = json.dumps(step)
+            for name in self.ALLOWLIST_KEYS:
+                self.assertNotIn(f"secrets.{name}", blob)
 
     def test_pyyaml_installed_before_key_selection(self) -> None:
         install = self._step_by_name("Install dependencies")

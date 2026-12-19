@@ -68,16 +68,31 @@ def main(argv: list[str] | None = None) -> int:
             Path(__file__).with_name("model_chain.json").read_text(encoding="utf-8")
         )
     ]
+    all_ok = True
     for route in expected:
         path = results_dir / f"result-{route}.json"
         if not path.exists():
             print(f"[gate] missing: {route}: smoke result missing")
+            all_ok = False
             continue
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[gate] failed: {route}: unreadable result ({exc})")
+            all_ok = False
+            continue
         if data.get("exit") != 0:
             print(f"[gate] failed: {route}: {str(data.get('error'))[:200]}")
+            all_ok = False
         else:
             print(f"[gate] ok: {route}")
+
+    if not all_ok:
+        # Fail-closed: при неполном/упавшем smoke переменную не трогаем.
+        # Раньше gate писал HERMES_DISABLED_ROUTES=none даже после падения
+        # smoke и стирал накопленный список отключённых маршрутов.
+        print(f"[gate] smoke not fully green: {VAR_NAME} left unchanged")
+        return 1
 
     # Intentionally do NOT disable routes based on preflight smoke tests.
     # The actual work/agent run has longer per-route timeouts and will try all routes.

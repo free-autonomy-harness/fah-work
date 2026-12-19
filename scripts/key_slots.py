@@ -29,23 +29,39 @@ run_chain доверяет ему и не пересчитывает. Без ``H
   meta-review, shell/lessons/assembler. Никакого fallback на Q1.
 
 ``queue_key_names`` / ``select_queue_key_name`` реализуют динамическое
-обнаружение: workflow передаёт ``${{ toJSON(secrets) }}`` в env
-``ALL_SECRETS_JSON``, Python перечисляет имена с непустыми значениями —
-без hardcode количества ключей. В outputs/логи попадает только ИМЯ ключа
-и размер очереди, никогда — значения или JSON.
+обнаружение: Python перечисляет имена с непустыми значениями — без
+hardcode количества ключей. Источников значений два (T110, 2026-12-18):
+
+- env-режим (основной): workflow передаёт секреты allowlist'ом как
+  отдельные env-переменные (``NVIDIA_API_KEY`` + чётные
+  ``NVIDIA_API_KEY_2…_16``); при отсутствии ``ALL_SECRETS_JSON`` CLI читает
+  ``os.environ`` напрямую. Отсутствующие секреты приходят пустыми
+  строками и игнорируются.
+- JSON-режим (fallback/совместимость): workflow передаёт
+  ``${{ toJSON(secrets) }}`` в env ``ALL_SECRETS_JSON``.
+
+В outputs/логи попадает только ИМЯ ключа и размер очереди, никогда —
+значения или JSON.
 
 Декларативный ``fah.config.yml`` (обязателен в fah-репо с ключами):
 ``providers.nvidia.secret`` — явный alias (только имя, никаких значений),
 ``providers.nvidia.queue`` — очередь провайдера. Alias приоритетен, если
 доступен (есть в секретах с непустым значением); иначе — динамический
-чёт/нечет из ``toJSON(secrets)``: добавление ``NVIDIA_API_KEY_4``
+чёт/нечет из доступных ключей: добавление ``NVIDIA_API_KEY_4``
 расширяет ротацию без правок vars/кода. Очередь из конфига сверяется с
 запрошенной — несовпадение fail-closed (очереди нельзя подмешивать).
-CLI::
+Alias проверяется до любого чтения значения: имя строго
+``^NVIDIA_API_KEY(_[0-9]+)?$`` и обязано принадлежать запрошенной очереди
+(Q1: base и нечётные, Q2: только чётные) — иначе fail-closed, имя не
+попадает ни в ``$GITHUB_OUTPUT``, ни в ``secrets[...]``.
+CLI (env-режим, workflow-allowlist)::
 
-    ALL_SECRETS_JSON=… python scripts/key_slots.py \\
+    NVIDIA_API_KEY_2=… NVIDIA_API_KEY_4=… \\
+        python scripts/key_slots.py \\
         select-queue --queue service --discriminator "$ISSUE" \\
         --config fah.config.yml
+
+или JSON-режим (fallback): ``ALL_SECRETS_JSON=…`` с тем же вызовом.
 
 Строка ``name=<KEY>`` дописывается в ``$GITHUB_OUTPUT`` (или печатается
 в stdout, если ``GITHUB_OUTPUT`` не задан). Пустая очередь → fail-closed
@@ -72,6 +88,8 @@ QUEUE_ISSUE = "issue"
 QUEUE_SERVICE = "service"
 _QUEUES = (QUEUE_ISSUE, QUEUE_SERVICE)
 _NUMBERED_RE = re.compile(r"^NVIDIA_API_KEY_(\d+)$")
+# Каноническое имя ключа: base или нумерованный, ТОЛЬКО ASCII-цифры (T111).
+_ALIAS_RE = re.compile(r"^NVIDIA_API_KEY(?:_([0-9]+))?$")
 
 
 def _numbered_keys(env: Mapping[str, str]) -> dict[int, str]:
@@ -169,6 +187,44 @@ def _queue_kind(queue: str) -> str:
             f"unknown queue {queue!r}: expected '{QUEUE_ISSUE}' (Q1) or '{QUEUE_SERVICE}' (Q2)"
         )
     return kind
+
+
+def _queue_label(queue: str) -> str:
+    return f"Q1 ({QUEUE_ISSUE})" if queue == QUEUE_ISSUE else f"Q2 ({QUEUE_SERVICE})"
+
+
+def _key_name_queue(name: str) -> str | None:
+    """Очередь канонического имени ключа; ``None`` — имя не по канону.
+
+    Проверяется только ИМЯ (никаких значений): ``NVIDIA_API_KEY`` (base) и
+    нечётные ``_1/3/5…`` — Q1 ``issue``; чётные ``_2/4/6…`` — Q2 ``service``.
+    """
+    match = _ALIAS_RE.match(name)
+    if not match:
+        return None
+    if match.group(1) is None:
+        return QUEUE_ISSUE
+    return QUEUE_SERVICE if int(match.group(1)) % 2 == 0 else QUEUE_ISSUE
+
+
+def _validate_queue_alias(alias: str, queue: str) -> None:
+    """Fail-closed: alias обязан быть каноническим именем ключа этой очереди.
+
+    Строго ``^NVIDIA_API_KEY(_[0-9]+)?$`` и членство в очереди (Q1: base и
+    нечётные, Q2: только чётные). Значение секрета не читается: невалидное
+    имя не должно попасть ни в ``$GITHUB_OUTPUT``, ни в ``secrets[...]``.
+    """
+    alias_queue = _key_name_queue(alias)
+    if alias_queue is None:
+        raise QueueSelectionError(
+            "configured alias is not a NVIDIA_API_KEY secret name "
+            "(expected NVIDIA_API_KEY or NVIDIA_API_KEY_<N>); refusing to use it"
+        )
+    if alias_queue != queue:
+        raise QueueSelectionError(
+            f"configured alias {alias} belongs to {_queue_label(alias_queue)} but "
+            f"{_queue_label(queue)} was requested; refusing to mix key queues"
+        )
 
 
 def _numbered_env_keys(env: Mapping[str, str]) -> dict[int, str]:
@@ -274,12 +330,14 @@ def select_queue_key_name(
 ) -> str:
     """Стабильно выбрать ИМЯ ключа очереди по дискриминатору (issue).
 
-    ``alias`` — явное имя секрета из ``fah.config.yml``: если он доступен
-    (есть в секретах с непустым значением), выбирается ВСЕГДА он; иначе —
-    динамическое обнаружение очереди, ``index = int(discriminator) %
-    len(candidates)``, 0 → первый кандидат. Один и тот же issue всегда
-    попадает на один и тот же ключ; добавление нового ключа очереди
-    автоматически расширяет ротацию — без правок конфига/vars/кода.
+    ``alias`` — явное имя секрета из ``fah.config.yml``: имя проверяется на
+    канон и принадлежность очереди ДО чтения значения (см.
+    :func:`_validate_queue_alias`); если доступен (есть в секретах с непустым
+    значением), выбирается ВСЕГДА он; иначе — динамическое обнаружение
+    очереди, ``index = int(discriminator) % len(candidates)``, 0 → первый
+    кандидат. Один и тот же issue всегда попадает на один и тот же ключ;
+    добавление нового ключа очереди автоматически расширяет ротацию — без
+    правок конфига/vars/кода.
 
     Fail-closed: пустая очередь → :class:`QueueSelectionError` с явной
     причиной (никакого fallback на другую очередь). Значения ключей никогда
@@ -288,8 +346,12 @@ def select_queue_key_name(
     env = os.environ if env is None else env
     kind = _queue_kind(queue)
     alias = (alias or "").strip()
-    if alias and (env.get(alias) or "").strip():
-        return alias
+    if alias:
+        # Сначала валидация ИМЕНИ (без чтения значения): невалидный alias
+        # не должен дойти до $GITHUB_OUTPUT и secrets[...].
+        _validate_queue_alias(alias, kind)
+        if (env.get(alias) or "").strip():
+            return alias
     candidates = queue_key_names(kind, env)
     if not candidates:
         if kind == QUEUE_SERVICE:
@@ -340,7 +402,15 @@ def select_queue_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "select-queue":
         try:
-            env = _parse_secrets_json(os.environ.get("ALL_SECRETS_JSON", ""))
+            raw_json = os.environ.get("ALL_SECRETS_JSON")
+            if raw_json is None or not raw_json.strip():
+                # Env-режим (T110): ALL_SECRETS_JSON не задан — workflow
+                # передаёт allowlist ключей как отдельные env-переменные;
+                # пустые значения (отсутствующие секреты) игнорируются.
+                # Fail-closed сохраняется: пустая очередь → QueueSelectionError.
+                env = os.environ
+            else:
+                env = _parse_secrets_json(raw_json)
             alias = resolve_queue_alias(load_key_config(args.config), args.queue)
             name = select_queue_key_name(args.queue, args.discriminator, env, alias=alias)
             size = len(queue_key_names(args.queue, env))

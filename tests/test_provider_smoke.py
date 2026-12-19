@@ -553,6 +553,7 @@ class PlanScriptTest(unittest.TestCase):
             proc = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", self.script],
                 env=env,
+                cwd=str(ROOT),  # plan импортирует scripts/provider_smoke.py
                 capture_output=True,
                 text=True,
                 check=False,
@@ -570,14 +571,21 @@ class PlanScriptTest(unittest.TestCase):
         code, outputs, err = self._run("")
         self.assertEqual(code, 0, err)
         matrix = json.loads(outputs["matrix"])
-        self.assertEqual(matrix, list(EXPECTED))
+        self.assertEqual([item["provider"] for item in matrix], list(EXPECTED))
+        # Каждый matrix-элемент несёт ровно свой секрет из PROVIDERS.
+        for item in matrix:
+            with self.subTest(provider=item["provider"]):
+                self.assertEqual(item["secret"], provider_smoke.PROVIDERS[item["provider"]].secret_env)
         self.assertEqual(len(matrix), 15)
         self.assertEqual(outputs["list"].split(","), list(EXPECTED))
 
     def test_subset_is_accepted(self) -> None:
         code, outputs, err = self._run("groq, mistral")
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(outputs["matrix"]), ["groq", "mistral"])
+        self.assertEqual(
+            [item["provider"] for item in json.loads(outputs["matrix"])],
+            ["groq", "mistral"],
+        )
         self.assertEqual(outputs["list"], "groq,mistral")
 
     def test_unknown_provider_rejected(self) -> None:
@@ -623,6 +631,7 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("timeout-minutes", job)
         self.assertFalse(jobs["smoke-matrix"]["strategy"]["fail-fast"])
+        self.assertEqual(jobs["smoke-matrix"]["strategy"]["max-parallel"], 5)
         # Аудит 2026-12-19: режим дополнен ref-guard'ом на default branch.
         guard = (
             "github.event_name != 'workflow_dispatch' "
@@ -634,15 +643,32 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             jobs["smoke-all"]["if"], f"inputs.mode == 'all' && ({guard})"
         )
+        # Один smoke-набор на подмножество провайдеров, без гонки артефактов.
+        self.assertIn("work-provider-smoke-", self.doc["concurrency"]["group"])
 
-    def test_all_fifteen_secrets_wired_in_both_smoke_jobs(self) -> None:
-        for job_name in ("smoke-matrix", "smoke-all"):
-            steps = self.doc["jobs"][job_name]["steps"]
-            smoke_step = next(s for s in steps if str(s.get("name", "")).startswith("Auth smoke"))
-            env = smoke_step["env"]
-            for secret in SECRET_NAMES:
-                with self.subTest(job=job_name, secret=secret):
-                    self.assertEqual(env[secret], f"${{{{ secrets.{secret} }}}}")
+    def test_matrix_job_gets_only_its_own_key(self) -> None:
+        steps = self.doc["jobs"]["smoke-matrix"]["steps"]
+        smoke_step = next(s for s in steps if str(s.get("name", "")).startswith("Auth smoke"))
+        env = smoke_step["env"]
+        self.assertEqual(env["PROVIDER"], "${{ matrix.provider }}")
+        self.assertEqual(env["SECRET_NAME"], "${{ matrix.secret }}")
+        self.assertEqual(env["PROVIDER_KEY"], "${{ secrets[matrix.secret] }}")
+        # Остальные 14 ключей в matrix-job не попадают.
+        for secret in SECRET_NAMES:
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, env)
+        self.assertIn('export "${SECRET_NAME}=${PROVIDER_KEY}"', smoke_step["run"])
+        self.assertIn("fail-closed", smoke_step["run"])
+
+    def test_all_mode_wires_every_secret(self) -> None:
+        # smoke-all гоняет все выбранные провайдеры одним процессом: ему нужны
+        # все ключи выбора одновременно (matrix-путь выше берёт только свой).
+        steps = self.doc["jobs"]["smoke-all"]["steps"]
+        smoke_step = next(s for s in steps if str(s.get("name", "")).startswith("Auth smoke"))
+        env = smoke_step["env"]
+        for secret in SECRET_NAMES:
+            with self.subTest(secret=secret):
+                self.assertEqual(env[secret], f"${{{{ secrets.{secret} }}}}")
 
     def test_checkouts_dont_persist_credentials(self) -> None:
         for job in self.doc["jobs"].values():
