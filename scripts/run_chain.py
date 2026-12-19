@@ -95,6 +95,8 @@ HANDOFF_RESERVE_SECONDS = 60
 SUBAGENT_RESULT_CHARS = 8000
 # Транскрипт маршрута не должен раздувать артефакт: 2 МБ с запасом.
 TRANSCRIPT_MAX_CHARS = 2_000_000
+# hermes-logs читаются с диска ограниченно: хвост worker-лога не грузим целиком.
+HERMES_LOG_READ_CAP = 1_000_000
 
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
@@ -829,6 +831,87 @@ def write_route_outputs(
     return summary
 
 
+def hermes_home_logs_dir(out_dir: Path) -> Path:
+    """Каталог на хосте для логов Hermes из контейнера (HERMES_HOME=/opt/data/logs).
+
+    Контейнер одноразовый (--rm), а traceback упавшего managed worker'а
+    gateway пишет только в <home>/logs/managed-worker.log (run 50238304587:
+    «Worker execution is unknown.» без единой строки причины). Каталог создаём
+    от текущего пользователя ЗАРАНЕЕ: docker создаёт отсутствующие host-каталоги
+    от root, и remapped hermes (uid текущего пользователя) не смог бы туда писать.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return logs_dir
+
+
+def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> None:
+    """Прогнать собранные логи Hermes через общий redact-пайплайн (best-effort).
+
+    Свои sink'и Hermes уже маскирует (worker-log красит launch key), но
+    gateway-stdio пишется как есть: перед попаданием в артефакт вырезаем
+    секреты маршрута тем же redact(), что и транскрипты.
+
+    hermes-logs монтируется в контейнер, поэтому обрабатываем только
+    регулярные файлы внутри самого каталога: симлинки пропускаем, а путь
+    дополнительно сверяем по resolve() — иначе «лог» может оказаться
+    симлинком (или лежать в симлинк-каталоге) на произвольный файл хоста,
+    и redact прочитал бы его и перезаписал.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    if not secrets or not logs_dir.is_dir():
+        return
+    try:
+        logs_root = logs_dir.resolve()
+    except OSError:
+        return
+    for path in sorted(logs_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            if not path.resolve().is_relative_to(logs_root):
+                continue
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            redacted = redact(raw, extra_secrets=secrets)
+            if redacted != raw:
+                path.write_text(redacted, encoding="utf-8")
+        except OSError:
+            continue
+
+
+def hermes_worker_log_tail(
+    out_dir: Path, *, chars: int = 2000, secrets: list[str] | None = None
+) -> str:
+    """Хвост managed-worker.log (traceback падения worker'а) для meta.json.
+
+    Defense in depth: читаем только регулярный файл внутри hermes-logs
+    (симлинки, FIFO и прочие не-регулярные файлы, пути за пределами каталога
+    молча игнорируются), а при переданных secrets вырезаем их из ПОЛНОГО
+    прочитанного текста до обрезки хвоста — иначе секрет на границе обрезки
+    утёк бы частично. Сам файл читаем через seek: не больше последних
+    HERMES_LOG_READ_CAP байт, без загрузки всего лога в память.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    path = logs_dir / "managed-worker.log"
+    if path.is_symlink() or not path.is_file():
+        return ""
+    try:
+        if not path.resolve().is_relative_to(logs_dir.resolve()):
+            return ""
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max(chars * 4, HERMES_LOG_READ_CAP)))
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    text = redact(raw, extra_secrets=list(secrets)) if secrets else raw
+    return text[-chars:]
+
+
 def docker_command(
     route: dict[str, Any],
     *,
@@ -942,6 +1025,12 @@ def docker_command(
         f"{workspace}:/workspace",
         "-v",
         f"{out_dir}:/out",
+        # Логи Hermes (gateway-stdio, managed-worker с traceback'ом падения
+        # worker'а) живут в HERMES_HOME=/opt/data внутри одноразового
+        # контейнера; без этого монтирования причина падения маршрута
+        # пропадает вместе с контейнером (run 50238304587).
+        "-v",
+        f"{hermes_home_logs_dir(out_dir)}:/opt/data/logs",
         "-v",
         f"{egress_script}:/egress-allowlist.sh:ro",
         "-w",
@@ -1087,9 +1176,13 @@ def run_route(
             log(f"route {route['name']}: {transcript_error}; retrying with legacy -z")
         assert proc is not None
         duration = round(time.monotonic() - started, 2)
+        # Контейнер уже завершён: логи Hermes больше не пишутся, можно
+        # вырезать секреты перед попаданием в артефакт.
+        redact_hermes_home_logs(out_dir, list(secrets))
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
             failure = str(usage.get("failure") or "").strip()
+            worker_log = hermes_worker_log_tail(out_dir, secrets=list(secrets))
             if idle_state.get("killed"):
                 # Контейнер снят по простою: причина важнее кода возврата.
                 error = (
@@ -1112,6 +1205,9 @@ def run_route(
                 "idle_killed": bool(idle_state.get("killed")),
                 "transcript": summary[:2000],
                 "transcript_error": transcript_error,
+                # Traceback упавшего managed worker'а (если был): без него
+                # «Worker execution is unknown.» не диагностируется.
+                "worker_log": worker_log,
                 "error": error,
             }
         return {
@@ -1143,6 +1239,10 @@ def run_route(
             events=events,
             secrets=secrets,
         )
+        # Путь таймаута не доходит до redact_hermes_home_logs после цикла
+        # попыток, а логи Hermes успели появиться (контейнер жил до kill):
+        # редактируем их здесь, иначе секреты уедут в артефакт.
+        redact_hermes_home_logs(out_dir, list(secrets))
         return {
             **route_activity_snapshot(),
             "route": route["name"],
@@ -1152,6 +1252,10 @@ def run_route(
             "error": f"timeout after {timeout}s",
         }
     except OSError as exc:
+        # Docker не стартовал, но hermes_home_logs_dir уже мог создать каталог:
+        # на всякий случай прогоняем redact и здесь (no-op без логов), чтобы
+        # ни одна ветка выхода не пропускала редактирование.
+        redact_hermes_home_logs(out_dir, list(secrets))
         return {
             **route_activity_snapshot(),
             "route": route["name"],
