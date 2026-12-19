@@ -396,17 +396,18 @@ def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
     """
     target = os.environ if env is None else env  # type: ignore[assignment]
     numbered = _numbered_names(PROVIDER_NVIDIA, target)
-    keys = numbered or ({1: SINGLE_KEY} if _live(target.get(SINGLE_KEY)) else {})
+    # base-ключ = ключ 1, даже если нумерация начинается с _2: тот же
+    # discovery, что у slot_count/resolve_key_for_slot (base не теряется).
+    keys = discover_provider_keys(PROVIDER_NVIDIA, target)
     ordered = [keys[index] for index in sorted(keys)]
     total = len(ordered)
     forced = _live(target.get(SLOT_ENV))
     if _ASCII_INDEX_RE.match(forced):
         slot = int(forced)
-        if numbered and slot > total:
-            raise KeySlotError(
-                f"slot {slot} has no {PROVIDER_NVIDIA} key ({total} live key(s)); "
-                "fail-closed, no substitution"
-            )
+        if numbered:
+            # Граница слота = ключи × лимит на ключ (как resolve_key_for_slot),
+            # а не только число ключей: 1 ключ с лимитом 2 даёт слоты 1..2.
+            resolve_key_for_slot(PROVIDER_NVIDIA, slot, target)
     elif total:
         slot = slot_for_issue(issue, total)
     else:
@@ -470,6 +471,10 @@ def _key_name_queue(name: str) -> str | None:
     if match:
         if match.group(1) is None:
             return QUEUE_ISSUE
+        # Та же строгая проверка индекса, что в discovery: ASCII-цифры без
+        # ведущих нулей (_02 не канон, int() его бы принял).
+        if not _ASCII_INDEX_RE.match(match.group(1)):
+            return None
         index = int(match.group(1))
         if not 1 <= index <= MAX_KEY_INDEX:
             return None
@@ -478,6 +483,8 @@ def _key_name_queue(name: str) -> str | None:
     if subq:
         if subq.group(1) is None:
             return QUEUE_SUBQ
+        if not _ASCII_INDEX_RE.match(subq.group(1)):
+            return None
         index = int(subq.group(1))
         if 2 <= index <= MAX_KEY_INDEX:
             return QUEUE_SUBQ

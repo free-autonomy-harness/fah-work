@@ -298,6 +298,49 @@ class LegacyAgentSlotTest(unittest.TestCase):
         self.assertEqual(info["slots"], 3)
         self.assertEqual(env["NVIDIA_API_KEY"], "ci-selected")
 
+    def test_base_key_is_kept_when_numbering_starts_at_two(self) -> None:
+        # NVIDIA_API_KEY + NVIDIA_API_KEY_2 без _1: discovery видит 2 слота,
+        # apply_key_slot не должен молча терять base-ключ.
+        env = clean_env(NVIDIA_API_KEY="base-value", NVIDIA_API_KEY_2="k2")
+        self.assertEqual(
+            key_slots.discover_provider_keys("nvidia", env),
+            {1: "NVIDIA_API_KEY", 2: "NVIDIA_API_KEY_2"},
+        )
+        self.assertEqual(key_slots.provider_slot_count("nvidia", env, config={}), 2)
+        info = key_slots.apply_key_slot(1, env)
+        self.assertEqual(info["slot"], 1)
+        self.assertEqual(info["slots"], 2)
+        self.assertEqual(env["NVIDIA_API_KEY"], "base-value")
+
+    def test_forced_slot_two_is_valid_when_numbering_starts_at_two(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY="base-value", NVIDIA_API_KEY_2="k2",
+            HARNESS_KEY_SLOT="2",
+        )
+        info = key_slots.apply_key_slot(1, env)
+        self.assertEqual(info["slot"], 2)
+        self.assertEqual(env["NVIDIA_API_KEY"], "k2")
+
+    def test_forced_slot_respects_per_key_limit(self) -> None:
+        # 1 ключ × HARNESS_KEY_LIMIT_NVIDIA=2 = 2 слота: slot 2 валиден.
+        env = clean_env(
+            NVIDIA_API_KEY_1="k1",
+            HARNESS_KEY_LIMIT_NVIDIA="2",
+            HARNESS_KEY_SLOT="2",
+        )
+        info = key_slots.apply_key_slot(1, env)
+        self.assertEqual(info["slot"], 2)
+        self.assertEqual(env["NVIDIA_API_KEY"], "k1")
+
+    def test_forced_slot_beyond_key_times_limit_fails_closed(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY_1="k1",
+            HARNESS_KEY_LIMIT_NVIDIA="2",
+            HARNESS_KEY_SLOT="3",
+        )
+        with self.assertRaises(key_slots.KeySlotError):
+            key_slots.apply_key_slot(1, env)
+
 
 class SubqQueueTest(unittest.TestCase):
     def test_queue_lists_subq_keys_in_order(self) -> None:
@@ -327,6 +370,23 @@ class SubqQueueTest(unittest.TestCase):
                 with self.assertRaises(key_slots.QueueSelectionError) as cm:
                     key_slots.select_queue_key_name("subq", 0, env, alias=alias)
                 self.assertNotIn("garbage-value", str(cm.exception))
+
+    def test_noncanonical_alias_index_rejected_like_discovery(self) -> None:
+        # _02/_01 discovery игнорирует (ASCII-цифры без ведущих нулей);
+        # alias не должен приниматься через int() вопреки discovery.
+        env = clean_env(
+            NVIDIA_API_KEY_2="nvidia-even-value", SUBQ_API_KEY_2=VALUE_2
+        )
+        for queue, alias in (
+            ("service", "NVIDIA_API_KEY_02"),
+            ("issue", "NVIDIA_API_KEY_01"),
+            ("subq", "SUBQ_API_KEY_02"),
+        ):
+            with self.subTest(alias=alias):
+                with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                    key_slots.select_queue_key_name(queue, 0, env, alias=alias)
+                self.assertNotIn("nvidia-even-value", str(cm.exception))
+                self.assertNotIn(VALUE_2, str(cm.exception))
 
     def test_degradation_to_nvidia_is_explicit_and_logged(self) -> None:
         env = clean_env(NVIDIA_API_KEY_1="nvidia-odd-value")
