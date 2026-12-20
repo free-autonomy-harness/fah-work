@@ -81,7 +81,8 @@ jobs:
           PY
 
   smoke-matrix:
-    if: inputs.mode == 'matrix'
+    # Аудит 2026-12-19: только default branch (main) — job читает secrets.
+    if: inputs.mode == 'matrix' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -127,7 +128,8 @@ jobs:
           retention-days: 7
 
   smoke-all:
-    if: inputs.mode == 'all'
+    # Аудит 2026-12-19: только default branch (main) — job читает secrets.
+    if: inputs.mode == 'all' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -71,6 +71,9 @@ concurrency:
 
 jobs:
   review:
+    # Аудит 2026-12-19: workflow_dispatch запускается с любой ветки, а job
+    # создаёт App-токены из secrets. Только default branch (main).
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Худший сценарий: скриншоты 240s + цепочка из 4 моделей по 180s +
     # live-страница 45s + ожидание merge SPEC PR 240s + GitHub API.

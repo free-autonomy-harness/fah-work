@@ -632,8 +632,17 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn("timeout-minutes", job)
         self.assertFalse(jobs["smoke-matrix"]["strategy"]["fail-fast"])
         self.assertEqual(jobs["smoke-matrix"]["strategy"]["max-parallel"], 5)
-        self.assertEqual(jobs["smoke-matrix"]["if"], "inputs.mode == 'matrix'")
-        self.assertEqual(jobs["smoke-all"]["if"], "inputs.mode == 'all'")
+        # Аудит 2026-12-19: режим дополнен ref-guard'ом на default branch.
+        guard = (
+            "github.event_name != 'workflow_dispatch' "
+            "|| github.ref == 'refs/heads/main'"
+        )
+        self.assertEqual(
+            jobs["smoke-matrix"]["if"], f"inputs.mode == 'matrix' && ({guard})"
+        )
+        self.assertEqual(
+            jobs["smoke-all"]["if"], f"inputs.mode == 'all' && ({guard})"
+        )
         # Один smoke-набор на подмножество провайдеров, без гонки артефактов.
         self.assertIn("work-provider-smoke-", self.doc["concurrency"]["group"])
 
