@@ -526,6 +526,8 @@ class AgentWorkflowTest(unittest.TestCase):
         # fallback'ом для случая, когда шаг роутера пропущен.
         text = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
         self.assertNotIn("host.docker.internal", text)
+        # localhost внутри контейнера Hermes — сам контейнер: дефолт запрещён.
+        self.assertNotIn("http://localhost:3001/v1", text)
         self.assertIn("steps.router.outputs.base_url", text)
         self.assertIn("steps.router.outputs.unified_key", text)
 
@@ -584,13 +586,58 @@ class AgentRouterWorkflowTest(unittest.TestCase):
         start = self._step("Start FreeLLMAPI router")
         self.assertEqual(start.get("id"), "router")
         self.assertEqual(start.get("timeout-minutes"), 15)
-        cond = start.get("if", "")
-        self.assertIn("inputs.llm == 'freellmapi'", cond)
         # Пустой или loopback внешний URL — поднимаем локальный роутер;
-        # внешний не-loopback приоритетнее, шаг пропускается.
-        self.assertIn("vars.HARNESS_FREELLMAPI_BASE_URL == ''", cond)
-        self.assertIn("startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://localhost')", cond)
-        self.assertIn("startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://127.0.0.1')", cond)
+        # внешний не-loopback приоритетнее, шаг пропускается. Решение о
+        # loopback принимает отдельный шаг точным разбором hostname.
+        self.assertEqual(
+            start.get("if"),
+            "inputs.llm == 'freellmapi' && steps.freellmapi_endpoint.outputs.mode == 'local'",
+        )
+        self.assertLess(
+            self.names.index("Resolve FreeLLMAPI endpoint"),
+            self.names.index("Start FreeLLMAPI router"),
+        )
+        resolver = self._step("Resolve FreeLLMAPI endpoint")
+        self.assertEqual(resolver.get("id"), "freellmapi_endpoint")
+        self.assertEqual(resolver.get("if"), "inputs.llm == 'freellmapi'")
+        self.assertEqual(resolver.get("env"), {"BASE_URL": "${{ vars.HARNESS_FREELLMAPI_BASE_URL }}"})
+
+    def _resolver_code(self) -> str:
+        script = self._step("Resolve FreeLLMAPI endpoint")["run"]
+        match = re.search(r"python3 - <<'PY'\n(.*?)\nPY", script, re.S)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def _run_resolver(self, base_url: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-c", self._resolver_code()],
+            env=dict(os.environ, BASE_URL=base_url),
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_endpoint_resolver_matches_loopback_by_exact_host(self) -> None:
+        for base_url in (
+            "",
+            "http://localhost:3001/v1",
+            "https://LOCALHOST",
+            "http://127.0.0.1:8080",
+            "http://[::1]:3001/v1",
+        ):
+            result = self._run_resolver(base_url)
+            self.assertEqual(result.returncode, 0, (base_url, result.stderr))
+            self.assertEqual(result.stdout.strip(), "local", base_url)
+        # startsWith принимал эти URL за локальные и игнорировал внешний адрес.
+        for base_url in (
+            "http://localhost.evil.com/v1",
+            "https://127.0.0.1.evil.com",
+            "https://api.example.com/v1",
+        ):
+            result = self._run_resolver(base_url)
+            self.assertEqual(result.returncode, 0, (base_url, result.stderr))
+            self.assertEqual(result.stdout.strip(), "external", base_url)
+        for base_url in ("ftp://localhost", "localhost:3001"):
+            result = self._run_resolver(base_url)
+            self.assertNotEqual(result.returncode, 0, base_url)
 
     def test_stop_step_condition(self) -> None:
         stop = self._step("Stop FreeLLMAPI router")
@@ -642,6 +689,13 @@ class AgentRouterWorkflowTest(unittest.TestCase):
         self.assertIn("tail -c 204800 out/freellmapi.log", script)
         self.assertIn('docker rm -f "$CONTAINER" || true', script)
         self.assertIn('docker volume rm -f "$VOLUME" || true', script)
+        # Секреты (config.json с ключами/admin-паролем, env-файл с
+        # ENCRYPTION_KEY) удаляются после прогона, уже после redaction логов.
+        self.assertIn('sudo rm -rf "$DIR" || true', script)
+        self.assertIn('rm -f "$ENV_FILE" || true', script)
+        self.assertLess(script.index("redact > out/freellmapi.log"), script.index('sudo rm -rf "$DIR"'))
+        self.assertLess(script.index('docker volume rm -f "$VOLUME"'), script.index('sudo rm -rf "$DIR"'))
+        self.assertLess(script.index('docker volume rm -f "$VOLUME"'), script.index('rm -f "$ENV_FILE"'))
 
     def test_stop_step_timeout(self) -> None:
         self.assertEqual(self._step("Stop FreeLLMAPI router").get("timeout-minutes"), 5)
@@ -765,14 +819,24 @@ class AgentRouterWorkflowTest(unittest.TestCase):
 
     def test_hermes_env_prefers_router_outputs(self) -> None:
         env = self._step("Run Hermes model chain")["env"]
+        # Без localhost-дефолта: из контейнера Hermes localhost — он сам.
         self.assertEqual(
             env["HERMES_BASE_URL"],
-            "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}",
+            "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL) || '' }}",
         )
+        self.assertNotIn("localhost", env["HERMES_BASE_URL"])
         self.assertEqual(
             env["FREELLMAPI_KEY"],
             "${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}",
         )
+
+    def test_run_chain_fails_closed_without_base_url(self) -> None:
+        script = self._step("Run Hermes model chain")["run"]
+        self.assertIn(
+            'if [ "${LLM_MODE}" = "freellmapi" ] && [ -z "${HERMES_BASE_URL:-}" ]; then',
+            script,
+        )
+        self.assertLess(script.index("HERMES_BASE_URL:-"), script.index("bash work/scripts/run_agent.sh"))
 
     def _config_code(self) -> str:
         script = self._step("Start FreeLLMAPI router")["run"]

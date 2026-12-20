@@ -286,12 +286,41 @@ jobs:
       # FreeLLMAPI-роутер поднимается только для llm=freellmapi и только
       # когда внешний HARNESS_FREELLMAPI_BASE_URL пуст/loopback: внешний
       # не-loopback URL приоритетнее (шаг пропускается, Hermes ходит туда).
+      # Loopback определяется точным разбором hostname отдельным шагом:
+      # startsWith(..., 'http://localhost') принимал бы http://localhost.evil.com
+      # за локальный и игнорировал реальный внешний URL.
+      - name: Resolve FreeLLMAPI endpoint
+        id: freellmapi_endpoint
+        if: inputs.llm == 'freellmapi'
+        env:
+          BASE_URL: ${{ vars.HARNESS_FREELLMAPI_BASE_URL }}
+        run: |
+          set -euo pipefail
+          MODE=$(python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          raw = (os.environ.get("BASE_URL") or "").strip()
+          if not raw:
+              print("local")
+              raise SystemExit(0)
+          parsed = urlparse(raw)
+          if parsed.scheme not in ("http", "https") or not parsed.hostname:
+              raise SystemExit(
+                  "HARNESS_FREELLMAPI_BASE_URL: expected http(s)://host[:port][/path], got %r" % raw
+              )
+          host = parsed.hostname.lower()
+          print("local" if host in ("localhost", "127.0.0.1", "::1") else "external")
+          PY
+          )
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
       # Unified-ключ получается headless login -> GET /api/settings/api-key
       # (путь по коду upstream, не документирован — риск стабильности);
       # ключ/секреты в лог не печатаются (add-mask, без set -x).
       - name: Start FreeLLMAPI router
         id: router
-        if: inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL == '' || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://localhost') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'https://localhost') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://127.0.0.1') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'https://127.0.0.1') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'http://[::1]') || startsWith(vars.HARNESS_FREELLMAPI_BASE_URL, 'https://[::1]'))
+        if: inputs.llm == 'freellmapi' && steps.freellmapi_endpoint.outputs.mode == 'local'
         timeout-minutes: 15
         env:
           ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
@@ -543,7 +572,7 @@ jobs:
           # поднимается в этом же job (шаг Start выше), поэтому адрес и ключ
           # берутся из его outputs; vars.HARNESS_FREELLMAPI_BASE_URL нужен
           # только когда шаг роутера пропущен из-за внешнего не-loopback URL.
-          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL || 'http://localhost:3001/v1') || '' }}
+          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL) || '' }}
           FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}
           HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
           LLM_MODE: ${{ inputs.llm || 'default' }}
@@ -562,6 +591,13 @@ jobs:
           fi
           echo "key slot: ${HARNESS_KEY_SLOT}/${SLOTS} (issue ${ISSUE})"
           echo "llm: ${LLM_MODE}"
+          # Fail-closed: без адреса роутера freellmapi-путь молча ушёл бы на
+          # localhost внутри контейнера Hermes (это он сам), поэтому пустой
+          # HERMES_BASE_URL при llm=freellmapi — ошибка, а не дефолт.
+          if [ "${LLM_MODE}" = "freellmapi" ] && [ -z "${HERMES_BASE_URL:-}" ]; then
+            echo "::error::llm=freellmapi but HERMES_BASE_URL is empty (router step skipped and HARNESS_FREELLMAPI_BASE_URL is not set)"
+            exit 1
+          fi
           if ! [[ "${HARNESS_SUBAGENT_MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
             echo "error: subagent_max_parallel must be a positive integer: '${HARNESS_SUBAGENT_MAX_PARALLEL}'" >&2
             exit 2
@@ -645,6 +681,11 @@ jobs:
           mv out/freellmapi.log.tmp out/freellmapi.log || true
           docker rm -f "$CONTAINER" || true
           docker volume rm -f "$VOLUME" || true
+          # Секреты роутера (config.json с провайдерскими ключами и admin-паролем,
+          # env-файл с ENCRYPTION_KEY) не должны переживать прогон на runner.
+          # $DIR принадлежит uid 1000 и закрыт 700, поэтому удаляем через sudo.
+          sudo rm -rf "$DIR" || true
+          rm -f "$ENV_FILE" || true
 
       - name: Install gitleaks (sha256-pinned)
         if: always()
