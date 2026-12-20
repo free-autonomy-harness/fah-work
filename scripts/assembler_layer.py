@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -408,21 +409,40 @@ def run_candidates(
     result is collected, so they run concurrently. Results are returned in
     deterministic A, B order regardless of completion order. If an executor
     raises, the error is surfaced after both calls settle.
+
+    ``timeout`` bounds the wall clock of this call: when the candidates are
+    not done by the deadline, the call fails closed with the names of the
+    unfinished candidates and does not wait for them. The pool is shut down
+    without waiting, so a slow executor cannot stretch the call past the
+    deadline (it keeps running in its thread until it returns). ``timeout``
+    must be a finite positive number or ``None``.
     """
     ordered = validate_candidates(candidates)
     if not callable(executor):
         raise AssemblerLayerError("executor must be callable")
+    if timeout is not None and (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise AssemblerLayerError(
+            "timeout must be a finite positive number or None"
+        )
 
-    with ThreadPoolExecutor(
+    pool = ThreadPoolExecutor(
         max_workers=len(ordered), thread_name_prefix="candidate"
-    ) as pool:
+    )
+    try:
         futures = {plan.name: pool.submit(executor, plan) for plan in ordered}
         _, not_done = wait(futures.values(), timeout=timeout)
         if not_done:
-            for future in not_done:
-                future.cancel()
+            unfinished = [
+                name for name, future in futures.items() if future in not_done
+            ]
             raise AssemblerLayerError(
-                f"candidates did not finish within {timeout} seconds"
+                f"candidates did not finish within {timeout} seconds: "
+                + ", ".join(unfinished)
             )
         results: list[CandidateOutcome] = []
         errors: list[tuple[str, BaseException]] = []
@@ -439,6 +459,8 @@ def run_candidates(
                 f"candidate {name} executor failed ({type(exc).__name__}){suffix}"
             ) from exc
         return validate_outcomes(results)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 # --------------------------------------------------------------------------- assembler
@@ -504,12 +526,18 @@ class AssemblerDecision:
     notes: tuple[str, ...] = ()
 
 
+_HARNESS2_MODULE_NAME = "_fah_work_harness2_contract"
+
+
 def load_harness2_contract(path: str | Path | None = None):
     """Read-only import of ``scripts/harness2.py`` when it is present.
 
     ``harness2.py`` is on origin/main since fah-work#68 merged, so ``decide``
     delegates to its contract whenever the file is in the checked-out tree.
-    When the file is absent the local fallback ranking is used. No file is
+    Returns ``None`` only when the file is absent: that is the documented
+    local fallback. A file that exists but cannot be imported, or that lacks
+    the required API, fails closed with ``AssemblerLayerError`` -- a broken
+    contract is never silently mistaken for "no contract". No file is
     written and no network call is made. ``path`` overrides the module
     location for tests; the default is ``harness2.py`` next to this file.
     """
@@ -520,27 +548,33 @@ def load_harness2_contract(path: str | Path | None = None):
     )
     if not module_path.is_file():
         return None
+    spec = importlib.util.spec_from_file_location(
+        _HARNESS2_MODULE_NAME, module_path
+    )
+    if spec is None or spec.loader is None:
+        raise AssemblerLayerError("harness2 contract has no importable spec")
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses (and other decorators) look the module up in sys.modules
+    # while executing; without this registration harness2.py fails to
+    # import on Python 3.13/3.14.
+    sys.modules[spec.name] = module
     try:
-        spec = importlib.util.spec_from_file_location(
-            "_fah_work_harness2_contract", module_path
-        )
-        if spec is None or spec.loader is None:
-            return None
-        module = importlib.util.module_from_spec(spec)
-        # dataclasses (and other decorators) look the module up in sys.modules
-        # while executing; without this registration harness2.py fails to
-        # import and the contract would silently never load.
-        sys.modules[spec.name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(spec.name, None)
-            raise
-    except Exception:  # noqa: BLE001 - an unimportable contract means fallback
-        return None
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 - re-raised as a fail-closed error
+        sys.modules.pop(spec.name, None)
+        raise AssemblerLayerError(
+            f"harness2 contract failed to import ({type(exc).__name__})"
+        ) from exc
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
     required = ("CandidateResult", "AssemblerResult", "rank_candidates", "decide")
-    if not all(hasattr(module, name) for name in required):
-        return None
+    missing = [name for name in required if not hasattr(module, name)]
+    if missing:
+        sys.modules.pop(spec.name, None)
+        raise AssemblerLayerError(
+            "harness2 contract is missing: " + ", ".join(missing)
+        )
     return module
 
 
