@@ -69,8 +69,8 @@ class RepositoryChainTest(unittest.TestCase):
         self.assertEqual(first["provider"], "subq")
         self.assertEqual(first["model"], "subq-savant-1.4")
         self.assertEqual(first["key_env"], "SUBQ_API_KEY")
-        # 10 мин: остаток бюджета цепочки после 6 NVIDIA-маршрутов по 55 мин
-        # (340 - 330); сумма всех маршрутов не выходит за лимит job'а.
+        # 10 мин: фиксированный бюджет SubQ; после снятия Mistral Large 4
+        # остаётся 5 NVIDIA-маршрутов по 55 мин (340 - 275 = 65 мин запаса).
         self.assertEqual(first["timeout_seconds"], 600)
         self.assertEqual(first["preflight_params"], {"reasoning_effort": "max"})
         self.assertEqual([r["provider"] for r in self.chain].count("subq"), 1)
@@ -83,7 +83,6 @@ class RepositoryChainTest(unittest.TestCase):
                 run_chain.NVIDIA_GLM53_FLASH,
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
                 run_chain.NVIDIA_INKLING_2_SMALL,
-                run_chain.NVIDIA_MISTRAL_LARGE_4,
                 run_chain.NVIDIA_SUPER_VL,
             ],
         )

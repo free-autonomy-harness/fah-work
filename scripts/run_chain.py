@@ -48,7 +48,6 @@ def log(message: str) -> None:
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
-NVIDIA_MISTRAL_LARGE_4 = "mistralai/mistral-large-4-1t-a52b"
 NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
 NVIDIA_MINIMAX_M31_FLASH = "minimaxai/minimax-m3.1-flash"
 NVIDIA_INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
@@ -126,7 +125,6 @@ RSYNC_EXCLUDES = [
 
 ALLOWED_NVIDIA_MODELS = {
     NVIDIA_KIMI_K31_PRO,
-    NVIDIA_MISTRAL_LARGE_4,
     NVIDIA_GLM53_FLASH,
     NVIDIA_MINIMAX_M31_FLASH,
     NVIDIA_INKLING_2_SMALL,

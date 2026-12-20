@@ -167,7 +167,6 @@ class SubagentStatsTest(unittest.TestCase):
                 "z-ai/glm-5.3-flash",
                 "minimaxai/minimax-m3.1-flash",
                 "thinkingmachines/inkling-2-small",
-                "mistralai/mistral-large-4-1t-a52b",
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
             ],
         )
