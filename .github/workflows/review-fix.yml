@@ -13,8 +13,10 @@ run-name: review-fix ${{ inputs.base_sha || github.event.client_payload.base_sha
 #     (read-only contents+pull_requests), собрать task-контекст и загрузить
 #     артефакт; агент не запускается, и это честно сказано в summary.
 #   run (default для repository_dispatch review-fix) -- то же плюс попытка
-#     агентского прогона; пока issue-less цепочка недоступна (#77/#78 держат
-#     agent.yml/run_agent.sh/run_chain.py), режим явно падает с блокерами.
+#     агентского прогона; этот workflow остаётся validate-only (нет модельных
+#     ключей и push-шага): issue-less цепочка живёт в agent.yml (input
+#     task_spec) и task-runner.yml, поэтому run-режим честно падает с
+#     указанием на рабочий вход, а не имитирует успех.
 on:
   workflow_dispatch:
     inputs:
@@ -373,11 +375,11 @@ jobs:
           fi
           echo "checked out $actual"
 
-      # Issue-less запуск: agent.yml строит prompt из issue (fetch_issue.py),
-      # run_agent.sh требует ISSUE 6-м аргументом, run_chain.py -- --issue
-      # (argparse required=True: слот ключа и meta.json). Без правок этих
-      # файлов (их держат #77/#78) прогон невозможен, поэтому run-режим
-      # падает с явной причиной: успех не имитируется и head не подменяется.
+      # Issue-less цепочка теперь есть: agent.yml принимает task_spec и
+      # прогоняет run_agent.sh -> run_chain.py --task-spec (или
+      # review_fix_run.py для review-fix-task). Этот workflow остаётся
+      # validate-only: у него нет модельных ключей и шага push нового head,
+      # поэтому run-режим не имитирует успех, а указывает на рабочий вход.
       - name: Issue-less agent run is blocked
         if: steps.mode.outputs.mode == 'run'
         env:
@@ -387,23 +389,8 @@ jobs:
           HEAD_REF: ${{ steps.validate.outputs.head_ref }}
         run: |
           set -euo pipefail
-          blockers=()
-          if grep -Eq 'add_argument\("--issue", required=True' work/scripts/run_chain.py; then
-            blockers+=("scripts/run_chain.py requires --issue (argparse required=True) for key-slot/meta")
-          fi
-          if grep -Fq 'ISSUE="${6:?issue number}"' work/scripts/run_agent.sh; then
-            blockers+=("scripts/run_agent.sh requires ISSUE as the 6th positional argument")
-          fi
-          if grep -Fq 'fetch_issue.py' work/.github/workflows/agent.yml; then
-            blockers+=("agent.yml builds the prompt from an issue via fetch_issue.py")
-          fi
-          if [ "${#blockers[@]}" -eq 0 ]; then
-            blockers+=("no issue-less entrypoint is wired in this workflow yet")
-          fi
-          for blocker in "${blockers[@]}"; do
-            echo "::error::review-fix run blocked: $blocker"
-          done
-          echo "::error::review-fix mode=run for ${HEAD_SHA} (${REPO}#${PR}, ${HEAD_REF}) is blocked; no agent was run and no new head was produced. Issue-less mode is held by fah-work#77/#78. Use mode=validate for the supported work."
+          echo "::error::review-fix run mode is not wired in this workflow (validate-only): no model keys and no push step here"
+          echo "::error::the issue-less agent chain is available via agent.yml input task_spec (or task-runner.yml) for ${HEAD_SHA} (${REPO}#${PR}, ${HEAD_REF}); no agent was run here and no new head was produced"
           exit 1
 
       # validate-режим -- реальная работа: спека проверена, PR и exact head
@@ -468,5 +455,5 @@ jobs:
           if mode == "validate":
               print("- spec validated; agent run not started (mode=validate)")
           else:
-              print("- agent run: blocked (issue-less mode is held by fah-work#77/#78)")
+              print("- agent run: not wired here (validate-only); use agent.yml task_spec")
           PY

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Wrapper: запускает model chain + subagent monitor.
-# Аргументы: BASE WORKSPACE OUT PROMPT TARGET ISSUE BASE_SHA [VERIFY_JSON]
+# Аргументы: BASE WORKSPACE OUT PROMPT TARGET ISSUE BASE_SHA [VERIFY_JSON] [TASK_SPEC]
+# Issue-less режим: ISSUE пуст, TASK_SPEC (9-й) -- путь к JSON-спеке
+# (канонический task-spec или review-fix). Env EXPECTED_HEAD -- exact head.
 set -euo pipefail
 
 BASE="${1:?base checkout}"
@@ -8,11 +10,21 @@ WORKSPACE="${2:?workspace}"
 OUT="${3:?out dir}"
 PROMPT="${4:?prompt file}"
 TARGET="${5:?target alias}"
-ISSUE="${6:?issue number}"
+ISSUE="${6:-}"
 BASE_SHA="${7:?base sha}"
 VERIFY_JSON="${8:-}"
+TASK_SPEC="${9:-${TASK_SPEC:-}}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ -n "${ISSUE}" && -n "${TASK_SPEC}" ]]; then
+  echo "[run_agent] ERROR: ISSUE and TASK_SPEC are mutually exclusive" >&2
+  exit 2
+fi
+if [[ -z "${ISSUE}" && -z "${TASK_SPEC}" ]]; then
+  echo "[run_agent] ERROR: either ISSUE (issue mode) or TASK_SPEC (issue-less mode) is required" >&2
+  exit 2
+fi
 
 # P5.2: градация сложности 1–6 → минимально достаточная модель. По умолчанию
 # выключена (обычный chain без изменений). HARNESS_COMPLEXITY_GRADING=1
@@ -151,18 +163,62 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Run the model chain
+SPEC_ARGS=()
+if [[ -n "${TASK_SPEC}" ]]; then
+  # Issue-less: review-fix-task (уже валидированный plan->implement task)
+  # делегируем review_fix_run.py; остальные спеки -- run_chain.py --task-spec.
+  SPEC_KIND="$(python3 - "${TASK_SPEC}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+raw = sys.argv[1]
+try:
+    text = Path(raw).read_text(encoding="utf-8") if Path(raw).is_file() else raw
+    payload = json.loads(text)
+except (OSError, ValueError):
+    # Разбор и внятную ошибку сделает run_chain --task-spec.
+    print("")
+else:
+    kind = payload.get("kind") if isinstance(payload, dict) else None
+    print(kind if isinstance(kind, str) else "")
+PY
+)"
+  if [[ "${SPEC_KIND}" == "review-fix-task" ]]; then
+    REVIEW_ARGS=(--task "${TASK_SPEC}" --base "${BASE}" --workspace "${WORKSPACE}" --out "${OUT}")
+    if [[ -n "${HERMES_CHAIN_FILE:-}" ]]; then REVIEW_ARGS+=(--chain "${HERMES_CHAIN_FILE}"); fi
+    if [[ -n "${EXPECTED_HEAD:-}" ]]; then REVIEW_ARGS+=(--expected-head "${EXPECTED_HEAD}"); fi
+    if [[ -n "${DISABLED_ROUTES:-}" ]]; then REVIEW_ARGS+=(--disabled-routes "${DISABLED_ROUTES}"); fi
+    python3 "${SCRIPT_DIR}/review_fix_run.py" "${REVIEW_ARGS[@]}"
+    exit $?
+  fi
+  SPEC_ARGS=(--task-spec "${TASK_SPEC}")
+  if [[ -n "${EXPECTED_HEAD:-}" ]]; then SPEC_ARGS+=(--expected-head "${EXPECTED_HEAD}"); fi
+fi
+
+PROMPT_ARGS=()
+if [[ -f "${PROMPT}" ]]; then
+  PROMPT_ARGS=(--prompt "${PROMPT}")
+fi
+
+ISSUE_ARGS=()
+if [[ -n "${ISSUE}" ]]; then
+  ISSUE_ARGS=(--issue "${ISSUE}")
+fi
+
 python3 "${SCRIPT_DIR}/run_chain.py" \
   --chain "${HERMES_CHAIN_FILE}" \
-  --prompt "${PROMPT}" \
+  "${PROMPT_ARGS[@]}" \
   --base "${BASE}" \
   --workspace "${WORKSPACE}" \
   --out "${OUT}" \
   --target "${TARGET}" \
-  --issue "${ISSUE}" \
+  "${ISSUE_ARGS[@]}" \
   --base-sha "${BASE_SHA}" \
   --image "${HERMES_IMAGE:-nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f}" \
   --disabled-routes "${DISABLED_ROUTES:-}" \
   --verify-json "${VERIFY_JSON}" \
+  "${SPEC_ARGS[@]}" \
   "${COMPLEXITY_ARGS[@]}"
 
 # Monitor will be stopped by trap on EXIT

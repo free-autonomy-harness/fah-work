@@ -707,16 +707,17 @@ class WorkflowContractTest(unittest.TestCase):
         )
         self.assertLess(validate, checkout)
 
-    def test_honest_blocker_step_exists(self) -> None:
+    def test_issue_less_chain_is_wired_to_the_validated_spec(self) -> None:
         steps = self.doc["jobs"]["task"]["steps"]
-        blockers = [
-            step for step in steps if "issue-less chain support" in step.get("name", "")
-        ]
-        self.assertEqual(len(blockers), 1)
-        run = blockers[0]["run"]
-        self.assertIn("run_chain.py", run)
-        self.assertIn("::error::", run)
-        self.assertIn("exit 1", run)
+        by_name = {step.get("name"): step for step in steps}
+        guard = by_name["Check issue-less chain support"]
+        self.assertIn("base_sha is missing", guard["run"])
+        self.assertIn("::error::", guard["run"])
+        self.assertIn("exit 1", guard["run"])
+        chain = by_name["Run agent chain (issue-less)"]
+        self.assertIn("--task-spec \"$PWD/out/task-spec.json\"", chain["run"])
+        self.assertIn("--expected-head \"$HEAD_SHA\"", chain["run"])
+        self.assertNotIn("--issue", chain["run"])
 
     def test_pr_head_is_exact_checked(self) -> None:
         steps = self.doc["jobs"]["task"]["steps"]

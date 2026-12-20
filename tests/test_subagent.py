@@ -369,12 +369,18 @@ class RunAgentShTest(unittest.TestCase):
         # --chain остаётся HERMES_CHAIN_FILE.
         self.assertIn('--chain "${HERMES_CHAIN_FILE}"', self.source)
 
-    def _run_with_stub(self, tmp: Path, chain_value: str) -> tuple[subprocess.CompletedProcess, str]:
+    def _run_with_stub(self, tmp: Path, chain_value: str, *, issue: str = "1", tail: tuple[str, ...] = ()) -> tuple[subprocess.CompletedProcess, str]:
         stub = tmp / "bin" / "python3"
         stub.parent.mkdir(parents=True)
         log = tmp / "python.log"
         stub.write_text(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >> \"$PYTHON_STUB_LOG\"\nexit 0\n",
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' \"$@\" >> \"$PYTHON_STUB_LOG\"\n"
+            # Heredoc-детектор вида спеки (python3 -) должен реально выполниться;
+            # настоящий интерпретатор -- по абсолютному пути, иначе stub
+            # рекурсивно вызывает сам себя.
+            f"if [ \"$1\" = \"-\" ]; then exec {sys.executable} \"$@\"; fi\n"
+            "exit 0\n",
             encoding="utf-8",
         )
         stub.chmod(0o755)
@@ -396,7 +402,7 @@ class RunAgentShTest(unittest.TestCase):
         })
         proc = subprocess.run(
             ["bash", str(self.script), str(tmp), str(tmp / "ws"), str(tmp / "out"),
-             str(prompt), "target", "1", "sha"],
+             str(prompt), "target", issue, "sha", *tail],
             cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
         )
         return proc, log.read_text(encoding="utf-8") if log.exists() else ""
@@ -415,9 +421,63 @@ class RunAgentShTest(unittest.TestCase):
             self.assertIn("chain file not found", proc.stderr)
             self.assertEqual(log, "")
 
+    def test_issue_less_invocation_uses_task_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "task-spec.json"
+            spec.write_text(
+                json.dumps({"kind": "pr-fix", "repo": "o/r", "pr": 1}),
+                encoding="utf-8",
+            )
+            proc, log = self._run_with_stub(
+                root, str(SCRIPTS / "model_chain.json"), issue="", tail=("", str(spec))
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("--task-spec", log)
+            self.assertIn(str(spec), log)
+            self.assertNotIn("--issue", log)
+
+    def test_issue_and_task_spec_are_mutually_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "task-spec.json"
+            spec.write_text("{}", encoding="utf-8")
+            proc, log = self._run_with_stub(
+                root, str(SCRIPTS / "model_chain.json"), issue="5", tail=("", str(spec))
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("mutually exclusive", proc.stderr)
+            self.assertEqual(log, "")
+
+    def test_neither_issue_nor_task_spec_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, log = self._run_with_stub(
+                Path(tmp), str(SCRIPTS / "model_chain.json"), issue=""
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("TASK_SPEC", proc.stderr)
+            self.assertEqual(log, "")
+
+    def test_review_fix_task_delegates_to_review_fix_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "review-fix-task.json"
+            spec.write_text(
+                json.dumps({"kind": "review-fix-task", "version": 1}),
+                encoding="utf-8",
+            )
+            proc, log = self._run_with_stub(
+                root, str(SCRIPTS / "model_chain.json"), issue="", tail=("", str(spec))
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("review_fix_run.py", log)
+            self.assertIn("--task", log)
+            self.assertIn(str(spec), log)
+            self.assertNotIn("run_chain.py", log)
+
 
 class AgentWorkflowSubagentParallelTest(unittest.TestCase):
-    """P3: параллелизм субагентов идёт из input; выключателей в v1 нет."""
+    """P3: параллелизм субагентов из vars (input убран ради лимита 10); выключателей в v1 нет."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -428,10 +488,10 @@ class AgentWorkflowSubagentParallelTest(unittest.TestCase):
         cls.on = cls.doc.get("on", cls.doc.get(True))
         cls.steps = cls.doc["jobs"]["agent"]["steps"]
 
-    def test_input_defaults_to_current_parallelism(self) -> None:
-        parallel = self.on["workflow_dispatch"]["inputs"]["subagent_max_parallel"]
-        self.assertEqual(parallel["type"], "string")
-        self.assertEqual(parallel["default"], "4")
+    def test_default_keeps_current_parallelism(self) -> None:
+        # input убран (workflow_dispatch держит максимум 10 inputs под
+        # task_spec), значение живёт в vars с прежним дефолтом 4.
+        self.assertNotIn("subagent_max_parallel", self.on["workflow_dispatch"]["inputs"])
 
     def test_run_step_passes_parallelism_through_env(self) -> None:
         run_step = next(
@@ -440,9 +500,9 @@ class AgentWorkflowSubagentParallelTest(unittest.TestCase):
         )
         self.assertEqual(
             run_step["env"]["HARNESS_SUBAGENT_MAX_PARALLEL"],
-            "${{ inputs.subagent_max_parallel }}",
+            "${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}",
         )
-        # Значение input'а не подставляется в bash напрямую.
+        # Значение не подставляется в bash напрямую.
         self.assertNotIn("${{ inputs.", run_step["run"])
 
     def test_no_subagent_off_switches_in_v1(self) -> None:

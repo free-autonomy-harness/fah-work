@@ -285,10 +285,10 @@ jobs:
             "$BASE_SHA" \
             ""
 
-      # Issue-less режим (pr-fix/meta-review) держат #77/#78: run_chain.py
-      # сейчас требует --issue. Проверяем это динамически по исходнику:
-      # когда required=True уберут, шаблон начнёт прогон без правок здесь.
-      # Успех не имитируется -- при блокере шаг падает с явным перечнем.
+      # Issue-less режим (pr-fix/meta-review): run_chain.py принимает
+      # --task-spec (тот же валидированный JSON), поэтому проверяем только
+      # обязательные входы прогона. Успех не имитируется: при блокере шаг
+      # падает с явной причиной.
       - name: Check issue-less chain support
         id: noissue
         if: steps.validate.outputs.kind != 'issue'
@@ -300,20 +300,16 @@ jobs:
         run: |
           set -euo pipefail
           blockers=()
-          if grep -Eq 'add_argument\("--issue", required=True' work/scripts/run_chain.py; then
-            blockers+=("scripts/run_chain.py requires --issue (argparse required=True) for key-slot/meta.json")
-          fi
           if [ -z "${BASE_SHA}" ]; then
             blockers+=("base_sha is missing in the task spec: the chain needs it (--base-sha)")
           fi
-          if grep -Fq 'ISSUE="${6:?issue number}"' work/scripts/run_agent.sh; then
-            echo "::notice::run_agent.sh still requires ISSUE; the issue-less path calls run_chain.py directly (no subagent monitor)"
+          if [ ! -s out/task-spec.json ]; then
+            blockers+=("out/task-spec.json is missing: the chain prompt comes from the validated spec")
           fi
           if [ "${#blockers[@]}" -gt 0 ]; then
             for blocker in "${blockers[@]}"; do
               echo "::error::task-runner blocked (${KIND}): ${blocker}"
             done
-            echo "::error::task spec was validated and ${REPO} checked out at ${HEAD_SHA}; no agent was run and no new head was produced. Issue-less mode is a remaining item in the fah-work #77/#78 zone."
             exit 1
           fi
           echo "supported=true" >> "$GITHUB_OUTPUT"
@@ -322,8 +318,10 @@ jobs:
         id: chain_noissue
         if: steps.noissue.outputs.supported == 'true'
         env:
+          KIND: ${{ steps.validate.outputs.kind }}
           TARGET: ${{ steps.validate.outputs.repo_name }}
           BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
@@ -335,12 +333,18 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p workspace
+          # PR-виды: prompt строит run_chain из спеки (plan -> implement).
+          # Issue-вид: прежний prompt из out/prompt.txt.
+          prompt_args=()
+          if [ "$KIND" = "issue" ]; then prompt_args=(--prompt "$PWD/out/prompt.txt"); fi
           python3 work/scripts/run_chain.py \
-            --prompt "$PWD/out/prompt.txt" \
+            "${prompt_args[@]}" \
             --base "$PWD/target" \
             --workspace "$PWD/workspace" \
             --out "$PWD/out" \
             --target "$TARGET" \
+            --task-spec "$PWD/out/task-spec.json" \
+            --expected-head "$HEAD_SHA" \
             --base-sha "$BASE_SHA"
 
       # Валидация выхода: скан ТОЛЬКО патча агента (added lines), а не всего
