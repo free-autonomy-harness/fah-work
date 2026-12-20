@@ -31,6 +31,8 @@ SCRIPT = ROOT / "scripts" / "review_fix_spec.py"
 HEAD = "a" * 40
 OTHER = "b" * 40
 REPO = "free-autonomy-harness/fah-work"
+DETAILS_URL = "https://github.com/free-autonomy-harness/fah-verify/actions/runs/777"
+OTHER_DETAILS_URL = "https://github.com/free-autonomy-harness/fah-verify/actions/runs/778"
 SECRET_NVIDIA = "nvapi-0123456789abcdefghij"
 SECRET_GITHUB = "ghp_0123456789abcdefghijABCD"
 SECRET_OPENAI = "sk-0123456789abcdefghij"
@@ -49,9 +51,7 @@ def spec(**overrides: object) -> dict:
         "head_ref": "feat/review-fix-run",
         "base_sha": OTHER,
         "review_run_id": 300,
-        "review_details_url": (
-            "https://github.com/free-autonomy-harness/fah-verify/actions/runs/777"
-        ),
+        "details_url": DETAILS_URL,
         "title": "meta-review: reject",
         "summary": (
             "Verdict: `reject`\n\n"
@@ -388,6 +388,9 @@ class DispatchPayloadTest(unittest.TestCase):
         normalized = validate_spec(
             extracted, expected_owner="free-autonomy-harness"
         )
+        self.assertEqual(normalized["details_url"], (
+            "https://github.com/free-autonomy-harness/fah-verify/actions/runs/777"
+        ))
         task = build_task_context(normalized)
         self.assertEqual(task["base_sha"], OTHER)
         self.assertEqual(task["phases"][-1]["forbid_head_sha"], HEAD)
@@ -420,6 +423,89 @@ class DispatchPayloadTest(unittest.TestCase):
         del payload["spec"]
         with self.assertRaises(ReviewFixSpecError):
             extract_spec(payload)
+
+
+class DetailsUrlTest(unittest.TestCase):
+    """Flat merger-спека: канон ``details_url`` + legacy ``review_details_url``.
+
+    Merger (fah-manage-settings#138) пишет ``details_url`` на верхнем уровне;
+    validator обязан принять его, а не молча отбросить.
+    """
+
+    def legacy_spec(self, url: str = DETAILS_URL) -> dict:
+        payload = spec()
+        del payload["details_url"]
+        payload["review_details_url"] = url
+        return payload
+
+    def test_details_url_is_accepted_and_carried_to_task(self) -> None:
+        normalized = validate_spec(spec())
+        self.assertEqual(normalized["details_url"], DETAILS_URL)
+        self.assertNotIn("review_details_url", normalized)
+        task = build_task_context(spec())
+        self.assertEqual(task["details_url"], DETAILS_URL)
+
+    def test_legacy_review_details_url_is_accepted(self) -> None:
+        normalized = validate_spec(self.legacy_spec())
+        self.assertEqual(normalized["details_url"], DETAILS_URL)
+        self.assertNotIn("review_details_url", normalized)
+        task = build_task_context(self.legacy_spec())
+        self.assertEqual(task["details_url"], DETAILS_URL)
+
+    def test_both_forms_are_a_conflict(self) -> None:
+        with self.assertRaises(ReviewFixSpecError) as ctx:
+            validate_spec(spec(review_details_url=OTHER_DETAILS_URL))
+        message = str(ctx.exception)
+        self.assertIn("both", message)
+        self.assertIn("details_url", message)
+        # Значения URL не эхуются.
+        self.assertNotIn(DETAILS_URL, message)
+        self.assertNotIn(OTHER_DETAILS_URL, message)
+
+    def test_empty_canonical_key_does_not_block_legacy(self) -> None:
+        # Merger всегда пишет ключ details_url, но пустое значение = отсутствие.
+        payload = self.legacy_spec()
+        payload["details_url"] = ""
+        self.assertEqual(validate_spec(payload)["details_url"], DETAILS_URL)
+
+    def test_details_url_is_optional(self) -> None:
+        payload = spec()
+        del payload["details_url"]
+        self.assertNotIn("details_url", validate_spec(payload))
+        self.assertNotIn("details_url", build_task_context(payload))
+
+    def test_invalid_details_url_is_rejected(self) -> None:
+        for bad in (
+            "not-a-url",
+            "ftp://example.com/run",
+            "file:///etc/passwd",
+            "https://example.com/a b",
+            "https://example.com/\x1b[31m",
+            "https://example.com/" + "x" * 2048,
+            123,
+            ["https://example.com"],
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ReviewFixSpecError) as ctx:
+                    validate_spec(spec(details_url=bad))
+                self.assertNotIn("https://example.com", str(ctx.exception))
+
+    def test_details_url_secret_is_not_echoed(self) -> None:
+        for field in ("details_url", "review_details_url"):
+            payload = spec(**{field: f"https://example.com/{SECRET_GITHUB}"})
+            if field == "review_details_url":
+                del payload["details_url"]
+            with self.subTest(field=field):
+                with self.assertRaises(ReviewFixSpecError) as ctx:
+                    validate_spec(payload)
+                message = str(ctx.exception)
+                self.assertIn(field, message)
+                self.assertIn("github-token", message)
+                self.assertNotIn(SECRET_GITHUB, message)
+
+    def test_normalized_spec_is_idempotent(self) -> None:
+        normalized = validate_spec(spec())
+        self.assertEqual(validate_spec(normalized), normalized)
 
 
 WORKFLOW = ROOT / ".github" / "workflows" / "review-fix.yml"
