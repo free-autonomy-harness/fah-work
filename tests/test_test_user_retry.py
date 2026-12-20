@@ -360,11 +360,21 @@ class ReviewRetryTest(_ReviewChainTestBase):
     def test_preflight_fail_open_on_broken_models_response(self) -> None:
         # Битый (не-UTF8) и недокачанный ответ /v1/models не должны ронять
         # review: UnicodeDecodeError и HTTPException ловятся, цепочка идёт.
+        # Payload без BOM: b"\xff\xfe" -- это UTF-16 BOM, json.loads декодирует
+        # его в пустую строку и кидает JSONDecodeError, который ловится и без
+        # UnicodeDecodeError в except. b'{"data": "\xff"}' реально падает
+        # UnicodeDecodeError на utf-8-декоде тела ответа.
         cases = {
-            "unicode": _FakeResponse(payload=b"\xff\xfe"),
-            "incomplete": _FakeResponse(exc=http.client.IncompleteRead(b"partial")),
+            "unicode": (
+                _FakeResponse(payload=b'{"data": "\xff"}'),
+                "UnicodeDecodeError",
+            ),
+            "incomplete": (
+                _FakeResponse(exc=http.client.IncompleteRead(b"partial")),
+                "IncompleteRead",
+            ),
         }
-        for name, response in cases.items():
+        for name, (response, error_name) in cases.items():
             stderr = io.StringIO()
             with self.subTest(case=name), mock.patch.object(
                 tu.urllib.request, "urlopen", return_value=response,
@@ -373,7 +383,9 @@ class ReviewRetryTest(_ReviewChainTestBase):
                     ["ok"], preflight=True,
                 )
             self.assertEqual((content, used), ("ok", "m"))
-            self.assertIn("continuing (fail-open)", stderr.getvalue())
+            log = stderr.getvalue()
+            self.assertIn("continuing (fail-open)", log)
+            self.assertIn(error_name, log)
 
 
 class ReviewCircuitBreakerTest(_ReviewChainTestBase):
