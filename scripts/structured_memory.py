@@ -27,12 +27,6 @@ ALLOWED = REQUIRED | {
 # T123: структурный провенанс урока. В ALLOWED, но НЕ в REQUIRED: живой
 # снапшот старых уроков без поля обязан грузиться и retriev'иться как раньше.
 PROVENANCE_ALLOWED = {"run", "issue", "pr"}
-# Поля, по которым уроки считаются одинаковыми по содержимому (дедуп в
-# дополнение к id). Метаданные прогона/времени/id сюда не входят.
-CONTENT_FIELDS = (
-    "target", "task_type", "language", "symptom", "cause", "action",
-    "verify_evidence",
-)
 TEXT_FIELDS = ("symptom", "cause", "action", "verify_evidence")
 OUTCOME_COUNTS = ("successes", "failures")
 OUTCOME_FLAGS = ("reverted", "negative")
@@ -97,9 +91,9 @@ def run_ref(value: Any) -> str:
 def _provenance(value: Any, source_run: str, source_issue: Any) -> dict[str, Any]:
     """Структурный провенанс: {run, issue?, pr?} с проверкой ссылок.
 
-    Форма проверяется при присутствии поля; обязательность на publish-пути
-    решает require_provenance(), а не схема (retrieval живого снапшота не
-    ломается).
+    Форма проверяется при присутствии поля; обязательность провенанса на
+    publish-пути — политика публикатора (fah-shell), а не схемы: retrieval
+    живого снапшота со старыми уроками без поля не ломается.
     """
     if not isinstance(value, dict):
         raise ValueError("provenance must be an object")
@@ -119,39 +113,6 @@ def _provenance(value: Any, source_run: str, source_issue: Any) -> dict[str, Any
     if "issue" in out and _is_int(source_issue) and out["issue"] != source_issue:
         raise ValueError("provenance.issue must match source_issue")
     return out
-
-
-def require_provenance(lesson: dict[str, Any]) -> None:
-    """Publish-путь: провенанс обязателен и должен вести к issue или PR.
-
-    Не входит в REQUIRED, чтобы retrieval старых уроков без поля работал;
-    вызывается из publish()/extract-валидации, где урок попадает в снапшот.
-    """
-    provenance = lesson.get("provenance")
-    if not isinstance(provenance, dict) or not provenance.get("run"):
-        raise ValueError(
-            "provenance is required on the publish path (run ref)"
-        )
-    if not (provenance.get("issue") or provenance.get("pr")):
-        raise ValueError(
-            "provenance must reference an issue or a PR on the publish path"
-        )
-
-
-def content_key(lesson: dict[str, Any]) -> str:
-    """Канонический ключ содержимого для дедупа в дополнение к id.
-
-    Текст нормализуется (пробелы схлопываются, регистр не важен): один и тот
-    же урок, переписанный моделью с другим id или форматированием, не должен
-    попасть в снапшот дважды. Метаданные прогона и id в ключ не входят.
-    """
-    payload = {}
-    for field in CONTENT_FIELDS:
-        value = lesson.get(field)
-        payload[field] = " ".join(str(value or "").split()).casefold()
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
 
 
 def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]:
@@ -179,7 +140,7 @@ def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]
     if lesson.get("status", "published") != "published":
         raise ValueError("only published lessons can be retrieved")
     lesson["status"] = "published"
-    if "source_issue" in lesson and not _is_int(lesson["source_issue"]):
+    if "source_issue" in lesson and not isinstance(lesson["source_issue"], int):
         raise ValueError("source_issue must be int")
     if "provenance" in lesson:
         # T123: поле опциональное в схеме (живой снапшот без него грузится),
@@ -187,9 +148,7 @@ def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]
         lesson["provenance"] = _provenance(
             raw["provenance"], lesson["source_run"], lesson.get("source_issue")
         )
-    if "ttl_days" in lesson and (
-        not _is_int(lesson["ttl_days"]) or lesson["ttl_days"] <= 0
-    ):
+    if "ttl_days" in lesson and (not isinstance(lesson["ttl_days"], int) or lesson["ttl_days"] <= 0):
         raise ValueError("ttl_days must be positive int")
     if "supersedes" in lesson and (
         not isinstance(lesson["supersedes"], str)
@@ -310,15 +269,18 @@ def eligible_lessons(
 
 
 def load_snapshot(
-    path: Path, *, report: dict[str, Any] | None = None
+    path: Path,
+    *,
+    tolerant: bool = False,
+    report: dict[str, Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Загрузить versioned-снапшот: (digest, валидные уроки).
+    """Загрузить versioned-снапшот: (digest, уроки).
 
-    Контракт толерантности согласован с retrieve/eligible_lessons: один битый
-    урок не отменяет всю память (fail-closed per lesson, а не per snapshot).
-    Digest считается по сырому содержимому файла, поэтому идентичность версии
-    снапшота не зависит от того, сколько уроков пропущено; число пропущенных
-    пишется в ``report["skipped_invalid"]``, если report передан.
+    По умолчанию fail-closed: любой невалидный урок отвергает снапшот целиком.
+    Мягкий режим включается только явным ``tolerant=True``: тогда битые уроки
+    пропускаются по-урочно, а их число пишется в ``report["skipped_invalid"]``
+    (если report передан). Digest в обоих режимах считается по сырому
+    содержимому файла, поэтому не зависит от числа пропущенных уроков.
     """
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("lessons"), list):
@@ -326,15 +288,18 @@ def load_snapshot(
     version = str(raw.get("version") or "").strip()
     if not version or len(raw["lessons"]) > 1000:
         raise ValueError("invalid memory snapshot version/size")
-    lessons: list[dict[str, Any]] = []
-    skipped = 0
-    for item in raw["lessons"]:
-        try:
-            lessons.append(validate_lesson(item))
-        except (ValueError, TypeError):
-            skipped += 1
-    if report is not None:
-        report["skipped_invalid"] = skipped
+    if tolerant:
+        lessons: list[dict[str, Any]] = []
+        skipped = 0
+        for item in raw["lessons"]:
+            try:
+                lessons.append(validate_lesson(item))
+            except (ValueError, TypeError):
+                skipped += 1
+        if report is not None:
+            report["skipped_invalid"] = skipped
+    else:
+        lessons = [validate_lesson(item) for item in raw["lessons"]]
     digest = hashlib.sha256(
         json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
@@ -365,15 +330,10 @@ def retrieve(
     """
     lessons = eligible_lessons(lessons, now=now, report=report)
     query = tokens(" ".join((task_type, language, title, body[:8000])))
-    ranked: list[tuple[float, datetime, str, dict[str, Any]]] = []
+    ranked: list[tuple[float, str, str, dict[str, Any]]] = []
     for raw in lessons:
         lesson = validate_lesson(raw)
-        if lesson["target"] != target or (
-            # exclude_issue=None означает «не исключать ничего»: урок без
-            # source_issue (None) не должен пропадать из-за сравнения None==None.
-            exclude_issue is not None
-            and lesson.get("source_issue") == exclude_issue
-        ):
+        if lesson["target"] != target or lesson.get("source_issue") == exclude_issue:
             continue
         haystack = tokens(" ".join(str(lesson.get(field) or "") for field in TEXT_FIELDS))
         overlap = len(query & haystack)
@@ -383,11 +343,7 @@ def retrieve(
         if language and lesson["language"] == language:
             score += 3
         if score > 0:
-            # Свежесть сравнивается по распарсенному моменту, а не по строке:
-            # ISO-строки с разными tz-смещениями лексикографически неупорядочены.
-            ranked.append(
-                (score, parse_created_at(lesson["created_at"]), lesson["id"], lesson)
-            )
+            ranked.append((score, lesson["created_at"], lesson["id"], lesson))
     # Score desc, свежесть desc, затем id asc для determinism.
     ranked.sort(key=lambda item: item[2])
     ranked.sort(key=lambda item: item[1], reverse=True)
