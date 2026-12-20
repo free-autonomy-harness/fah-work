@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -40,6 +41,61 @@ class StructuredMemoryTest(unittest.TestCase):
             digest, lessons = memory.load_snapshot(path)
             self.assertEqual(len(digest), 64)
             self.assertEqual(lessons[0]["id"], "pages-source-only")
+
+    def test_load_snapshot_is_fail_closed_by_default(self) -> None:
+        # Битый урок по умолчанию отвергает снапшот целиком (прежний контракт).
+        raw = {
+            "version": "2026-12-02.1",
+            "lessons": [lesson(), lesson(id="bad-ttl", ttl_days=0)],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(json.dumps(raw))
+            with self.assertRaises(ValueError):
+                memory.load_snapshot(path)
+
+    def test_load_snapshot_tolerant_mode_is_explicit_and_reported(self) -> None:
+        # Мягкий режим включается только явным tolerant=True: валидные уроки
+        # грузятся, счётчик пропущенных пишется в report (опционален), digest
+        # считается по сырому содержимому и от пропусков не зависит.
+        raw = {
+            "version": "2026-12-02.1",
+            "lessons": [
+                lesson(),
+                lesson(id="bad-schema", unknown_field="x"),
+                lesson(id="bad-ttl", ttl_days=0),
+                "not-a-lesson",
+                42,
+            ],
+        }
+        expected = hashlib.sha256(
+            json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(json.dumps(raw))
+            report: dict = {}
+            digest, lessons = memory.load_snapshot(path, tolerant=True, report=report)
+            self.assertEqual([item["id"] for item in lessons], ["pages-source-only"])
+            self.assertEqual(report["skipped_invalid"], 4)
+            self.assertEqual(digest, expected)
+            digest2, _ = memory.load_snapshot(path, tolerant=True)
+            self.assertEqual(digest2, digest)
+
+    def test_load_snapshot_still_rejects_broken_envelope(self) -> None:
+        # Толерантность только к отдельным урокам: битый конверт снапшота
+        # по-прежнему fail-closed.
+        for payload in (
+            [],
+            {"version": "2026-12-02.1"},
+            {"version": "2026-12-02.1", "lessons": "nope"},
+            {"lessons": [lesson()]},
+        ):
+            with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "snapshot.json"
+                path.write_text(json.dumps(payload))
+                with self.assertRaises(ValueError):
+                    memory.load_snapshot(path)
 
     def test_injection_url_and_secret_are_rejected(self) -> None:
         for value in (
@@ -339,3 +395,61 @@ class StrictValidationTest(unittest.TestCase):
     def test_strict_keeps_valid_lesson(self):
         out = memory.validate_lesson(lesson(), strict=True)
         self.assertEqual(out["id"], "pages-source-only")
+
+
+class ProvenanceTest(unittest.TestCase):
+    """T123: provenance в ALLOWED (не REQUIRED), форма проверяется."""
+
+    def test_provenance_optional_for_live_snapshot(self) -> None:
+        base = lesson()
+        self.assertNotIn("provenance", base)
+        validated = memory.validate_lesson(base)
+        self.assertNotIn("provenance", validated)
+
+    def test_provenance_validated_when_present(self) -> None:
+        provenance = {"run": "run-46763530140", "issue": 10, "pr": 42}
+        validated = memory.validate_lesson(lesson(provenance=provenance))
+        self.assertEqual(validated["provenance"], provenance)
+
+    def test_provenance_shape_rejected(self) -> None:
+        cases = [
+            "run-1",
+            {"issue": 10},
+            {"run": ""},
+            {"run": "run-46763530140", "unknown": 1},
+            {"run": "run-46763530140", "issue": 0},
+            {"run": "run-46763530140", "pr": True},
+        ]
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                memory.validate_lesson(lesson(provenance=value))
+
+    def test_provenance_references_must_match(self) -> None:
+        with self.assertRaisesRegex(ValueError, "provenance.run"):
+            memory.validate_lesson(lesson(provenance={"run": "run-999"}))
+        with self.assertRaisesRegex(ValueError, "provenance.issue"):
+            memory.validate_lesson(
+                lesson(provenance={"run": "run-46763530140", "issue": 11})
+            )
+
+    def test_provenance_issue_without_source_issue_is_rejected(self) -> None:
+        # Ссылка provenance.issue не может быть принята без сверки: если
+        # source_issue отсутствует, это явный отказ, а не молчаливый пропуск.
+        base = lesson(provenance={"run": "run-46763530140", "issue": 10})
+        del base["source_issue"]
+        with self.assertRaisesRegex(ValueError, "provenance.issue"):
+            memory.validate_lesson(base)
+
+    def test_provenance_issue_with_bool_source_issue_is_rejected(self) -> None:
+        # bool — подкласс int, но не номер ишью: сверять с ним нельзя.
+        with self.assertRaisesRegex(ValueError, "source_issue"):
+            memory.validate_lesson(
+                lesson(
+                    source_issue=True,
+                    provenance={"run": "run-46763530140", "issue": 10},
+                )
+            )
+
+    def test_source_issue_bool_rejected_without_provenance(self) -> None:
+        with self.assertRaisesRegex(ValueError, "source_issue"):
+            memory.validate_lesson(lesson(source_issue=False))

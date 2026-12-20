@@ -22,7 +22,11 @@ REQUIRED = {
 ALLOWED = REQUIRED | {
     "source_issue", "status", "supersedes", "ttl_days", "outcomes",
     "evidence_contrast",  # P-H2.4: опционально, обязательно только на publish-пути
+    "provenance",  # T123: структурный провенанс; опционально для retrieval
 }
+# T123: структурный провенанс урока. В ALLOWED, но НЕ в REQUIRED: живой
+# снапшот старых уроков без поля обязан грузиться и retriev'иться как раньше.
+PROVENANCE_ALLOWED = {"run", "issue", "pr"}
 TEXT_FIELDS = ("symptom", "cause", "action", "verify_evidence")
 OUTCOME_COUNTS = ("successes", "failures")
 OUTCOME_FLAGS = ("reverted", "negative")
@@ -62,6 +66,11 @@ def _text(value: Any, field: str, limit: int = 800) -> str:
     return value
 
 
+def _is_int(value: Any) -> bool:
+    """Настоящее целое: bool (подкласс int) числом не считается."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _strings(obj: Any) -> list[str]:
     """Все строки из произвольно вложенной структуры (для strict-проверки)."""
     if isinstance(obj, str):
@@ -71,6 +80,44 @@ def _strings(obj: Any) -> list[str]:
     if isinstance(obj, (list, tuple)):
         return [s for v in obj for s in _strings(v)]
     return [str(obj)] if obj is not None else []
+
+
+def run_ref(value: Any) -> str:
+    """Нормализованная ссылка на прогон: `run-123` и `123` равны."""
+    text = str(value or "").strip()
+    return text[4:] if text.startswith("run-") else text
+
+
+def _provenance(value: Any, source_run: str, source_issue: Any) -> dict[str, Any]:
+    """Структурный провенанс: {run, issue?, pr?} с проверкой ссылок.
+
+    Форма проверяется при присутствии поля; обязательность провенанса на
+    publish-пути — политика публикатора (fah-shell), а не схемы: retrieval
+    живого снапшота со старыми уроками без поля не ломается.
+    """
+    if not isinstance(value, dict):
+        raise ValueError("provenance must be an object")
+    if set(value) - PROVENANCE_ALLOWED:
+        raise ValueError("invalid provenance schema")
+    run = _text(value.get("run"), "provenance.run", 200)
+    if run_ref(run) != run_ref(source_run):
+        raise ValueError("provenance.run must match source_run")
+    out: dict[str, Any] = {"run": run}
+    for field in ("issue", "pr"):
+        if field not in value:
+            continue
+        ref = value[field]
+        if not _is_int(ref) or ref <= 0:
+            raise ValueError(f"provenance.{field} must be positive int")
+        out[field] = ref
+    if "issue" in out:
+        # Сверка обязательна всегда: без настоящего source_issue ссылку
+        # provenance.issue принять нельзя (bool числом не считается).
+        if not _is_int(source_issue):
+            raise ValueError("provenance.issue requires int source_issue")
+        if out["issue"] != source_issue:
+            raise ValueError("provenance.issue must match source_issue")
+    return out
 
 
 def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]:
@@ -98,8 +145,14 @@ def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]
     if lesson.get("status", "published") != "published":
         raise ValueError("only published lessons can be retrieved")
     lesson["status"] = "published"
-    if "source_issue" in lesson and not isinstance(lesson["source_issue"], int):
+    if "source_issue" in lesson and not _is_int(lesson["source_issue"]):
         raise ValueError("source_issue must be int")
+    if "provenance" in lesson:
+        # T123: поле опциональное в схеме (живой снапшот без него грузится),
+        # но форма и согласованность ссылок проверяются, если оно есть.
+        lesson["provenance"] = _provenance(
+            raw["provenance"], lesson["source_run"], lesson.get("source_issue")
+        )
     if "ttl_days" in lesson and (not isinstance(lesson["ttl_days"], int) or lesson["ttl_days"] <= 0):
         raise ValueError("ttl_days must be positive int")
     if "supersedes" in lesson and (
@@ -220,14 +273,38 @@ def eligible_lessons(
     return usable
 
 
-def load_snapshot(path: Path) -> tuple[str, list[dict[str, Any]]]:
+def load_snapshot(
+    path: Path,
+    *,
+    tolerant: bool = False,
+    report: dict[str, Any] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Загрузить versioned-снапшот: (digest, уроки).
+
+    По умолчанию fail-closed: любой невалидный урок отвергает снапшот целиком.
+    Мягкий режим включается только явным ``tolerant=True``: тогда битые уроки
+    пропускаются по-урочно, а их число пишется в ``report["skipped_invalid"]``
+    (если report передан). Digest в обоих режимах считается по сырому
+    содержимому файла, поэтому не зависит от числа пропущенных уроков.
+    """
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("lessons"), list):
         raise ValueError("memory snapshot must contain lessons list")
     version = str(raw.get("version") or "").strip()
     if not version or len(raw["lessons"]) > 1000:
         raise ValueError("invalid memory snapshot version/size")
-    lessons = [validate_lesson(item) for item in raw["lessons"]]
+    if tolerant:
+        lessons: list[dict[str, Any]] = []
+        skipped = 0
+        for item in raw["lessons"]:
+            try:
+                lessons.append(validate_lesson(item))
+            except (ValueError, TypeError):
+                skipped += 1
+        if report is not None:
+            report["skipped_invalid"] = skipped
+    else:
+        lessons = [validate_lesson(item) for item in raw["lessons"]]
     digest = hashlib.sha256(
         json.dumps(raw, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
