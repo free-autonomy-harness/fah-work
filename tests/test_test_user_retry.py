@@ -75,7 +75,15 @@ class FakeTransport:
         return value
 
 
-class ReviewRetryTest(unittest.TestCase):
+class _ReviewChainTestBase(unittest.TestCase):
+    """Общие hermetic-фикстуры; breaker по умолчанию выключен (0).
+
+    Circuit breaker проверяется отдельным классом ReviewCircuitBreakerTest,
+    чтобы retry/бюджетные тесты не обрывались раньше времени.
+    """
+
+    BREAKER_THRESHOLD = 0
+
     def setUp(self) -> None:
         self.clock = FakeClock()
         self._patchers: list = []
@@ -86,6 +94,7 @@ class ReviewRetryTest(unittest.TestCase):
         self._patch("BACKOFF_BASE_SECONDS", 2.0)
         self._patch("BACKOFF_CAP_SECONDS", 10.0)
         self._patch("REVIEW_CHAIN_BUDGET_SECONDS", 720)
+        self._patch("REVIEW_BREAKER_THRESHOLD", self.BREAKER_THRESHOLD)
 
     def _patch(self, name: str, value) -> None:
         patcher = mock.patch.object(tu, name, value)
@@ -115,6 +124,25 @@ class ReviewRetryTest(unittest.TestCase):
             )
         return transport, result
 
+    def run_chain_failing(
+        self,
+        outcomes: list,
+        *,
+        models: tuple[str, ...] = ("m",),
+        budget: float | None = None,
+        cost=None,
+    ):
+        transport = FakeTransport(self.clock, outcomes, cost)
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
+            with self.assertRaises(RuntimeError) as ctx:
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=list(models), budget_seconds=budget,
+                )
+        return transport, ctx.exception
+
+
+class ReviewRetryTest(_ReviewChainTestBase):
     # 1
     def test_503_retries_same_model_then_succeeds(self) -> None:
         transport, (content, used, errors) = self.run_chain(
@@ -306,6 +334,92 @@ class ReviewRetryTest(unittest.TestCase):
                         models=["m"], preflight=True,
                     )
                 call.assert_not_called()
+
+
+class ReviewCircuitBreakerTest(_ReviewChainTestBase):
+    """Fast-fail: 2 подряд идущих provider-сбоя (5xx/timeout) обрывают цепочку."""
+
+    BREAKER_THRESHOLD = 2
+
+    # 1
+    def test_two_consecutive_503_fail_fast_before_remaining_models(self) -> None:
+        transport, exc = self.run_chain_failing(
+            [_http_error(503, '{"detail": "service down"}'), _http_error(503), "ok"],
+            models=("a", "b", "c"),
+        )
+        message = str(exc)
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a"])
+        self.assertIn("circuit breaker", message)
+        self.assertIn("HTTP 503", message)
+        self.assertIn("not tried (circuit breaker open): b, c", message)
+        self.assertNotIn("all review models failed", message)
+        # Один backoff между попытками; после срабатывания breaker sleep нет.
+        self.assertEqual(self.clock.sleeps, [2.0])
+
+    # 2
+    def test_single_503_keeps_normal_retry_path(self) -> None:
+        transport, (content, used, errors) = self.run_chain([_http_error(503), "ok"])
+        self.assertEqual((content, used, errors), ("ok", "m", []))
+        self.assertEqual([call["model"] for call in transport.calls], ["m", "m"])
+        self.assertEqual(self.clock.sleeps, [2.0])
+
+    # 3
+    def test_timeout_pair_trips_breaker_and_saves_budget(self) -> None:
+        transport, exc = self.run_chain_failing(
+            [TimeoutError()] * 4,
+            models=("a", "b", "c", "d"),
+            cost=lambda timeout: timeout,
+        )
+        message = str(exc)
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a"])
+        self.assertIn("timeout", message)
+        self.assertIn("circuit breaker", message)
+        self.assertIn("not tried (circuit breaker open): b, c, d", message)
+        # 2 × 90s (+2s backoff) вместо 720s: бюджет не сожжён.
+        self.assertLess(self.clock.now, 200)
+        self.assertLess(self.clock.now, tu.REVIEW_CHAIN_BUDGET_SECONDS)
+
+    # 4
+    def test_429_is_not_a_breaker_signal(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(429), _http_error(429), "ok"], models=("a", "b"),
+        )
+        self.assertEqual(used, "b")
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertTrue(any("429" in error for error in errors))
+
+    # 5
+    def test_410_between_provider_failures_resets_streak(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(503), _http_error(410), "ok"], models=("a", "b"),
+        )
+        self.assertEqual(used, "b")
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertTrue(any("410" in error for error in errors))
+
+    # 6
+    def test_breaker_error_redacts_keys(self) -> None:
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "sk-live-plain-secret-42"}):
+            _, exc = self.run_chain_failing(
+                [
+                    _http_error(503, '{"detail": "down for sk-live-plain-secret-42"}'),
+                    _http_error(503, '{"detail": "still nvapi-body-secret"}'),
+                ],
+                models=("a", "b"),
+            )
+        message = str(exc)
+        self.assertIn("HTTP 503", message)
+        self.assertNotIn("sk-live-plain-secret-42", message)
+        self.assertNotIn("nvapi-body-secret", message)
+
+    # 7
+    def test_breaker_disabled_by_zero_threshold(self) -> None:
+        with mock.patch.object(tu, "REVIEW_BREAKER_THRESHOLD", 0):
+            transport, (content, used, errors) = self.run_chain(
+                [_http_error(503), _http_error(503), "ok"], models=("a", "b"),
+            )
+        self.assertEqual(used, "b")
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
 
 
 if __name__ == "__main__":

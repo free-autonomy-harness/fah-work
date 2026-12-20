@@ -935,6 +935,14 @@ PREFLIGHT_ENABLED = (
     or "1"
 ).strip().lower() not in ("0", "false", "no", "off")
 RETRYABLE_HTTP_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+# Circuit breaker: сколько подряд идущих provider-сбоев (HTTP 5xx/timeout)
+# терпим, прежде чем оборвать цепочку. 0 отключает breaker.
+# 429 (rate limit) и 410/404 (модель снята) breaker не считает: endpoint
+# ответил, значит жив, и работает прежняя логика retry/skip.
+REVIEW_BREAKER_THRESHOLD = int(_env_number(
+    ("HARNESS_REVIEW_BREAKER_THRESHOLD", "HARNESS_TEST_USER_BREAKER_THRESHOLD"),
+    2, low=0, high=10,
+))
 
 
 def _now() -> float:
@@ -1040,6 +1048,45 @@ def _summarize_attempts(notes: list[str]) -> str:
     return "; ".join(f"{note} ×{count}" if count > 1 else note for note, count in collapsed)
 
 
+def _is_provider_failure(kind: str, status: int | None, detail: str) -> bool:
+    """Breaker считает только недоступность провайдера: HTTP 5xx и timeout.
+
+    429/410/404/400/401 и пустой content сюда не входят: endpoint ответил,
+    значит он жив, и остаётся прежняя логика retry/skip.
+    """
+    if status is not None:
+        return status >= 500
+    return kind == "retryable" and detail == "timeout"
+
+
+def _render_breaker_error(
+    errors: list[str],
+    failures: list[str],
+    *,
+    elapsed: float,
+    attempts: int,
+    models: int,
+    budget: float,
+    threshold: int,
+    not_tried: list[str],
+) -> str:
+    lines = [
+        f"review chain aborted: circuit breaker open after {threshold} consecutive "
+        f"provider failures at {elapsed:.0f}s "
+        f"(attempts={attempts}, models={models}, budget={budget:.0f}s):"
+    ]
+    lines.extend(f"  {error}" for error in errors)
+    lines.append(f"  consecutive failures: {_summarize_attempts(failures)}")
+    if not_tried:
+        lines.append(f"  not tried (circuit breaker open): {', '.join(not_tried)}")
+    lines.append(
+        "hint: provider NVIDIA is unavailable (repeated 5xx/timeouts) — "
+        "check status and NVIDIA_API_KEY; remaining models and attempts "
+        "were skipped instead of burning the budget"
+    )
+    return "\n".join(lines)
+
+
 def _render_chain_error(
     errors: list[str],
     *,
@@ -1131,6 +1178,9 @@ def review_with_fallback(
     timeout/сеть) повторяются до REVIEW_ATTEMPTS раз с паузой
     ``_backoff_delay``; permanent (410/404, 400/422, 401/403) сразу переходят
     к следующей модели; пустой content/невалидный вердикт (is_valid) — тоже.
+    После ``REVIEW_BREAKER_THRESHOLD`` подряд идущих provider-сбоев (HTTP 5xx/
+    timeout) цепочка обрывается с RuntimeError (circuit breaker), чтобы не
+    жечь оставшиеся модели/попытки и бюджет.
     Каждая попытка логируется без ключей и тел ответов.
     """
     digest = html_digest(html) if html else ""
@@ -1153,7 +1203,10 @@ def review_with_fallback(
     saw_retryable = False
     attempts_total = 0
     models_tried = 0
-    for model in models:
+    tried: set[str] = set()
+    breaker_streak = 0
+    breaker_failures: list[str] = []
+    for model_index, model in enumerate(models):
         model = model.strip()
         if not model or model in retired:
             continue
@@ -1161,6 +1214,7 @@ def review_with_fallback(
             errors.append(f"{model}: not tried (budget exhausted)")
             continue
         models_tried += 1
+        tried.add(model)
         notes: list[str] = []
         for attempt in range(1, REVIEW_ATTEMPTS + 1):
             remaining = deadline - _now()
@@ -1193,7 +1247,38 @@ def review_with_fallback(
                 saw_retryable = saw_retryable or kind == "retryable"
                 if status in (404, 410):
                     retired.add(model)  # модель снята/не существует: больше не зовём
-                notes.append(_attempt_note(kind, status, detail, timeout))
+                note = _attempt_note(kind, status, detail, timeout)
+                notes.append(note)
+                if _is_provider_failure(kind, status, detail):
+                    breaker_streak += 1
+                    breaker_failures.append(f"{model}: {note}")
+                else:
+                    breaker_streak = 0
+                if REVIEW_BREAKER_THRESHOLD and breaker_streak >= REVIEW_BREAKER_THRESHOLD:
+                    # Не жжём оставшиеся попытки/модели: провайдер, похоже, лежит.
+                    errors.append(f"{model}: {_summarize_attempts(notes)}")
+                    not_tried: list[str] = []
+                    for candidate in models[model_index + 1:]:
+                        candidate = candidate.strip()
+                        if (
+                            candidate
+                            and candidate not in retired
+                            and candidate not in tried
+                            and candidate not in not_tried
+                        ):
+                            not_tried.append(candidate)
+                    raise RuntimeError(
+                        _render_breaker_error(
+                            errors,
+                            breaker_failures,
+                            elapsed=_now() - started,
+                            attempts=attempts_total,
+                            models=models_tried,
+                            budget=budget,
+                            threshold=REVIEW_BREAKER_THRESHOLD,
+                            not_tried=not_tried,
+                        )
+                    )
                 if kind != "retryable" or attempt == REVIEW_ATTEMPTS:
                     break
                 delay = _backoff_delay(
@@ -1210,9 +1295,11 @@ def review_with_fallback(
                 continue
             if not content.strip():
                 notes.append("empty content")
+                breaker_streak = 0  # endpoint ответил: это не недоступность
                 break
             if is_valid is not None and not is_valid(content):
                 notes.append(f"unparseable verdict: {content[:150]!r}")
+                breaker_streak = 0
                 break
             return content, model, errors
         errors.append(f"{model}: {_summarize_attempts(notes) or 'failed'}")
