@@ -431,3 +431,25 @@ class ProvenanceTest(unittest.TestCase):
             memory.validate_lesson(
                 lesson(provenance={"run": "run-46763530140", "issue": 11})
             )
+
+    def test_provenance_issue_without_source_issue_is_rejected(self) -> None:
+        # Ссылка provenance.issue не может быть принята без сверки: если
+        # source_issue отсутствует, это явный отказ, а не молчаливый пропуск.
+        base = lesson(provenance={"run": "run-46763530140", "issue": 10})
+        del base["source_issue"]
+        with self.assertRaisesRegex(ValueError, "provenance.issue"):
+            memory.validate_lesson(base)
+
+    def test_provenance_issue_with_bool_source_issue_is_rejected(self) -> None:
+        # bool — подкласс int, но не номер ишью: сверять с ним нельзя.
+        with self.assertRaisesRegex(ValueError, "source_issue"):
+            memory.validate_lesson(
+                lesson(
+                    source_issue=True,
+                    provenance={"run": "run-46763530140", "issue": 10},
+                )
+            )
+
+    def test_source_issue_bool_rejected_without_provenance(self) -> None:
+        with self.assertRaisesRegex(ValueError, "source_issue"):
+            memory.validate_lesson(lesson(source_issue=False))

@@ -110,8 +110,13 @@ def _provenance(value: Any, source_run: str, source_issue: Any) -> dict[str, Any
         if not _is_int(ref) or ref <= 0:
             raise ValueError(f"provenance.{field} must be positive int")
         out[field] = ref
-    if "issue" in out and _is_int(source_issue) and out["issue"] != source_issue:
-        raise ValueError("provenance.issue must match source_issue")
+    if "issue" in out:
+        # Сверка обязательна всегда: без настоящего source_issue ссылку
+        # provenance.issue принять нельзя (bool числом не считается).
+        if not _is_int(source_issue):
+            raise ValueError("provenance.issue requires int source_issue")
+        if out["issue"] != source_issue:
+            raise ValueError("provenance.issue must match source_issue")
     return out
 
 
@@ -140,7 +145,7 @@ def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]
     if lesson.get("status", "published") != "published":
         raise ValueError("only published lessons can be retrieved")
     lesson["status"] = "published"
-    if "source_issue" in lesson and not isinstance(lesson["source_issue"], int):
+    if "source_issue" in lesson and not _is_int(lesson["source_issue"]):
         raise ValueError("source_issue must be int")
     if "provenance" in lesson:
         # T123: поле опциональное в схеме (живой снапшот без него грузится),

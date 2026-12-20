@@ -15,13 +15,17 @@ fah-shell invalidate this one and vice versa (no fixed point). Content does not
 move when a pin is bumped, so the loop is gone: a locator/comment update on
 either side never requires a change here.
 WORK_SHA256 pins the reviewed work bytes: any change to this copy must come
-with a fresh review of the canonical delta.
+with a fresh review of the canonical delta. A sibling checkout that IS present
+must match EXPECTED_SHA256 exactly: a mismatch (canonical drift or a foreign
+checkout) fails the guard. Only a genuinely absent checkout skips, as before.
 """
 
 import ast
 import hashlib
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -38,7 +42,7 @@ EXPECTED_SHA256 = (
     "f2100a383ffa9d34fc4293e4b3efd7c81bb413dde68b911c85bf57ecbaa20167"
 )
 # Reviewed bytes of this work copy (retrieval subset of the pin above).
-WORK_SHA256 = "edd8dcb45159359b4fd348ffe6c29579202b16b9cc6a038e04971ac91868c3de"
+WORK_SHA256 = "4c5ce8b83a153924a554dca0741a64987c04164b194c931d0d4302e40976633a"
 
 # Schema surface of the canonical copy pinned by EXPECTED_SHA256.
 CANONICAL_REQUIRED = {
@@ -90,14 +94,14 @@ class TestStructuredMemoryParity(unittest.TestCase):
         if not sibling.is_file():
             self.skipTest("shell checkout absent")
         digest = hashlib.sha256(sibling.read_bytes()).hexdigest()
-        if digest != EXPECTED_SHA256:
-            # Устаревший/чужой sibling-клон не повод падать: пин адресуется
-            # контентом канона, а не текущим head соседнего checkout.
-            self.skipTest(
-                "sibling checkout content is not the pinned canonical copy "
-                f"(sha256 {digest[:12]}… != {EXPECTED_SHA256[:12]}…); "
-                "head SHA is intentionally not pinned"
-            )
+        # Несовпадение с пином = дрейф канона (или чужой checkout) и обязано
+        # падать: skip остаётся только для реального отсутствия копии выше.
+        self.assertEqual(
+            digest,
+            EXPECTED_SHA256,
+            "sibling fah-shell copy content drifted from the pinned canonical "
+            f"copy ({sibling}): sha256 {digest[:12]}… != {EXPECTED_SHA256[:12]}…",
+        )
         work_names = _top_level_names(WORK_COPY.read_text(encoding="utf-8"))
         canonical_names = _top_level_names(sibling.read_text(encoding="utf-8"))
         self.assertLessEqual(
@@ -105,6 +109,49 @@ class TestStructuredMemoryParity(unittest.TestCase):
             canonical_names,
             "work copy defines top-level names absent from canonical fah-shell copy",
         )
+
+
+class SiblingCheckoutStrictnessTest(unittest.TestCase):
+    """Регрессия meta-review: чужой sibling-контент обязан падать.
+
+    Skip разрешён только при реальном отсутствии shell-checkout (как было
+    задумано до PR), а несовпадение с EXPECTED_SHA256 — это fail: иначе дрейф
+    канона fah-shell больше не обнаруживается.
+    """
+
+    GUARDED = (
+        "TestStructuredMemoryParity."
+        "test_sibling_shell_copy_matches_pinned_canonical_when_present"
+    )
+
+    def _run_guarded(self, shell_dir: Path) -> subprocess.CompletedProcess:
+        env = dict(os.environ, FAH_SHELL_DIR=str(shell_dir))
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), self.GUARDED],
+            cwd=str(WORK_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_absent_shell_checkout_still_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._run_guarded(Path(tmp))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("skipped=1", proc.stderr)
+
+    def test_mismatched_sibling_content_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            (scripts / "structured_memory.py").write_text(
+                "DRIFTED = 'not the pinned canonical copy'\n", encoding="utf-8"
+            )
+            proc = self._run_guarded(Path(tmp))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("FAILED", proc.stderr)
+        self.assertNotIn("skipped", proc.stderr.lower())
 
 
 if __name__ == "__main__":
