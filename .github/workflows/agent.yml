@@ -50,7 +50,7 @@ on:
         type: string
         default: "4"
       llm:
-        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = локальный OpenAI-compatible роутер (HARNESS_FREELLMAPI_BASE_URL, по умолчанию http://host.docker.internal:3001/v1 — роутер на хосте runner'а, не в контейнере; ключ — секрет FREELLMAPI_KEY; цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json). Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
+        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = OpenAI-compatible роутер: job сам поднимает FreeLLMAPI в docker, если HARNESS_FREELLMAPI_BASE_URL пуст/loopback (внешний не-loopback URL приоритетнее); адрес и ключ берутся из outputs шага роутера (fallback ключа — секрет FREELLMAPI_KEY); цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json. Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
         required: false
         type: string
         default: ""
@@ -283,6 +283,250 @@ jobs:
       # имеет приоритет: его считал тот же dispatcher, что и лимит очереди.
       # Сам расчёт живёт в job plan: его output нужен и concurrency группы.
 
+      # FreeLLMAPI-роутер поднимается только для llm=freellmapi и только
+      # когда внешний HARNESS_FREELLMAPI_BASE_URL пуст/loopback: внешний
+      # не-loopback URL приоритетнее (шаг пропускается, Hermes ходит туда).
+      # Loopback определяется точным разбором hostname отдельным шагом:
+      # startsWith(..., 'http://localhost') принимал бы http://localhost.evil.com
+      # за локальный и игнорировал реальный внешний URL.
+      - name: Resolve FreeLLMAPI endpoint
+        id: freellmapi_endpoint
+        if: inputs.llm == 'freellmapi'
+        env:
+          BASE_URL: ${{ vars.HARNESS_FREELLMAPI_BASE_URL }}
+        run: |
+          set -euo pipefail
+          MODE=$(python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          raw = (os.environ.get("BASE_URL") or "").strip()
+          if not raw:
+              print("local")
+              raise SystemExit(0)
+          parsed = urlparse(raw)
+          if parsed.scheme not in ("http", "https") or not parsed.hostname:
+              raise SystemExit(
+                  "HARNESS_FREELLMAPI_BASE_URL: expected http(s)://host[:port][/path], got %r" % raw
+              )
+          host = parsed.hostname.lower()
+          print("local" if host in ("localhost", "127.0.0.1", "::1") else "external")
+          PY
+          )
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+
+      # Unified-ключ получается headless login -> GET /api/settings/api-key
+      # (путь по коду upstream, не документирован — риск стабильности);
+      # ключ/секреты в лог не печатаются (add-mask, без set -x).
+      - name: Start FreeLLMAPI router
+        id: router
+        if: inputs.llm == 'freellmapi' && steps.freellmapi_endpoint.outputs.mode == 'local'
+        timeout-minutes: 15
+        env:
+          ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
+          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
+          KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
+          TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
+          TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}
+          EXA_API_KEY_1: ${{ secrets.EXA_API_KEY_1 }}
+          COHERE_API_KEY_1: ${{ secrets.COHERE_API_KEY_1 }}
+          GROQ_API_KEY_1: ${{ secrets.GROQ_API_KEY_1 }}
+          MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
+          ZAI_API_KEY_1: ${{ secrets.ZAI_API_KEY_1 }}
+          FIRECRAWL_API_KEY_1: ${{ secrets.FIRECRAWL_API_KEY_1 }}
+          OPENCODE_API_KEY_1: ${{ secrets.OPENCODE_API_KEY_1 }}
+          AGNES_API_KEY_1: ${{ secrets.AGNES_API_KEY_1 }}
+          ROUTEWAY_API_KEY_1: ${{ secrets.ROUTEWAY_API_KEY_1 }}
+          BAZAARLINK_API_KEY_1: ${{ secrets.BAZAARLINK_API_KEY_1 }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          # N7: контейнер и volume привязаны к прогону (run id + attempt), чтобы
+          # не подхватить остатки предыдущего запуска на том же runner.
+          RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          CONTAINER="freellmapi-runner-${RUN_ID}"
+          VOLUME="freellmapi-data-${RUN_ID}"
+          # F2/N6: gateway берём из ПЕРВОГО IPAM.Config (не склеиваем все);
+          # fallback на default route не должен ронять шаг под pipefail.
+          GW=$(docker network inspect bridge --format '{{if .IPAM.Config}}{{(index .IPAM.Config 0).Gateway}}{{end}}' 2>/dev/null || true)
+          if [ -z "${GW}" ]; then
+            GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}' || true)
+          fi
+          if [ -z "${GW}" ]; then
+            echo "FreeLLMAPI router: could not determine docker bridge gateway" >&2
+            exit 1
+          fi
+          DIR="$RUNNER_TEMP/freellmapi"
+          # docker CLI читает --env-file сам, от имени runner, поэтому env-файл
+          # лежит вне $DIR: сам $DIR принадлежит uid 1000 контейнера.
+          ENV_FILE="$RUNNER_TEMP/freellmapi.env"
+          mkdir -p "$DIR"
+          ADMIN_PASSWORD=$(openssl rand -hex 24)
+          ENCRYPTION_KEY=$(openssl rand -hex 32)
+          export ENCRYPTION_KEY
+          export FREELLMAPI_ADMIN_PASSWORD="$ADMIN_PASSWORD"
+          export FREELLMAPI_CONFIG_OUT="$DIR/config.json"
+          python3 - <<'PY'
+          import json
+          import os
+          mapping = [
+              ("ANYAPI_API_KEY_1", "anyapi"),
+              ("CHEAPLLM_API_KEY_1", "cheapllm"),
+              ("KIWI_API_KEY_1", "llmkiwi"),
+              ("TOKENREPLY_API_KEY_1", "tokenreply"),
+              ("TAVILY_API_KEY_1", "tavily"),
+              ("EXA_API_KEY_1", "exa"),
+              ("COHERE_API_KEY_1", "cohere"),
+              ("GROQ_API_KEY_1", "groq"),
+              ("MISTRAL_API_KEY_1", "mistral"),
+              ("ZAI_API_KEY_1", "zhipu"),
+              ("FIRECRAWL_API_KEY_1", "firecrawl"),
+              ("OPENCODE_API_KEY_1", "opencode"),
+              ("AGNES_API_KEY_1", "agnes"),
+              ("ROUTEWAY_API_KEY_1", "routeway"),
+              ("BAZAARLINK_API_KEY_1", "bazaarlink"),
+              ("NVIDIA_API_KEY_1", "nvidia"),
+          ]
+          keys = []
+          for env_name, platform in mapping:
+              value = os.environ.get(env_name, "")
+              if value:
+                  keys.append({"platform": platform, "key": value, "label": "ci"})
+          # F3: search-only провайдеры (tavily/exa/firecrawl) не умеют чат, поэтому
+          # без chat-capable ключа роутер бесполезен. Падаем до docker run.
+          search_only = {"tavily", "exa", "firecrawl"}
+          if not any(item["platform"] not in search_only for item in keys):
+              raise SystemExit(
+                  "FreeLLMAPI router: no chat-capable provider keys in *_API_KEY_1 "
+                  "(search-only tavily/exa/firecrawl do not count); refusing to start"
+              )
+          config = {
+              "admin": {"email": "ci@freellmapi.local", "password": os.environ["FREELLMAPI_ADMIN_PASSWORD"]},
+              "keys": keys,
+              "routing": {"strategy": "balanced"},
+          }
+          with open(os.environ["FREELLMAPI_CONFIG_OUT"], "w", encoding="utf-8") as fh:
+              json.dump(config, fh)
+          PY
+          chmod 700 "$DIR"
+          chmod 600 "$DIR/config.json"
+          # F1: контейнер стартует root-entrypoint'ом и дропается в node
+          # (uid/gid 1000), поэтому каталог и config принадлежат ему.
+          # Родителю нужен только traverse (o+x), без чтения.
+          sudo chown 1000:1000 "$DIR" "$DIR/config.json"
+          chmod o+x "$RUNNER_TEMP"
+          {
+            printf 'ENCRYPTION_KEY=%s\n' "$ENCRYPTION_KEY"
+            printf 'FREEAPI_CONFIG_PATH=/run/freellmapi.config.json\n'
+            printf 'NODE_ENV=production\n'
+            printf 'PORT=3001\n'
+          } > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          redact() {
+            # N4: единый пайплайн Start/Stop. В stderr и артефакт не должны
+            # уходить секреты роутера: значения *_API_KEY(_N), ENCRYPTION_KEY и
+            # admin-пароль (env или файлы роутера), длинные первыми.
+            python3 -c '
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+
+          def read(path):
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as fh:
+                      return fh.read()
+              except OSError:
+                  # $DIR принадлежит uid 1000 и закрыт 700: читаем через sudo.
+                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
+                  return proc.stdout if proc.returncode == 0 else ""
+
+
+          values = set()
+          for name, value in os.environ.items():
+              if not value:
+                  continue
+              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD"):
+                  values.add(value)
+          base, env_file = sys.argv[1], sys.argv[2]
+          try:
+              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
+          except ValueError:
+              config = {}
+          admin = (config.get("admin") or {}).get("password")
+          if admin:
+              values.add(str(admin))
+          for item in config.get("keys") or []:
+              if isinstance(item, dict) and item.get("key"):
+                  values.add(str(item["key"]))
+          for line in read(env_file).splitlines():
+              if line.startswith("ENCRYPTION_KEY="):
+                  values.add(line.split("=", 1)[1])
+          data = sys.stdin.buffer.read()
+          for secret in sorted(values, key=len, reverse=True):
+              data = data.replace(secret.encode(), b"[REDACTED]")
+          sys.stdout.buffer.write(data)
+          ' "$DIR" "$ENV_FILE"
+          }
+          IMAGE="ghcr.io/tashfeenahmed/freellmapi:v0.16.72@sha256:98bfe870c08b266a4494206738f872ea2662b3efd5331a42c8ebf56835e27c1c"
+          docker pull "$IMAGE"
+          docker run -d --name "$CONTAINER" -p "${GW}:3001:3001" --env-file "$ENV_FILE" -v "$DIR/config.json:/run/freellmapi.config.json:ro" -v "$VOLUME:/app/server/data" "$IMAGE"
+          healthy=0
+          for _ in $(seq 1 90); do
+            if curl -fsS --max-time 5 "http://$GW:3001/api/ping" >/dev/null 2>&1; then
+              healthy=1
+              break
+            fi
+            container_status=$(docker inspect --format '{{.State.Status}}' "$CONTAINER" 2>/dev/null || true)
+            if [ "$container_status" = "exited" ] || [ "$container_status" = "dead" ]; then
+              echo "FreeLLMAPI router container exited during startup" >&2
+              docker logs --tail 100 "$CONTAINER" 2>&1 | redact >&2 || true
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$healthy" != "1" ]; then
+            echo "FreeLLMAPI router did not become healthy within 180s" >&2
+            docker logs --tail 100 "$CONTAINER" 2>&1 | redact >&2 || true
+            exit 1
+          fi
+          # N10: строгая схема ответа login {token: nonempty string}; alias-поля
+          # (accessToken/access_token) не принимаются.
+          if ! TOKEN=$(curl -fsS --max-time 10 -X POST "http://$GW:3001/api/auth/login" -H 'Content-Type: application/json' -d "{\"email\":\"ci@freellmapi.local\",\"password\":\"$ADMIN_PASSWORD\"}" | python3 -c '
+          import json, sys
+          payload = json.load(sys.stdin)
+          token = payload.get("token")
+          if not isinstance(token, str) or not token:
+              sys.exit("login response: token must be a non-empty string")
+          print(token)
+          '); then
+            echo "FreeLLMAPI router login failed" >&2
+            docker logs --tail 50 "$CONTAINER" 2>&1 | redact >&2 || true
+            exit 1
+          fi
+          # Сессионный токен логина тоже секрет: маскируем в логах, как и ключ.
+          echo "::add-mask::$TOKEN"
+          # N10: строгая схема api-key {apiKey: ^freellmapi-[0-9a-f]{48}$}; без
+          # alias-полей (settings.apiKey/api_key).
+          if ! UNIFIED=$(curl -fsS --max-time 10 "http://$GW:3001/api/settings/api-key" -H "Authorization: Bearer $TOKEN" | python3 -c '
+          import json, re, sys
+          payload = json.load(sys.stdin)
+          key = payload.get("apiKey")
+          if not isinstance(key, str) or not re.fullmatch(r"freellmapi-[0-9a-f]{48}", key):
+              sys.exit("api-key response: apiKey must match freellmapi-[0-9a-f]{48}")
+          print(key)
+          '); then
+            echo "FreeLLMAPI router unified key request failed" >&2
+            docker logs --tail 50 "$CONTAINER" 2>&1 | redact >&2 || true
+            exit 1
+          fi
+          echo "::add-mask::$UNIFIED"
+          echo "base_url=http://$GW:3001/v1" >> "$GITHUB_OUTPUT"
+          echo "unified_key=$UNIFIED" >> "$GITHUB_OUTPUT"
+
       - name: Run Hermes model chain
         env:
           # P5.1: прогон видит только свой ключ. Слот разрешён в plan
@@ -324,11 +568,12 @@ jobs:
           # хендоффа должен совпадать с языком промпта.
           EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
           # FreeLLMAPI opt-in (issue с маркером `llm: freellmapi` в теле):
-          # без маркера все значения пустые и поведение прежнее. Дефолт —
-          # host.docker.internal: роутер живёт на хосте runner'а, а localhost
-          # внутри контейнера Hermes указывает на сам контейнер.
-          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_BASE_URL || 'http://host.docker.internal:3001/v1') || '' }}
-          FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && secrets.FREELLMAPI_KEY || '' }}
+          # без маркера все значения пустые и поведение прежнее. Роутер
+          # поднимается в этом же job (шаг Start выше), поэтому адрес и ключ
+          # берутся из его outputs; vars.HARNESS_FREELLMAPI_BASE_URL нужен
+          # только когда шаг роутера пропущен из-за внешнего не-loopback URL.
+          HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL) || '' }}
+          FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}
           HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
           LLM_MODE: ${{ inputs.llm || 'default' }}
         run: |
@@ -346,6 +591,13 @@ jobs:
           fi
           echo "key slot: ${HARNESS_KEY_SLOT}/${SLOTS} (issue ${ISSUE})"
           echo "llm: ${LLM_MODE}"
+          # Fail-closed: без адреса роутера freellmapi-путь молча ушёл бы на
+          # localhost внутри контейнера Hermes (это он сам), поэтому пустой
+          # HERMES_BASE_URL при llm=freellmapi — ошибка, а не дефолт.
+          if [ "${LLM_MODE}" = "freellmapi" ] && [ -z "${HERMES_BASE_URL:-}" ]; then
+            echo "::error::llm=freellmapi but HERMES_BASE_URL is empty (router step skipped and HARNESS_FREELLMAPI_BASE_URL is not set)"
+            exit 1
+          fi
           if ! [[ "${HARNESS_SUBAGENT_MAX_PARALLEL}" =~ ^[1-9][0-9]*$ ]]; then
             echo "error: subagent_max_parallel must be a positive integer: '${HARNESS_SUBAGENT_MAX_PARALLEL}'" >&2
             exit 2
@@ -360,6 +612,80 @@ jobs:
             "$ISSUE" \
             "$BASE_SHA" \
             "$VERIFY_JSON"
+
+      - name: Stop FreeLLMAPI router
+        # Убираем за роутером и после успеха, и после падения Start (контейнер
+        # мог успеть создаться); пропускаем только когда шаг вообще не шёл.
+        if: always() && inputs.llm == 'freellmapi' && steps.router.outcome != 'skipped'
+        timeout-minutes: 5
+        run: |
+          set -uo pipefail
+          # N7: те же run-scoped имена, что в Start (run id + attempt).
+          RUN_ID="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          CONTAINER="freellmapi-runner-${RUN_ID}"
+          VOLUME="freellmapi-data-${RUN_ID}"
+          DIR="$RUNNER_TEMP/freellmapi"
+          ENV_FILE="$RUNNER_TEMP/freellmapi.env"
+          redact() {
+            # N4: единый пайплайн Start/Stop. В stderr и артефакт не должны
+            # уходить секреты роутера: значения *_API_KEY(_N), ENCRYPTION_KEY и
+            # admin-пароль (env или файлы роутера), длинные первыми.
+            python3 -c '
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+
+          def read(path):
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as fh:
+                      return fh.read()
+              except OSError:
+                  # $DIR принадлежит uid 1000 и закрыт 700: читаем через sudo.
+                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
+                  return proc.stdout if proc.returncode == 0 else ""
+
+
+          values = set()
+          for name, value in os.environ.items():
+              if not value:
+                  continue
+              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD"):
+                  values.add(value)
+          base, env_file = sys.argv[1], sys.argv[2]
+          try:
+              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
+          except ValueError:
+              config = {}
+          admin = (config.get("admin") or {}).get("password")
+          if admin:
+              values.add(str(admin))
+          for item in config.get("keys") or []:
+              if isinstance(item, dict) and item.get("key"):
+                  values.add(str(item["key"]))
+          for line in read(env_file).splitlines():
+              if line.startswith("ENCRYPTION_KEY="):
+                  values.add(line.split("=", 1)[1])
+          data = sys.stdin.buffer.read()
+          for secret in sorted(values, key=len, reverse=True):
+              data = data.replace(secret.encode(), b"[REDACTED]")
+          sys.stdout.buffer.write(data)
+          ' "$DIR" "$ENV_FILE"
+          }
+          mkdir -p out
+          # N4: артефакт пишется только через redaction-пайплайн.
+          docker logs "$CONTAINER" 2>&1 | redact > out/freellmapi.log || true
+          tail -c 204800 out/freellmapi.log > out/freellmapi.log.tmp || true
+          mv out/freellmapi.log.tmp out/freellmapi.log || true
+          docker rm -f "$CONTAINER" || true
+          docker volume rm -f "$VOLUME" || true
+          # Секреты роутера (config.json с провайдерскими ключами и admin-паролем,
+          # env-файл с ENCRYPTION_KEY) не должны переживать прогон на runner.
+          # $DIR принадлежит uid 1000 и закрыт 700, поэтому удаляем через sudo.
+          sudo rm -rf "$DIR" || true
+          rm -f "$ENV_FILE" || true
 
       - name: Install gitleaks (sha256-pinned)
         if: always()
