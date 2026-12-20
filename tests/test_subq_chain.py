@@ -383,10 +383,11 @@ class CheckModelsWorkflowTest(unittest.TestCase):
         return step["env"]
 
     def test_keys_are_scoped_to_their_route(self) -> None:
-        """SUBQ_API_KEY не должен попадать в env NVIDIA-маршрутов (и наоборот)."""
+        """SUBQ_API_KEY не должен попадать в env NVIDIA-маршрутов."""
         env = self._smoke_env()
         self.assertIn("matrix.route == 'subq-savant-1.4-direct'", env["SUBQ_API_KEY"])
-        self.assertIn("matrix.route != 'subq-savant-1.4-direct'", env["NVIDIA_API_KEY"])
+        # NVIDIA_API_KEY остаётся прежним (как в main): его env не меняем.
+        self.assertEqual(env["NVIDIA_API_KEY"], "${{ secrets.NVIDIA_API_KEY }}")
 
 
 if __name__ == "__main__":

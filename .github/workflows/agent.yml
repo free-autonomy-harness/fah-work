@@ -278,7 +278,8 @@ jobs:
           SLOT_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] }}
           SINGLE_KEY: ${{ secrets.NVIDIA_API_KEY }}
           # Прямой SubQ (решение владельца 2026-12-18): первый маршрут цепочки.
-          # Явное имя секрета: toJSON(secrets) запрещён (дамп всех секретов).
+          # Имя секрета объявлено в fah.config.yml (providers.subq.secret);
+          # явное имя: toJSON(secrets) запрещён (дамп всех секретов).
           SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           HARNESS_KEY_SLOT: ${{ needs.plan.outputs.slot }}
           HARNESS_KEY_SLOTS: ${{ needs.plan.outputs.slots }}
@@ -288,7 +289,7 @@ jobs:
           HERMES_TIMEOUT_SECONDS: "3600"
           # Общий бюджет цепочки выводится из лимита job'а (plan: лимит − 20
           # мин запаса на setup, загрузку артефакта и уборку). Сумма
-          # маршрутов сейчас 330 мин (6 x 55 мин) при лимите 360 мин →
+          # маршрутов сейчас 340 мин (SubQ 10 + 6 x 55 мин) при лимите 360 мин →
           # бюджет 340 мин. Цепочка останавливается МЯГКО на этом бюджете:
           # если дать job'у умереть по timeout-minutes, шаг Upload harness
           # output не выполнится и вся работа пропадёт.

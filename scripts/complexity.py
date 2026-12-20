@@ -40,6 +40,11 @@ MODEL_CAPABILITY_LEVELS: dict[str, int] = {
     "moonshotai/kimi-k3.1-pro": 6,
 }
 
+# Единственный не-NVIDIA маршрут, который поднимается в градированной цепочке:
+# прямой SubQ (решение владельца 2026-12-18). Остальные чужие маршруты не
+# трогаем. Имя совпадает с scripts/model_chain.json.
+SUBQ_ROUTE_NAME = "subq-savant-1.4-direct"
+
 # «Сложные» маркеры (P5.2): попадание любого из них повышает уровень.
 # Паттерны — основы слов, чтобы ловить refactor/refactoring, integration/
 # integrate, migration/migrate, concurrency/concurrent и т.п.
@@ -161,20 +166,27 @@ def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]
     слабым. Порядок маршрутов внутри уровня сохраняется как в исходной
     цепочке (первый маршрут уровня выигрывает).
 
-    Лестница описывает только NVIDIA-модели. Маршруты других провайдеров
-    (напр. прямой SubQ) не градируются и сохраняются префиксом в исходном
-    порядке: градация выбирает модель из лестницы, но не выкидывает из
-    цепочки провайдеров, которых лестница не описывает.
+    Лестница описывает только NVIDIA-модели. Единственный не-NVIDIA маршрут,
+    который участвует в градации, — прямой SubQ (``SUBQ_ROUTE_NAME``): решение
+    владельца 2026-12-18 делает его предпочтительным провайдером. Он идёт
+    ровно на один шаг впереди остальной лестницы — сразу за стартовой моделью
+    уровня, но никогда перед ней и никогда на уровне 6:
+    уровень 1 обязан стартовать со слабейшей модели, а уровень 6 — состоять из
+    одной самой способной. Прочие не-NVIDIA маршруты не поднимаются и в
+    градированную цепочку не попадают: лестница их не описывает.
     """
     if not isinstance(level, int) or isinstance(level, bool) or not MIN_LEVEL <= level <= MAX_LEVEL:
         raise ValueError(f"complexity level must be {MIN_LEVEL}..{MAX_LEVEL}, got {level!r}")
-    prefix: list[dict[str, Any]] = []
+    subq: dict[str, Any] | None = None
     by_level: dict[int, dict[str, Any]] = {}
     for route in chain:
         model = str(route.get("model") or "")
         capability = MODEL_CAPABILITY_LEVELS.get(model)
         if str(route.get("provider") or "") != "nvidia":
-            prefix.append(route)
+            # Только SubQ-маршрут несёт предпочтение владельца; остальные
+            # не-NVIDIA маршруты не градируются и не поднимаются.
+            if str(route.get("name") or "") == SUBQ_ROUTE_NAME and subq is None:
+                subq = route
             continue
         if capability is None:
             raise ValueError(f"route {route.get('name')}: model has no capability level: {model}")
@@ -182,4 +194,9 @@ def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]
     missing = [cap for cap in range(MIN_LEVEL, MAX_LEVEL + 1) if cap not in by_level]
     if missing:
         raise ValueError(f"chain is missing capability levels: {missing}")
-    return prefix + [by_level[cap] for cap in range(level, MAX_LEVEL + 1)]
+    graded = [by_level[cap] for cap in range(level, MAX_LEVEL + 1)]
+    # SubQ на один шаг впереди остальной лестницы. Уровни 1 и 6 не трогаем:
+    # стартовая модель уровня остаётся первой, а на 6 маршрут один.
+    if subq is not None and len(graded) > 1:
+        graded.insert(1, subq)
+    return graded
