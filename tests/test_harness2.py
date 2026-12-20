@@ -330,10 +330,16 @@ class RankingTest(unittest.TestCase):
 
 class ResultsValidationTest(unittest.TestCase):
     def test_exactly_two_results_required(self) -> None:
-        for results in ([], [candidate("A")], [candidate("A"), candidate("B"), candidate("A")]):
+        # The error must be the count check, not the name/duplicate checks.
+        for results in (
+            [],
+            [candidate("A")],
+            [candidate("A"), candidate("B"), candidate("B")],
+        ):
             with self.subTest(count=len(results)):
-                with self.assertRaises(harness2.Harness2Error):
+                with self.assertRaises(harness2.Harness2Error) as raised:
                     harness2.validate_results(results)
+                self.assertIn("exactly 2 candidate results", str(raised.exception))
 
     def test_duplicate_names_fail_closed(self) -> None:
         with self.assertRaises(harness2.Harness2Error):
@@ -356,6 +362,24 @@ class ResultsValidationTest(unittest.TestCase):
             harness2.validate_results(
                 [candidate("A", strategy="same"), candidate("B", strategy="same")]
             )
+
+    def test_whitespace_variants_are_the_same_model_or_strategy(self) -> None:
+        # candidate_report strips meta values before comparing, so accepting
+        # "model-a " / "model-a" here would make the written run dir exit 2.
+        for field in ("model", "strategy"):
+            for left, right in (
+                (f"{field}-x ", f"{field}-x"),
+                (f"\t{field}-x\n", f"{field}-x"),
+                (f"{field}-x", f" {field}-x "),
+            ):
+                with self.subTest(field=field, left=left, right=right):
+                    with self.assertRaises(harness2.Harness2Error):
+                        harness2.validate_results(
+                            [
+                                candidate("A", **{field: left}),
+                                candidate("B", **{field: right}),
+                            ]
+                        )
 
     def test_bad_verify_and_attempts_fail_closed(self) -> None:
         for kwargs in ({"verdict": "maybe"}, {"attempts": -1}, {"attempts": True}):
@@ -470,6 +494,27 @@ class DecideTest(unittest.TestCase):
                 harness2.AssemblerResult(text="DECISION: A", model="model-a"),
             )
 
+    def test_assembler_model_collision_after_strip(self) -> None:
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.decide(
+                two_candidates(),
+                harness2.AssemblerResult(text="DECISION: A", model=" model-a\t"),
+            )
+
+    def test_assembler_text_and_patch_types_fail_closed(self) -> None:
+        # Wrong types must be Harness2Error, not AttributeError.
+        for kwargs in (
+            {"text": None},
+            {"text": 5},
+            {"patch": "not-bytes"},
+            {"patch": None},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(harness2.Harness2Error):
+                    harness2.decide(
+                        two_candidates(), harness2.AssemblerResult(**kwargs)
+                    )
+
     def test_select_final_patch(self) -> None:
         results = two_candidates()
         decision = harness2.decide(results)
@@ -516,6 +561,34 @@ class RunDirTest(unittest.TestCase):
             )
             meta_asm = json.loads((run_dir / "assembler" / "meta.json").read_text())
             self.assertEqual(meta_asm, {"model": "model-assembler", "strategy": "assemble"})
+
+    def test_meta_fields_are_written_stripped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "harness2"
+            results = [
+                candidate("A", model=" model-a ", strategy=" strategy-a\t"),
+                candidate("B", model="model-b\n", strategy="\tstrategy-b "),
+            ]
+            harness2.write_run_dir(
+                run_dir,
+                results,
+                harness2.AssemblerResult(
+                    text="DECISION: A",
+                    model=" model-assembler ",
+                    strategy=" assemble\n",
+                ),
+            )
+            meta_a = json.loads((run_dir / "A" / "meta.json").read_text())
+            self.assertEqual(meta_a["model"], "model-a")
+            self.assertEqual(meta_a["strategy"], "strategy-a")
+            meta_b = json.loads((run_dir / "B" / "meta.json").read_text())
+            self.assertEqual(meta_b["model"], "model-b")
+            self.assertEqual(meta_b["strategy"], "strategy-b")
+            meta_asm = json.loads((run_dir / "assembler" / "meta.json").read_text())
+            self.assertEqual(
+                meta_asm, {"model": "model-assembler", "strategy": "assemble"}
+            )
+            self.assertEqual(report_view(run_dir), ("A", "A"))
 
     def test_ab_decision_writes_no_assembler_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

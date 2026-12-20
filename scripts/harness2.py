@@ -320,9 +320,12 @@ def validate_results(results: Sequence[CandidateResult]) -> list[CandidateResult
             )
         if not isinstance(result.patch, (bytes, bytearray)) or not result.patch.strip():
             raise Harness2Error(f"candidate {result.name}: empty patch")
-    if ordered[0].model == ordered[1].model:
+    # Compare normalized values: candidate_report reads meta.json through
+    # _non_empty_str (strip), so "model-a " / "model-a" would pass here and
+    # then make the report reject the written run dir with exit 2.
+    if ordered[0].model.strip() == ordered[1].model.strip():
         raise Harness2Error("candidates must use different models")
-    if ordered[0].strategy == ordered[1].strategy:
+    if ordered[0].strategy.strip() == ordered[1].strategy.strip():
         raise Harness2Error("candidates must use different strategies")
     return ordered
 
@@ -420,12 +423,18 @@ def decide(
     fallback = ranking[0]["name"]
     notes: list[str] = []
     if assembler is not None:
+        if not isinstance(assembler.text, str):
+            raise Harness2Error("assembler text must be a string")
+        if not isinstance(assembler.patch, (bytes, bytearray)):
+            raise Harness2Error("assembler patch must be bytes")
         if assembler.model is not None:
             if not isinstance(assembler.model, str) or not assembler.model.strip():
                 raise Harness2Error(
                     "assembler model must be a non-empty string when present"
                 )
-            if assembler.model.strip() in {result.model for result in ordered}:
+            if assembler.model.strip() in {
+                result.model.strip() for result in ordered
+            }:
                 raise Harness2Error(
                     "assembler model must differ from both candidate models"
                 )
@@ -526,8 +535,8 @@ def write_run_dir(
             candidate_dir.mkdir()
             (candidate_dir / PATCH_FILE).write_bytes(bytes(result.patch))
             meta = {
-                "model": redact(result.model),
-                "strategy": redact(result.strategy),
+                "model": redact(result.model.strip()),
+                "strategy": redact(result.strategy.strip()),
                 "verify": {
                     "verdict": result.verify_verdict,
                     "attempts": result.attempts,
@@ -542,7 +551,7 @@ def write_run_dir(
             assembler_dir = staging / ASSEMBLER_DIR
             assembler_dir.mkdir()
             if assembler.model:
-                meta = {"model": redact(assembler.model)}
+                meta = {"model": redact(assembler.model.strip())}
                 if assembler.strategy is not None:
                     meta["strategy"] = redact(assembler.strategy.strip())
                 (assembler_dir / META_FILE).write_text(
