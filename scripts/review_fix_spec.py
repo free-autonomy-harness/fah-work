@@ -47,6 +47,12 @@ MAX_SPEC_BYTES = 65536
 MAX_TEXT_CHARS = 8000
 MAX_TOTAL_TEXT_CHARS = 32000
 MAX_INSTRUCTION_CHARS = 4000
+MAX_DETAILS_URL_CHARS = 2048
+
+# Ровно две допустимые формы details URL в flat-спеке: канон merger'а
+# (fah-manage-settings#138 пишет ``details_url``) и legacy dispatch-поле
+# ``review_details_url``. Других алиасов нет.
+DETAILS_URL_FIELDS = ("details_url", "review_details_url")
 
 # Без "$": он матчит позицию перед завершающим \n, поэтому "a"*40 + "\n"
 # прошёл бы fullmatch. Все шаблоны ниже используются только с fullmatch.
@@ -253,6 +259,63 @@ def _validate_text(
         "(value not echoed)",
     )
     return text
+
+
+def _validate_details_url(value: object, field: str) -> str:
+    """http(s) URL прогона ревью: строка, лимит, без control-символов и секретов."""
+    _require(
+        isinstance(value, str),
+        f"{field} must be a string (got {_describe(value)})",
+    )
+    assert isinstance(value, str)
+    url = value.strip()
+    _require(bool(url), f"{field} must be a non-empty http(s) URL")
+    _require(
+        len(url) <= MAX_DETAILS_URL_CHARS,
+        f"{field} is too long ({len(url)} chars > {MAX_DETAILS_URL_CHARS})",
+    )
+    _require(
+        not CONTROL_RE.search(url),
+        f"{field} contains control characters",
+    )
+    _require(
+        bool(URL_RE.fullmatch(url)),
+        f"{field} must be an http(s) URL",
+    )
+    forbidden = find_forbidden_forms(url)
+    _require(
+        not forbidden,
+        f"{field} contains a forbidden secret form: {', '.join(forbidden)} "
+        "(value not echoed)",
+    )
+    return url
+
+
+def _resolve_details_url(spec: dict[str, Any]) -> str | None:
+    """Единственное details URL из двух допустимых flat-форм.
+
+    ``details_url`` -- канон merger'а, ``review_details_url`` -- обратная
+    совместимость dispatch-пути. Обе формы сразу (с непустыми значениями) --
+    конфликт: fail-closed, никакого молчаливого выбора. ``None``/пустая
+    строка означают отсутствие: merger всегда пишет ключ, даже пустой.
+    """
+    present: list[tuple[str, object]] = []
+    for field in DETAILS_URL_FIELDS:
+        value = spec.get(field)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        present.append((field, value))
+    _require(
+        len(present) <= 1,
+        "details_url and review_details_url are both set: "
+        "exactly one form is allowed",
+    )
+    if not present:
+        return None
+    field, value = present[0]
+    return _validate_details_url(value, field)
 
 
 def extract_spec(payload: object) -> dict[str, Any]:
@@ -466,24 +529,9 @@ def validate_spec(
         )
         normalized["review_run_id"] = review_run_id
 
-    details_url = spec.get("review_details_url")
+    details_url = _resolve_details_url(spec)
     if details_url is not None:
-        _require(
-            isinstance(details_url, str),
-            f"review_details_url must be a string (got {_describe(details_url)})",
-        )
-        details_url = details_url.strip()
-        if details_url:
-            _require(
-                bool(URL_RE.fullmatch(details_url)),
-                "review_details_url must be an http(s) URL",
-            )
-            _require(
-                not find_forbidden_forms(details_url),
-                "review_details_url contains a forbidden secret form "
-                "(value not echoed)",
-            )
-            normalized["review_details_url"] = details_url
+        normalized["details_url"] = details_url
 
     signal_ordinal = spec.get("signal_ordinal")
     if signal_ordinal is not None:
@@ -542,6 +590,11 @@ def build_task_context(
         "head_ref": normalized["head_ref"],
         "head_sha": head_sha,
         **({"base_sha": base} if base is not None else {}),
+        **(
+            {"details_url": normalized["details_url"]}
+            if "details_url" in normalized
+            else {}
+        ),
         "same_sha_forbidden": True,
         "phases": [
             {
