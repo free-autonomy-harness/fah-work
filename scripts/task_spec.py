@@ -52,6 +52,8 @@ CLI::
       [--expected-owner free-autonomy-harness]
   task_spec.py context --spec out/task-spec.json --out-dir out
   task_spec.py new-head --old SHA --new SHA
+  task_spec.py push-ref --head-ref BR --checkout-ref BR \\
+      --pr-json pr.json --repo-json repo.json
   task_spec.py artifact-locator --locator '{"run_id": 1, "name": "x"}'
 """
 from __future__ import annotations
@@ -76,6 +78,9 @@ MAX_ATTEMPTS = 10
 KINDS = ("issue", "pr-fix", "meta-review")
 SPEC_KIND = "review-fix-spec"
 COMPAT_KINDS = (SPEC_KIND, "review-fix")
+
+# Ветки, в которые push запрещён всегда, даже если спека просит иное.
+PROTECTED_BRANCHES = frozenset({"main", "master"})
 
 TOP_LEVEL_FIELDS = frozenset(
     {
@@ -222,6 +227,16 @@ def _safe_name(name: object) -> str:
     if find_forbidden_forms(text):
         return "<redacted key>"
     return text
+
+
+def _safe_ref(value: object) -> str:
+    """Ref для сообщения об ошибке: имя ветки может оказаться секрет-строкой."""
+    text = str(value or "")
+    if not text:
+        return "<empty>"
+    if find_forbidden_forms(text):
+        return "<redacted ref>"
+    return text[:200]
 
 
 def _check_unknown(mapping: dict[str, Any], allowed: frozenset[str], where: str) -> None:
@@ -642,6 +657,49 @@ def assert_new_head(old: object, new: object) -> str:
     return new_sha
 
 
+def assert_push_ref(
+    head_ref: object,
+    *,
+    pr_head_ref: object,
+    checkout_ref: object,
+    default_branch: object,
+) -> str:
+    """Push разрешён только в живую head-ветку PR, не в protected/default.
+
+    ``head_ref`` -- ветка из task-spec, ``pr_head_ref`` -- ``head.ref`` из
+    ``GET /pulls/<pr>``, ``checkout_ref`` -- ветка текущего checkout'а target,
+    ``default_branch`` -- ``default_branch`` репозитория. Любое расхождение
+    или защищённое имя -- отказ: спека не может переопределить allowlist.
+    """
+    head = _ref(head_ref, "head_ref")
+    pr_head = _ref(pr_head_ref, "PR head ref")
+    default = _ref(default_branch, "repository default branch")
+    checkout = str(checkout_ref or "").strip()
+    # refs/heads/<name> -- та же ветка; protected-сравнение по короткому имени.
+    short = head[len("refs/heads/"):] if head.startswith("refs/heads/") else head
+    _require(
+        short.casefold() not in PROTECTED_BRANCHES,
+        f"head_ref {_safe_ref(short)} is a protected branch (main/master): "
+        "push is not allowed",
+    )
+    _require(
+        head != default,
+        f"head_ref {_safe_ref(head)} is the repository default branch "
+        f"({_safe_ref(default)}): push is not allowed",
+    )
+    _require(
+        head == pr_head,
+        f"head_ref {_safe_ref(head)} does not match the live PR head ref "
+        f"{_safe_ref(pr_head)}: refusing to push to a foreign branch",
+    )
+    _require(
+        checkout == head,
+        f"head_ref {_safe_ref(head)} does not match the checked-out ref "
+        f"{_safe_ref(checkout)}: refusing to push a branch that was not checked out",
+    )
+    return head
+
+
 def build_context(spec: dict[str, Any]) -> dict[str, Any]:
     """Детерминированный task-контекст: короткая task-карточка + prompt."""
     kind = spec["kind"]
@@ -824,6 +882,33 @@ def _cmd_new_head(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_json_object(path: Path, what: str) -> dict[str, Any]:
+    """Прочитать JSON-объект без эха содержимого (API-payload)."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise TaskSpecError(f"cannot read {what}: {type(exc).__name__}") from None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise TaskSpecError(f"{what} is not valid JSON ({type(exc).__name__})") from None
+    _require(isinstance(payload, dict), f"{what} must be a JSON object")
+    return payload
+
+
+def _cmd_push_ref(args: argparse.Namespace) -> int:
+    pr = _load_json_object(args.pr_json, "PR payload")
+    repo = _load_json_object(args.repo_json, "repository payload")
+    head = pr.get("head")
+    pr_head_ref = head.get("ref") if isinstance(head, dict) else None
+    ref = assert_push_ref(
+        args.head_ref,
+        pr_head_ref=pr_head_ref,
+        checkout_ref=args.checkout_ref,
+        default_branch=repo.get("default_branch"),
+    )
+    print(f"push ref verified: {_safe_ref(ref)}")
+    return 0
+
+
 def _cmd_artifact_locator(args: argparse.Namespace) -> int:
     run_id, name = parse_artifact_locator(args.locator)
     print(f"artifact_run_id={run_id}")
@@ -850,6 +935,15 @@ def main(argv: list[str] | None = None) -> int:
     new_head.add_argument("--old", required=True)
     new_head.add_argument("--new", required=True)
     new_head.set_defaults(func=_cmd_new_head)
+
+    push_ref = sub.add_parser(
+        "push-ref", help="push только в живую head-ветку PR, не в protected/default"
+    )
+    push_ref.add_argument("--head-ref", required=True)
+    push_ref.add_argument("--checkout-ref", required=True)
+    push_ref.add_argument("--pr-json", required=True, type=Path)
+    push_ref.add_argument("--repo-json", required=True, type=Path)
+    push_ref.set_defaults(func=_cmd_push_ref)
 
     artifact = sub.add_parser("artifact-locator", help="разобрать spec_artifact")
     artifact.add_argument("--locator", required=True)

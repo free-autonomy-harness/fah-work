@@ -449,6 +449,60 @@ class NewHeadTest(unittest.TestCase):
                     task_spec.assert_new_head(HEAD_SHA, bad)
 
 
+class PushRefTest(unittest.TestCase):
+    """Push только в живую head-ветку PR: main/default/чужая ветка -- отказ."""
+
+    @staticmethod
+    def push(head_ref: object, **overrides: object) -> str:
+        values = {
+            "pr_head_ref": "fix/retry",
+            "checkout_ref": "fix/retry",
+            "default_branch": "main",
+        }
+        values.update(overrides)
+        return task_spec.assert_push_ref(head_ref, **values)
+
+    def assert_push_rejected(self, contains: str = "", **overrides: object) -> str:
+        head_ref = overrides.pop("head_ref", "fix/retry")
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            self.push(head_ref, **overrides)
+        message = str(ctx.exception)
+        if contains:
+            self.assertIn(contains, message)
+        return message
+
+    def test_accepts_pr_head_branch(self) -> None:
+        self.assertEqual(self.push("fix/retry"), "fix/retry")
+
+    def test_rejects_protected_branches(self) -> None:
+        for bad in ("main", "master", "refs/heads/main", "MAIN"):
+            with self.subTest(bad=bad):
+                self.assert_push_rejected(
+                    "protected", head_ref=bad, pr_head_ref=bad, checkout_ref=bad
+                )
+
+    def test_rejects_default_branch(self) -> None:
+        self.assert_push_rejected(
+            "default branch",
+            head_ref="trunk",
+            pr_head_ref="trunk",
+            checkout_ref="trunk",
+            default_branch="trunk",
+        )
+
+    def test_rejects_live_pr_mismatch(self) -> None:
+        self.assert_push_rejected("live PR head ref", pr_head_ref="fix/other")
+
+    def test_rejects_checkout_mismatch(self) -> None:
+        self.assert_push_rejected("checked-out ref", checkout_ref="fix/other")
+
+    def test_rejects_detached_checkout(self) -> None:
+        self.assert_push_rejected("checked-out ref", checkout_ref="HEAD")
+
+    def test_rejects_missing_pr_head_ref(self) -> None:
+        self.assert_push_rejected(pr_head_ref=None)
+
+
 class DeterminismTest(unittest.TestCase):
     def test_normalize_is_deterministic_and_does_not_mutate(self) -> None:
         payload = pr_payload(
@@ -593,6 +647,31 @@ class CliTest(unittest.TestCase):
         self.assertIn("artifact_run_id=9", stdout)
         self.assertIn("artifact_name=ctx", stdout)
 
+    def test_push_ref_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pr.json").write_text(
+                json.dumps({"head": {"ref": "fix/retry"}}), encoding="utf-8"
+            )
+            (root / "repo.json").write_text(
+                json.dumps({"default_branch": "main"}), encoding="utf-8"
+            )
+            common = [
+                "push-ref",
+                "--checkout-ref",
+                "fix/retry",
+                "--pr-json",
+                str(root / "pr.json"),
+                "--repo-json",
+                str(root / "repo.json"),
+            ]
+            rc, stdout, _ = self.run_cli(common + ["--head-ref", "fix/retry"])
+            self.assertEqual(rc, 0)
+            self.assertIn("push ref verified", stdout)
+            rc, _, stderr = self.run_cli(common + ["--head-ref", "main"])
+            self.assertEqual(rc, 2)
+            self.assertIn("protected", stderr)
+
 
 class WorkflowContractTest(unittest.TestCase):
     """Инварианты reusable workflow, которые легко потерять в одном YAML."""
@@ -674,6 +753,32 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("chain_noissue.outcome == 'success'", condition)
         # Явно, а не только неявным success(): непросканированный патч не пушится.
         self.assertIn("steps.gitleaks.outcome == 'success'", condition)
+
+    def test_push_verifies_pr_head_ref_before_pushing(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        names = [s.get("name", "") for s in steps]
+        verify_index = names.index("Verify push target ref")
+        push_index = names.index("Push new head (PR kinds)")
+        self.assertLess(verify_index, push_index)
+        verify = steps[verify_index]
+        self.assertEqual(verify.get("id"), "push_ref")
+        run = verify["run"]
+        # Живой head ref PR и текущая checkout-ветка сверяются до push.
+        self.assertIn("pulls/${PR}", run)
+        self.assertIn("rev-parse --abbrev-ref HEAD", run)
+        self.assertIn("task_spec.py push-ref", run)
+        self.assertIn("pr-json", run)
+        self.assertIn("repo-json", run)
+        # TASK_TOKEN только через env, не интерполяцией в run и не в логах.
+        self.assertIn("TASK_TOKEN", verify["env"])
+        self.assertNotIn("${{ secrets.", run)
+        self.assertNotIn('echo "${TASK_TOKEN', run)
+        self.assertNotIn("echo $TASK_TOKEN", run)
+        # Push явно зависит от проверки и не force.
+        push = steps[push_index]
+        self.assertIn("steps.push_ref.outcome == 'success'", push["if"])
+        self.assertNotIn("--force", push["run"])
+        self.assertEqual(self.text.count("git -C target push"), 1)
 
     def test_concurrency_is_run_scoped_and_never_cancels(self) -> None:
         concurrency = self.doc["concurrency"]

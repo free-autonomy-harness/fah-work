@@ -368,15 +368,57 @@ jobs:
             --out-dir out \
             --workspace workspace
 
+      # Allowlist push-цели: HEAD_REF из спеки -- недоверенный ввод. Сверяем
+      # его с живой head-веткой PR (GET pulls/<pr> -> head.ref), с текущей
+      # checkout-веткой и запрещаем main/master/default даже по просьбе спеки.
+      - name: Verify push target ref
+        id: push_ref
+        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write' && steps.chain_noissue.outcome == 'success' && steps.gitleaks.outcome == 'success'
+        env:
+          TASK_TOKEN: ${{ secrets.TASK_TOKEN }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          PR: ${{ steps.validate.outputs.pr }}
+          HEAD_REF: ${{ steps.validate.outputs.head_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TASK_TOKEN:-}" ]; then
+            echo "::error::push-ref verification requires the TASK_TOKEN secret" >&2
+            exit 1
+          fi
+          api_base="https://api.github.com/repos/${REPO}"
+          pr_json="${RUNNER_TEMP}/pr-${PR}.json"
+          repo_json="${RUNNER_TEMP}/repo.json"
+          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api_base}/pulls/${PR}" -o "$pr_json"; then
+            echo "::error::cannot read PR #${PR} in ${REPO} with TASK_TOKEN (pull_requests: read is required to verify the push ref)" >&2
+            exit 1
+          fi
+          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api_base}" -o "$repo_json"; then
+            echo "::error::cannot read repository ${REPO} with TASK_TOKEN" >&2
+            exit 1
+          fi
+          checkout_ref="$(git -C target rev-parse --abbrev-ref HEAD)" || {
+            echo "::error::cannot resolve the checked-out ref in target" >&2
+            exit 1
+          }
+          python3 work/scripts/task_spec.py push-ref \
+            --head-ref "$HEAD_REF" \
+            --checkout-ref "$checkout_ref" \
+            --pr-json "$pr_json" \
+            --repo-json "$repo_json"
+
       # Push нового head -- обязанность шаблона для PR-контура. Шаг честно
       # заперт: он возможен только после issue-less прогона цепочки (сейчас
-      # блокер выше) и требует contents:write. Тот же SHA не пушится:
-      # assert_new_head.
+      # блокер выше), чистого gitleaks и успешной проверки push-цели, и
+      # требует contents:write. Тот же SHA не пушится: assert_new_head.
       - name: Push new head (PR kinds)
         # Без always(): push не должен выполняться, если gitleaks нашёл секрет
-        # в патче или предыдущий шаг упал. Условие на gitleaks явное, а не
-        # только неявное success(): непросканированный патч не пушится.
-        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write' && steps.chain_noissue.outcome == 'success' && steps.gitleaks.outcome == 'success'
+        # в патче или предыдущий шаг упал. Условия на gitleaks/push_ref явные,
+        # а не только неявное success().
+        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write' && steps.chain_noissue.outcome == 'success' && steps.gitleaks.outcome == 'success' && steps.push_ref.outcome == 'success'
         env:
           TASK_TOKEN: ${{ secrets.TASK_TOKEN }}
           REPO: ${{ steps.validate.outputs.repo }}
