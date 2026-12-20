@@ -381,6 +381,8 @@ SYSTEM_PROMPT = """\
   "unknown";
 - target — ровно значение target из FACTS;
 - source_run — ровно "run-<id>" из FACTS; source_issue — номер issue из FACTS;
+- provenance — объект {"run": "run-<id>"} строго из FACTS; issue добавляй только
+  если он есть в FACTS (тогда provenance.issue = source_issue);
 - created_at — ISO-8601 с таймзоной (например 2026-12-08T12:00:00+00:00);
 - ttl_days — целое > 0 (обычно 180);
 - outcomes — {"successes": 1, "failures": 0};
@@ -393,6 +395,7 @@ SYSTEM_PROMPT = """\
 {"id": "...", "target": "...", "task_type": "...", "language": "...",
  "symptom": "...", "cause": "...", "action": "...", "verify_evidence": "...",
  "evidence_contrast": "...", "source_run": "run-...", "source_issue": 0,
+ "provenance": {"run": "run-..."},
  "created_at": "...", "ttl_days": 180, "outcomes": {"successes": 1, "failures": 0}}
 """
 
@@ -408,6 +411,7 @@ LESSON_FIELDS = (
     "evidence_contrast",
     "source_run",
     "source_issue",
+    "provenance",
     "created_at",
     "ttl_days",
     "outcomes",
@@ -517,8 +521,35 @@ def parse_lessons(raw: str) -> list[dict[str, Any]]:
 
 
 # ------------------------------------------------------------------ validation
+def _run_ref(value: Any) -> str:
+    """Нормализованная ссылка на прогон: `run-123` и `123` равны (T123).
+
+    Та же нормализация, что в схеме structured_memory (fah-work#67):
+    провенанс и source_run сравниваются в одном виде, а не по префиксу.
+    """
+    text = str(value or "").strip()
+    return text[4:] if text.startswith("run-") else text
+
+
+def provenance_from_facts(facts: dict[str, Any]) -> dict[str, Any] | None:
+    """T123: структурный провенанс урока из FACTS: {"run", "issue"?}.
+
+    run нормализуется к виду "run-<id>" (`run-123` ≡ `123`), issue
+    добавляется только когда он реально есть в FACTS. Нет run-данных →
+    None: поле не проставляется, извлечение не падает и ничего не выдумывает.
+    """
+    run = _run_ref(facts.get("run_id"))
+    if not run:
+        return None
+    provenance: dict[str, Any] = {"run": f"run-{run}"}
+    issue = facts.get("issue")
+    if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
+        provenance["issue"] = issue
+    return provenance
+
+
 def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
-    """Привести числовые строки к int (source_issue/ttl_days/outcomes).
+    """Привести числовые строки к int (source_issue/ttl_days/outcomes/provenance).
 
     Значение не меняется — меняется только тип. Всё, что не приводится к int,
     остаётся как есть и будет отклонено валидатором (fail-closed).
@@ -536,6 +567,14 @@ def _coerce_ints(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(value, str) and value.strip().isdigit():
                 fixed[field] = int(value.strip())
         lesson["outcomes"] = fixed
+    provenance = lesson.get("provenance")
+    if isinstance(provenance, dict):
+        fixed_prov = dict(provenance)
+        for field in ("issue", "pr"):
+            value = fixed_prov.get(field)
+            if isinstance(value, str) and value.strip().isdigit():
+                fixed_prov[field] = int(value.strip())
+        lesson["provenance"] = fixed_prov
     return lesson
 
 
@@ -597,7 +636,7 @@ def validate_lesson(
         validator.parse_created_at(lesson.get("created_at"))
     except (ValueError, TypeError, OverflowError) as exc:
         return None, f"created_at must be timezone-aware ISO-8601: {exc}"
-    if run_id and str(run_id) not in str(lesson.get("source_run") or ""):
+    if run_id and _run_ref(lesson.get("source_run")) != _run_ref(run_id):
         return None, f"source_run must reference run {run_id}"
     if issue is not None and lesson.get("source_issue") is not None:
         try:
@@ -726,17 +765,32 @@ def extract_lesson(
 
         issue = facts.get("issue") if isinstance(facts.get("issue"), int) else None
         target = str(facts.get("target") or "") or None
+        provenance = provenance_from_facts(facts)
+        # Схема до fah-work#67 не знает provenance: такое поле из ответа
+        # модели снимаем перед валидацией (иначе каждый урок уйдёт в карантин)
+        # и проставляем провенанс детерминированно после неё.
+        schema_has_provenance = "provenance" in getattr(memory, "ALLOWED", set())
         valid: list[dict[str, Any]] = []
         quarantined: list[str] = []
         for raw in raw_lessons:
+            candidate = raw
+            if not schema_has_provenance and isinstance(raw, dict):
+                candidate = {k: v for k, v in raw.items() if k != "provenance"}
             lesson, error = validate_lesson(
-                raw, run_id=run_id, issue=issue, target=target, memory=memory
+                candidate, run_id=run_id, issue=issue, target=target, memory=memory
             )
             if lesson is None:
                 quarantined.append(
                     quarantine_lesson(raw, error or "invalid lesson", quarantine_dir)
                 )
                 continue
+            if provenance is not None:
+                # T123: провенанс черновика берётся из FACTS детерминированно
+                # (run/issue сверены с source_* выше), а не из ответа модели;
+                # уже валидированный pr сохраняется, если модель его дала.
+                stamped = dict(lesson.get("provenance") or {})
+                stamped.update(provenance)
+                lesson["provenance"] = stamped
             valid.append(lesson)
 
         if not valid:

@@ -266,6 +266,110 @@ class SchemaValidationTest(unittest.TestCase):
         self.assertIn("target", error or "")
 
 
+class ProvenanceStampTest(unittest.TestCase):
+    """T123: провенанс урока проставляется из FACTS (fah-work#67, fah-shell#45)."""
+
+    def _extract(self, root: Path, artifact: Path, **kwargs):
+        stub = NIMStub(json.dumps({"lessons": [valid_lesson()]}))
+        original = extractor.post_json
+        extractor.post_json = stub
+        try:
+            return extractor.extract_lesson(
+                artifact_dir=artifact,
+                out_path=root / "draft.json",
+                quarantine_dir=root / "quarantine",
+                api_key="test-key",
+                **kwargs,
+            )
+        finally:
+            extractor.post_json = original
+
+    def test_provenance_from_facts_has_run_and_issue(self) -> None:
+        self.assertEqual(
+            extractor.provenance_from_facts({"run_id": RUN_ID, "issue": ISSUE}),
+            {"run": f"run-{RUN_ID}", "issue": ISSUE},
+        )
+
+    def test_run_reference_is_normalized(self) -> None:
+        prefixed = extractor.provenance_from_facts(
+            {"run_id": f"run-{RUN_ID}", "issue": ISSUE}
+        )
+        plain = extractor.provenance_from_facts({"run_id": RUN_ID, "issue": ISSUE})
+        self.assertEqual(prefixed, plain)
+        self.assertEqual(plain["run"], f"run-{RUN_ID}")
+        self.assertEqual(
+            extractor._run_ref(f"run-{RUN_ID}"), extractor._run_ref(RUN_ID)
+        )
+
+    def test_no_facts_data_means_no_provenance(self) -> None:
+        for facts in ({}, {"run_id": None, "issue": ISSUE}, {"run_id": "  "}):
+            with self.subTest(facts=facts):
+                self.assertIsNone(extractor.provenance_from_facts(facts))
+
+    def test_issue_omitted_when_not_in_facts(self) -> None:
+        self.assertEqual(
+            extractor.provenance_from_facts({"run_id": RUN_ID}),
+            {"run": f"run-{RUN_ID}"},
+        )
+        for issue in (True, "13", 0, -1):
+            with self.subTest(issue=issue):
+                self.assertNotIn(
+                    "issue",
+                    extractor.provenance_from_facts(
+                        {"run_id": RUN_ID, "issue": issue}
+                    ),
+                )
+
+    def test_draft_lesson_gets_provenance_from_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(root, artifact, run_id=RUN_ID)
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        lesson = data["lessons"][0]
+        self.assertEqual(lesson["source_run"], f"run-{RUN_ID}")
+        self.assertEqual(
+            lesson["provenance"], {"run": f"run-{RUN_ID}", "issue": ISSUE}
+        )
+
+    def test_draft_without_run_facts_has_no_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(root, artifact)  # без run_id: run-данных в FACTS нет
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertNotIn("provenance", data["lessons"][0])
+
+    def test_provenance_numeric_strings_are_coerced(self) -> None:
+        coerced = extractor._coerce_ints(
+            valid_lesson(provenance={"run": f"run-{RUN_ID}", "issue": str(ISSUE)})
+        )
+        self.assertEqual(coerced["provenance"]["issue"], ISSUE)
+
+    def test_validator_rejects_bad_provenance(self) -> None:
+        cases = {
+            "unknown key": {"run": f"run-{RUN_ID}", "unknown": 1},
+            "missing run": {"issue": ISSUE},
+            "empty run": {"run": ""},
+            "non-int issue": {"run": f"run-{RUN_ID}", "issue": "тринадцать"},
+            "zero issue": {"run": f"run-{RUN_ID}", "issue": 0},
+            "bool pr": {"run": f"run-{RUN_ID}", "pr": True},
+            "run mismatch": {"run": "run-999"},
+            "issue mismatch": {"run": f"run-{RUN_ID}", "issue": ISSUE + 1},
+            "not an object": "run-1",
+        }
+        for name, provenance in cases.items():
+            with self.subTest(case=name):
+                lesson, error = extractor.validate_lesson(
+                    valid_lesson(provenance=provenance),
+                    run_id=RUN_ID,
+                    issue=ISSUE,
+                    target=TARGET,
+                )
+                self.assertIsNone(lesson)
+                self.assertTrue(error)
+
+
 class SecretsAndUrlsTest(unittest.TestCase):
     def test_url_in_lesson_text_is_rejected(self) -> None:
         for field in ("symptom", "cause", "action", "verify_evidence", "evidence_contrast"):
