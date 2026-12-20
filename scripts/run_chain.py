@@ -57,6 +57,15 @@ PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
 HEARTBEAT_SECONDS = 60
+# Сколько ждать pump-потоки stdout/stderr после выхода процесса. Потомок
+# (daemon/внук контейнера) может держать пайпы открытыми, и join() без
+# таймаута висит вечно (разбор зависшего run 50506992702).
+READER_JOIN_TIMEOUT_SECONDS = 30
+# `docker rm -f` зависшего контейнера: не отвечающий daemon не должен
+# блокировать heartbeat или переход к следующему маршруту навсегда.
+CONTAINER_REMOVE_TIMEOUT_SECONDS = 60
+# Host-side git/rsync по большому workspace: тот же принцип, что и у docker.
+HOST_CMD_TIMEOUT_SECONDS = 600
 # Маршрут, который дольше этого времени не подаёт признаков прогресса,
 # считается зависшим: контейнер убивается, цепочка идёт к следующему
 # маршруту. Без этого один «молчащий» маршрут съедал почти час (в прогоне #13:
@@ -395,14 +404,29 @@ def activity_snapshot(
 
 
 def kill_container(container_name: str) -> bool:
-    """Снять контейнер маршрута. True — контейнер существовал и снят."""
+    """Снять контейнер маршрута. True — контейнер существовал и снят.
+
+    Ограничен по времени: не отвечающий docker daemon не должен вечно
+    держать heartbeat-поток или timeout-путь маршрута.
+    """
     if not container_name:
         return False
-    proc = subprocess.run(
-        ["docker", "rm", "-f", container_name],
-        text=True,
-        capture_output=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            text=True,
+            capture_output=True,
+            timeout=CONTAINER_REMOVE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        log(
+            f"docker rm -f {container_name}: no answer in "
+            f"{CONTAINER_REMOVE_TIMEOUT_SECONDS}s; continuing without it"
+        )
+        return False
+    except OSError as exc:
+        log(f"docker rm -f {container_name}: {exc}; continuing without it")
+        return False
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
 
@@ -420,6 +444,43 @@ def signal_hint(returncode: int | None) -> str:
     except ValueError:
         return ""
     return f"terminated by {name} (exit {returncode}); "
+
+
+def _join_readers(readers: list[threading.Thread], timeout: float) -> list[str]:
+    """Ограниченный join pump-потоков; возвращает имена застрявших."""
+    for reader in readers:
+        reader.join(timeout=timeout)
+    return [reader.name for reader in readers if reader.is_alive()]
+
+
+def _close_quietly(*streams: Any) -> None:
+    for stream in streams:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _abandon_readers(proc: subprocess.Popen[str], stalled: list[str]) -> None:
+    """Не ждать пайпы вечно: залогировать и закрыть их best-effort.
+
+    Пока потомок держит write-end открытым, EOF не наступит и pump-поток
+    останется в read(). close() буферизованного пайпа ждёт лок, который этот
+    поток держит, поэтому закрытие уходит в отдельный daemon-поток: даже если
+    оно зависнет, run_streaming уже не ждёт. Сами pump-потоки тоже daemon и
+    умрут вместе с процессом.
+    """
+    log(
+        f"run_streaming: reader(s) {', '.join(stalled)} still alive "
+        f"{READER_JOIN_TIMEOUT_SECONDS}s after process exit; "
+        "a child process keeps stdout/stderr open — closing pipes and continuing"
+    )
+    threading.Thread(
+        target=_close_quietly,
+        args=(proc.stdout, proc.stderr),
+        name="run_streaming-close",
+        daemon=True,
+    ).start()
 
 
 def run_streaming(
@@ -454,8 +515,14 @@ def run_streaming(
                 chunks[name].append(line)
                 if activity_state is not None and line.strip():
                     activity_state["last_activity"] = time.time()
+        except (OSError, ValueError):
+            # Пайп закрыт извне (см. _abandon_readers) или процесс убит.
+            pass
         finally:
-            stream.close()
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
     readers = [
         threading.Thread(target=pump, args=("stdout", proc.stdout), daemon=True),
@@ -468,16 +535,18 @@ def run_streaming(
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-        for reader in readers:
-            reader.join(timeout=10)
+        stalled = _join_readers(readers, READER_JOIN_TIMEOUT_SECONDS)
+        if stalled:
+            _abandon_readers(proc, stalled)
         raise subprocess.TimeoutExpired(
             cmd,
             timeout,
             output="".join(chunks["stdout"]),
             stderr="".join(chunks["stderr"]),
         ) from None
-    for reader in readers:
-        reader.join()
+    stalled = _join_readers(readers, READER_JOIN_TIMEOUT_SECONDS)
+    if stalled:
+        _abandon_readers(proc, stalled)
     return subprocess.CompletedProcess(
         cmd, proc.returncode, "".join(chunks["stdout"]), "".join(chunks["stderr"])
     )
@@ -542,14 +611,43 @@ def start_heartbeat(
     return stop
 
 
+def run_host(
+    cmd: list[str],
+    *,
+    what: str,
+    timeout: int = HOST_CMD_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    """subprocess.run для host-side git/rsync с таймаутом.
+
+    Зависший git/rsync на большом workspace не должен держать маршрут
+    безгранично: по истечении таймаута это ошибка маршрута (ChainError).
+    """
+    try:
+        return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ChainError(f"{what} timed out after {timeout}s") from None
+
+
+def _remove_worktree_quietly(base: Path, worktree: Path) -> None:
+    """Уборка worktree в finally: таймаут не должен маскировать ошибку."""
+    try:
+        subprocess.run(
+            ["git", "-C", str(base), "worktree", "remove", "--force", str(worktree)],
+            text=True,
+            capture_output=True,
+            timeout=HOST_CMD_TIMEOUT_SECONDS,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def reset_workspace(base: Path, workspace: Path) -> None:
     if workspace.exists():
         shutil.rmtree(workspace)
     workspace.mkdir(parents=True)
-    proc = subprocess.run(
+    proc = run_host(
         ["rsync", "-a", "--exclude", ".git", f"{base}/", f"{workspace}/"],
-        text=True,
-        capture_output=True,
+        what="rsync workspace reset",
     )
     if proc.returncode != 0:
         raise ChainError(f"cannot reset workspace: {proc.stderr[-2000:]}")
@@ -559,27 +657,24 @@ def make_patch(base: Path, workspace: Path, out_patch: Path) -> tuple[Path, list
     tmp = Path(tempfile.mkdtemp(prefix="harness-patch-"))
     patchrepo = tmp / "patchrepo"
     try:
-        proc = subprocess.run(
+        proc = run_host(
             ["git", "-C", str(base), "worktree", "add", "--detach", str(patchrepo), "HEAD"],
-            text=True,
-            capture_output=True,
+            what="git worktree add",
         )
         if proc.returncode != 0:
             raise ChainError(f"git worktree add failed: {proc.stderr[-2000:]}")
-        sync = subprocess.run(
+        sync = run_host(
             ["rsync", "-a", "--delete", *RSYNC_EXCLUDES, f"{workspace}/", f"{patchrepo}/"],
-            text=True,
-            capture_output=True,
+            what="rsync workspace to patchrepo",
         )
         if sync.returncode != 0:
             raise ChainError(f"rsync workspace failed: {sync.stderr[-2000:]}")
-        add = subprocess.run(["git", "-C", str(patchrepo), "add", "-A"], text=True, capture_output=True)
+        add = run_host(["git", "-C", str(patchrepo), "add", "-A"], what="git add")
         if add.returncode != 0:
             raise ChainError(f"git add failed: {add.stderr[-2000:]}")
-        diff = subprocess.run(
+        diff = run_host(
             ["git", "-C", str(patchrepo), "diff", "--cached", "--binary"],
-            text=True,
-            capture_output=True,
+            what="git diff",
         )
         if diff.returncode != 0:
             raise ChainError(f"git diff failed: {diff.stderr[-2000:]}")
@@ -587,25 +682,19 @@ def make_patch(base: Path, workspace: Path, out_patch: Path) -> tuple[Path, list
             raise ChainError("empty patch")
         out_patch.parent.mkdir(parents=True, exist_ok=True)
         out_patch.write_text(diff.stdout, encoding="utf-8")
-        names = subprocess.run(
+        names = run_host(
             ["git", "-C", str(patchrepo), "diff", "--cached", "--name-only"],
-            text=True,
-            capture_output=True,
+            what="git diff --name-only",
         ).stdout.splitlines()
-        check = subprocess.run(
+        check = run_host(
             ["git", "-C", str(base), "apply", "--check", "--binary", str(out_patch)],
-            text=True,
-            capture_output=True,
+            what="git apply --check",
         )
         if check.returncode != 0:
             raise ChainError(f"generated patch does not apply: {check.stderr[-2000:]}")
         return out_patch, [n for n in names if n]
     finally:
-        subprocess.run(
-            ["git", "-C", str(base), "worktree", "remove", "--force", str(patchrepo)],
-            text=True,
-            capture_output=True,
-        )
+        _remove_worktree_quietly(base, patchrepo)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -635,28 +724,25 @@ def verify_patch(
         "HARNESS_TARGET": target,
     }
     try:
-        added = subprocess.run(
+        added = run_host(
             ["git", "-C", str(base), "worktree", "add", "--detach", str(worktree), "HEAD"],
-            text=True,
-            capture_output=True,
+            what="verify worktree add",
         )
         if added.returncode != 0:
             raise ChainError(f"verify worktree add failed: {added.stderr[-2000:]}")
         if patch is not None:
             # Проверяем ровно тот патч, который уйдёт в publish: rsync workspace
             # может включать .gitignore-файлы, которых не будет в PR.
-            applied = subprocess.run(
+            applied = run_host(
                 ["git", "-C", str(worktree), "apply", "--index", "--binary", "--whitespace=nowarn", str(patch)],
-                text=True,
-                capture_output=True,
+                what="verify patch apply",
             )
             if applied.returncode != 0:
                 raise ChainError(f"verify patch apply failed: {applied.stderr[-2000:]}")
         else:
-            synced = subprocess.run(
+            synced = run_host(
                 ["rsync", "-a", "--delete", *RSYNC_EXCLUDES, f"{workspace}/", f"{worktree}/"],
-                text=True,
-                capture_output=True,
+                what="rsync workspace to verify worktree",
             )
             if synced.returncode != 0:
                 raise ChainError(f"verify worktree sync failed: {synced.stderr[-2000:]}")
@@ -689,11 +775,7 @@ def verify_patch(
             )
         return results
     finally:
-        subprocess.run(
-            ["git", "-C", str(base), "worktree", "remove", "--force", str(worktree)],
-            text=True,
-            capture_output=True,
-        )
+        _remove_worktree_quietly(base, worktree)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -1346,7 +1428,7 @@ def run_route(
             "hermes_logs_errors": hermes_log_errors,
         }
     except subprocess.TimeoutExpired as exc:
-        subprocess.run(["docker", "rm", "-f", container_name], text=True, capture_output=True)
+        kill_container(container_name)
         out = (exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = (exc.stderr or b"") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
         if isinstance(out, bytes):

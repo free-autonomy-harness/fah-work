@@ -21,6 +21,11 @@ JSON-отчёт всегда пишется в <out-dir>/gitleaks.json (даже
 сканер сломан): шаг Upload harness output идёт с `if: always()` и увозит
 out/ артефактом. Отчёт пишется с --redact, секретов в нём нет.
 
+Скан идёт с явным `--config` (по умолчанию `.gitleaks.toml` в корне этого
+репозитория): глобальный allowlist для GitHub expression'ов вида
+`${{ secrets.NAME }}` — это ссылки, а не значения; правило generic-api-key
+при этом не отключается и реальные ключи по-прежнему ловятся.
+
 Exit codes: 0 — чисто (или патча нет: сканировать нечего), 1 — секреты
 найдены в патче, 2 — ошибка сканера (бинарь не найден/битый отчёт).
 """
@@ -40,6 +45,11 @@ EXIT_LEAKS = 1
 EXIT_ERROR = 2
 
 REPORT_NAME = "gitleaks.json"
+
+# Allowlist expression'ов ${{ secrets.* }} лежит в корне репозитория
+# (рядом со scripts/), а не в workspace target'а: патч агента не должен
+# уметь ослабить конфиг собственного скана.
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / ".gitleaks.toml"
 
 
 def select_patches(out_dir: Path) -> list[Path]:
@@ -215,6 +225,7 @@ def run_scan(
     out_dir: Path,
     workspace: Path | None,
     gitleaks_bin: str,
+    gitleaks_config: Path | None = None,
 ) -> int:
     report_path = out_dir / REPORT_NAME
     patches = select_patches(out_dir)
@@ -236,6 +247,14 @@ def run_scan(
         error_message = message
         print(f"::error::{message}")
 
+    # Явный --config: allowlist expression'ов не зависит от cwd. Без файла
+    # (старый checkout) поведение прежнее — default rules gitleaks.
+    config_args = (
+        ["--config", str(gitleaks_config)]
+        if gitleaks_config is not None and Path(gitleaks_config).is_file()
+        else []
+    )
+
     tmpdir = Path(tempfile.mkdtemp(prefix="harness-gitleaks-"))
     try:
         # --- текстовый diff: в stdin идут только добавленные строки ---
@@ -246,7 +265,7 @@ def run_scan(
             stdin_report = tmpdir / "stdin.json"
             try:
                 proc = subprocess.run(
-                    [gitleaks_bin, "stdin", "--redact",
+                    [gitleaks_bin, "stdin", "--redact", *config_args,
                      "--report-format", "json", "--report-path", str(stdin_report)],
                     input=added_text.encode("utf-8"),
                 )
@@ -307,7 +326,7 @@ def run_scan(
                     dir_report = tmpdir / "dir.json"
                     try:
                         proc = subprocess.run(
-                            [gitleaks_bin, "dir", "--redact",
+                            [gitleaks_bin, "dir", "--redact", *config_args,
                              "--report-format", "json",
                              "--report-path", str(dir_report), str(stage)],
                         )
@@ -346,8 +365,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", type=Path, default=None,
                         help="workspace агента (для бинарных файлов из патча)")
     parser.add_argument("--gitleaks-bin", default=os.environ.get("GITLEAKS_BIN", "gitleaks"))
+    parser.add_argument("--gitleaks-config", type=Path, default=DEFAULT_CONFIG,
+                        help="gitleaks config с allowlist expression'ов "
+                             "(по умолчанию .gitleaks.toml в корне репо)")
     args = parser.parse_args(argv)
-    return run_scan(args.out_dir, args.workspace, args.gitleaks_bin)
+    return run_scan(args.out_dir, args.workspace, args.gitleaks_bin,
+                    args.gitleaks_config)
 
 
 if __name__ == "__main__":

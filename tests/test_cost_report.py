@@ -60,16 +60,19 @@ class SummarizeTest(unittest.TestCase):
             # алиас estimated_cost_usd и строковый api_calls
             self.assertEqual(beta["api_calls"], 2)
             self.assertEqual(beta["estimated_cost_usd"], 0.02)
-            # битый файл — строка с нулями
+            # битый файл — строка с нулями, но стоимость неизвестна (None)
             self.assertEqual(gamma["api_calls"], 0)
             self.assertEqual(gamma["input_tokens"], 0)
-            self.assertEqual(gamma["estimated_cost_usd"], 0.0)
+            self.assertIsNone(gamma["estimated_cost_usd"])
+            self.assertFalse(gamma["cost_reported"])
 
             totals = summary["totals"]
             self.assertEqual(totals["api_calls"], 5)
             self.assertEqual(totals["input_tokens"], 300)
             self.assertEqual(totals["output_tokens"], 130)
             self.assertAlmostEqual(totals["estimated_cost_usd"], 0.03, places=9)
+            self.assertEqual(totals["cost_unknown_count"], 1)
+            self.assertTrue(totals["cost_missing"])
             # meta.json в этом каталоге нет
             self.assertEqual(summary["meta"], {})
 
@@ -162,6 +165,7 @@ class SummarizeTest(unittest.TestCase):
                 "estimated_cost_usd": 0.0,
                 "tokens_missing": False,
                 "cost_missing": False,
+                "cost_unknown_count": 0,
             })
             self.assertEqual(summary["meta"], {})
 
@@ -371,6 +375,133 @@ class CliTest(unittest.TestCase):
             self.assertNotIn("н/д", md)
             self.assertNotIn("не вернула usage", md)
             self.assertIn("| **Итого** | **2** | **10** | **3** |", md)
+
+
+class UnknownCostRegressionTest(unittest.TestCase):
+    """Регрессии T97: разделение explicit 0.0 и unknown/невалидной стоимости."""
+
+    def test_safe_optional_float_rejects_invalid_values(self) -> None:
+        """None/мусор/bool/отрицательное/NaN/inf -> None; explicit 0/валидные -> float."""
+        for bad in (None, "", "  ", "abc", [], {}, True, False, -0.01, -5, float("nan"), float("inf"), float("-inf")):
+            self.assertIsNone(cost_report._safe_optional_float(bad), f"expected None for {bad!r}")
+        for zero in (0, 0.0, "0", "0.0", " 0 "):
+            self.assertEqual(cost_report._safe_optional_float(zero), 0.0)
+        self.assertEqual(cost_report._safe_optional_float("0.125"), 0.125)
+
+    def test_explicit_zero_vs_missing_and_garbage_cost(self) -> None:
+        """explicit 0.0 остаётся 0.0 (reported=True); None/мусор/unknown -> None (reported=False)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_json(d / "usage-zero.json", {
+                "route": "zero", "api_calls": 1, "input_tokens": 10, "output_tokens": 5,
+                "estimated_cost_usd": 0.0,
+            })
+            write_json(d / "usage-missing.json", {
+                "route": "missing", "api_calls": 2, "input_tokens": 20, "output_tokens": 10,
+            })
+            write_json(d / "usage-garbage.json", {
+                "route": "garbage", "api_calls": 3, "input_tokens": 30, "output_tokens": 15,
+                "estimated_cost_usd": "n/a",
+            })
+            write_json(d / "usage-negative.json", {
+                "route": "negative", "api_calls": 4, "input_tokens": 40, "output_tokens": 20,
+                "estimated_cost_usd": -1.5,
+            })
+            write_json(d / "usage-bool.json", {
+                "route": "bool", "api_calls": 5, "input_tokens": 50, "output_tokens": 25,
+                "estimated_cost_usd": True,
+            })
+
+            zero_row = cost_report.load_usage(d / "usage-zero.json")
+            self.assertEqual(zero_row["estimated_cost_usd"], 0.0)
+            self.assertTrue(zero_row["cost_reported"])
+
+            for name in ("usage-missing.json", "usage-garbage.json", "usage-negative.json", "usage-bool.json"):
+                row = cost_report.load_usage(d / name)
+                self.assertIsNone(row["estimated_cost_usd"], f"expected None cost for {name}")
+                self.assertFalse(row["cost_reported"], f"expected cost_reported=False for {name}")
+
+    def test_mixed_known_and_unknown_routes_summarize_and_render(self) -> None:
+        """Смешанный набор (known + unknown): сумма только по известным, счётчик пропусков, итог неизвестен."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_json(d / "usage-known1.json", {
+                "route": "known1", "api_calls": 2, "input_tokens": 100, "output_tokens": 20,
+                "estimated_cost_usd": 0.04,
+            })
+            write_json(d / "usage-known2.json", {
+                "route": "known2", "api_calls": 1, "input_tokens": 50, "output_tokens": 10,
+                "estimated_cost_usd": 0.0,
+            })
+            write_json(d / "usage-missing.json", {
+                "route": "missing", "api_calls": 3, "input_tokens": 60, "output_tokens": 30,
+            })
+            write_json(d / "usage-unknown.json", {
+                "route": "unknown", "api_calls": 4, "input_tokens": 80, "output_tokens": 40,
+                "estimated_cost_usd": 0.0, "cost_status": "unknown",
+            })
+
+            summary = cost_report.summarize(d)
+            totals = summary["totals"]
+            self.assertAlmostEqual(totals["estimated_cost_usd"], 0.04, places=9)
+            self.assertEqual(totals["cost_unknown_count"], 2)
+            self.assertTrue(totals["cost_missing"])
+
+            md = cost_report.render_markdown(summary)
+            self.assertIn("| known1 | 2 | 100 | 20 | 0.04 |", md)
+            self.assertIn("| known2 | 1 | 50 | 10 | 0 |", md)
+            self.assertIn("| missing | 3 | 60 | 30 | н/д |", md)
+            self.assertIn("| unknown | 4 | 80 | 40 | неизвестно |", md)
+            self.assertIn("| **Итого** | **10** | **290** | **100** | **неизвестно** |", md)
+
+    def test_all_unknown_routes_totals_none_and_explicit_zero_renders_zero(self) -> None:
+        """Все маршруты без стоимости -> totals['estimated_cost_usd'] is None; explicit 0 -> '0'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            all_unknown = Path(tmp) / "unknown"
+            all_unknown.mkdir()
+            write_json(all_unknown / "usage-a.json", {"route": "a", "api_calls": 2, "input_tokens": 10, "output_tokens": 5})
+            summary_u = cost_report.summarize(all_unknown)
+            self.assertIsNone(summary_u["totals"]["estimated_cost_usd"])
+            self.assertEqual(summary_u["totals"]["cost_unknown_count"], 1)
+            self.assertTrue(summary_u["totals"]["cost_missing"])
+            md_u = cost_report.render_markdown(summary_u)
+            self.assertIn("| a | 2 | 10 | 5 | н/д |", md_u)
+            self.assertIn("| **Итого** | **2** | **10** | **5** | **неизвестно** |", md_u)
+
+            explicit_zero = Path(tmp) / "zero"
+            explicit_zero.mkdir()
+            write_json(explicit_zero / "usage-z.json", {
+                "route": "z", "api_calls": 2, "input_tokens": 10, "output_tokens": 5,
+                "estimated_cost_usd": 0.0,
+            })
+            summary_z = cost_report.summarize(explicit_zero)
+            self.assertEqual(summary_z["totals"]["estimated_cost_usd"], 0.0)
+            self.assertEqual(summary_z["totals"]["cost_unknown_count"], 0)
+            self.assertFalse(summary_z["totals"]["cost_missing"])
+            md_z = cost_report.render_markdown(summary_z)
+            self.assertIn("| z | 2 | 10 | 5 | 0 |", md_z)
+            self.assertIn("| **Итого** | **2** | **10** | **5** | **0** |", md_z)
+
+    def test_notify_attach_cost_report_consumer_contract(self) -> None:
+        """Consumer-контракт scripts/notify.py: attach_cost_report работает на mixed known+unknown."""
+        import notify  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_json(d / "usage-a.json", {
+                "route": "a", "api_calls": 1, "input_tokens": 10, "output_tokens": 5,
+                "estimated_cost_usd": 0.02,
+            })
+            write_json(d / "usage-b.json", {
+                "route": "b", "api_calls": 2, "input_tokens": 20, "output_tokens": 10,
+                "estimated_cost_usd": "bad",
+            })
+            out = notify.attach_cost_report("body", d)
+            self.assertIn("## Стоимость прогона", out)
+            self.assertIn("| a | 1 | 10 | 5 | 0.02 |", out)
+            self.assertIn("| b | 2 | 20 | 10 | н/д |", out)
+            self.assertIn("| **Итого** | **3** | **30** | **15** | **неизвестно** |", out)
+
 
 if __name__ == "__main__":
     unittest.main()

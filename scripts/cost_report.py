@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ COPY_NAME = "usage.json"
 # отредактированный хвост только для программной диагностики.
 FAILURE_CHARS = 200
 CELL_CHARS = 80
+UNKNOWN_COST_STATUSES = frozenset({"unknown", "unavailable", "none"})
 
 
 def _safe_int(value: Any) -> int:
@@ -47,12 +49,17 @@ def _safe_int(value: Any) -> int:
         return 0
 
 
-def _safe_float(value: Any) -> float:
-    """float без исключений: число/строка → float, мусор/None → 0.0."""
+def _safe_optional_float(value: Any) -> float | None:
+    """Неотрицательный конечный float или None при отсутствии/мусоре/bool/NaN/inf."""
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
-        return 0.0
+        return None
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
 
 
 def _pick(data: dict[str, Any], *keys: str) -> Any:
@@ -98,7 +105,10 @@ def load_usage(path: Path) -> dict[str, Any]:
     api_calls = _safe_int(_pick(data, "api_calls"))
     input_tokens = _opt_int(data, "input_tokens", "prompt_tokens")
     output_tokens = _opt_int(data, "output_tokens", "completion_tokens")
-    cost = _pick(data, "estimated_cost", "estimated_cost_usd")
+    raw_cost = _pick(data, "estimated_cost", "estimated_cost_usd")
+    cost_status = str(data.get("cost_status") or "").strip().lower()
+    parsed_cost = _safe_optional_float(raw_cost)
+    cost_known = parsed_cost is not None and cost_status not in UNKNOWN_COST_STATUSES
     return {
         "route": str(data.get("route") or "").strip() or _route_from_name(path.name),
         "model": str(data.get("model") or "").strip(),
@@ -110,11 +120,11 @@ def load_usage(path: Path) -> dict[str, Any]:
         # выглядит, будто маршрут ничего не потратил.
         "tokens_known": input_tokens is not None or output_tokens is not None,
         "tokens_missing": api_calls > 0 and input_tokens is None and output_tokens is None,
-        "estimated_cost_usd": _safe_float(cost),
-        "cost_reported": cost is not None,
+        "estimated_cost_usd": parsed_cost if cost_known else None,
+        "cost_reported": cost_known,
         # Стоимость может быть неизвестна (нет прайса у провайдера): тогда
         # показываем «неизвестно», а не правдоподобный ноль.
-        "cost_status": str(data.get("cost_status") or "").strip().lower(),
+        "cost_status": cost_status,
         "failure": redact(str(data.get("failure") or "")).strip()[:FAILURE_CHARS],
     }
 
@@ -143,7 +153,7 @@ def _drop_copy(paths: list[Path]) -> list[Path]:
 
 
 def _empty_row(name: str) -> dict[str, Any]:
-    """Строка с нулями для нечитаемого usage-файла: маршрут из имени, числа — 0."""
+    """Строка с нулями для нечитаемого usage-файла: маршрут из имени, числа — 0, стоимость — None."""
     return {
         "route": _route_from_name(name),
         "model": "",
@@ -152,7 +162,7 @@ def _empty_row(name: str) -> dict[str, Any]:
         "output_tokens": 0,
         "tokens_known": False,
         "tokens_missing": False,
-        "estimated_cost_usd": 0.0,
+        "estimated_cost_usd": None,
         "cost_reported": False,
         "cost_status": "unknown",
         "failure": "",
@@ -194,8 +204,11 @@ def summarize(directory: Path) -> dict[str, Any]:
         "estimated_cost_usd": 0.0,
         "tokens_missing": False,
         "cost_missing": False,
+        "cost_unknown_count": 0,
     }
     rows: list[dict[str, Any]] = []
+    known_cost_total = 0.0
+    known_cost_count = 0
     for path in paths:
         row = load_usage(path) or _empty_row(path.name)
         row["file"] = path.name
@@ -203,9 +216,21 @@ def summarize(directory: Path) -> dict[str, Any]:
         totals["api_calls"] += row["api_calls"]
         totals["input_tokens"] += row["input_tokens"]
         totals["output_tokens"] += row["output_tokens"]
-        totals["estimated_cost_usd"] += row["estimated_cost_usd"]
+        row_cost = _safe_optional_float(row.get("estimated_cost_usd"))
+        row_known_cost = (
+            bool(row.get("cost_reported"))
+            and row_cost is not None
+            and str(row.get("cost_status") or "").strip().lower() not in UNKNOWN_COST_STATUSES
+        )
+        if row_known_cost and row_cost is not None:
+            known_cost_total += row_cost
+            known_cost_count += 1
+        else:
+            totals["cost_unknown_count"] += 1
         totals["tokens_missing"] = totals["tokens_missing"] or bool(row.get("tokens_missing"))
-        totals["cost_missing"] = totals["cost_missing"] or not bool(row.get("cost_reported"))
+        totals["cost_missing"] = totals["cost_missing"] or not row_known_cost
+    if rows:
+        totals["estimated_cost_usd"] = known_cost_total if known_cost_count > 0 else None
     return {"rows": rows, "totals": totals, "meta": _load_meta(directory)}
 
 
@@ -224,11 +249,13 @@ def _fmt_cost(value: Any, status: str = "", *, reported: bool = True) -> str:
     «неизвестно»: правдоподобный ноль стоимости хуже честного неизвестного.
     Если провайдер не прислал само поле стоимости — «н/д» (не 0).
     """
-    if str(status or "").strip().lower() in {"unknown", "unavailable", "none"}:
+    if str(status or "").strip().lower() in UNKNOWN_COST_STATUSES:
         return "неизвестно"
     if not reported or value is None:
         return "н/д"
-    cost = _safe_float(value)
+    cost = _safe_optional_float(value)
+    if cost is None:
+        return "н/д"
     if cost == 0:
         return "0"
     return f"{cost:.4f}".rstrip("0").rstrip(".")
@@ -255,20 +282,27 @@ def render_markdown(summary: dict[str, Any], *, work_run_url: str = "") -> str:
         return str(_safe_int(row.get(key)))
 
     for row in rows:
+        row_cost = row.get("estimated_cost_usd")
+        row_reported = bool(row.get("cost_reported", row_cost is not None))
         lines.append(
             f"| {_cell(row.get('route'))} "
             f"| {_safe_int(row.get('api_calls'))} "
             f"| {tokens_cell(row, 'input_tokens')} "
             f"| {tokens_cell(row, 'output_tokens')} "
-            f"| {_fmt_cost(row.get('estimated_cost_usd'), str(row.get('cost_status') or ''), reported=bool(row.get('cost_reported', True)))} |"
+            f"| {_fmt_cost(row_cost, str(row.get('cost_status') or ''), reported=row_reported)} |"
         )
     # Итоговая стоимость: если хотя бы у одного маршрута цена неизвестна,
     # итог тоже неизвестен (частичная сумма вводит в заблуждение).
-    unknown_total = any(
-        str(row.get("cost_status") or "").strip().lower()
-        in {"unknown", "unavailable", "none"}
-        for row in rows
-    ) or bool(totals.get("cost_missing"))
+    unknown_total = (
+        any(
+            str(row.get("cost_status") or "").strip().lower() in UNKNOWN_COST_STATUSES
+            or not bool(row.get("cost_reported", row.get("estimated_cost_usd") is not None))
+            for row in rows
+        )
+        or bool(totals.get("cost_missing"))
+        or _safe_int(totals.get("cost_unknown_count")) > 0
+        or (bool(rows) and totals.get("estimated_cost_usd") is None)
+    )
     tokens_missing = bool(totals.get("tokens_missing"))
     in_total = _safe_int(totals.get("input_tokens"))
     out_total = _safe_int(totals.get("output_tokens"))
