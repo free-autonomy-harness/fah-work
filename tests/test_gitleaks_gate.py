@@ -409,8 +409,9 @@ class SecretExpressionAllowlistTest(unittest.TestCase):
         ]
 
     def allowed(self, secret: str) -> bool:
-        # gitleaks проверяет allowlist через regexp.MatchString, т.е. поиск.
-        return any(pattern.search(secret) for pattern in self.patterns)
+        # gitleaks (Go RE2) ищет совпадение в строке, но Python '$' допускает
+        # trailing newline, поэтому сверяем всю строку целиком (fullmatch).
+        return any(pattern.fullmatch(secret) for pattern in self.patterns)
 
     def test_single_secret_reference_allowed(self) -> None:
         self.assertTrue(self.allowed("secrets.NVIDIA_API_KEY"))
@@ -427,6 +428,16 @@ class SecretExpressionAllowlistTest(unittest.TestCase):
         self.assertTrue(self.allowed(
             "secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 "
             "|| secrets.NVIDIA_API_KEY_3"))
+
+    def test_chain_length_is_bounded(self) -> None:
+        # До 4 термов включительно; длиннее - fail-closed (не allowlist'им).
+        self.assertTrue(self.allowed(" || ".join(f"secrets.K{i}" for i in range(4))))
+        self.assertFalse(self.allowed(" || ".join(f"secrets.K{i}" for i in range(5))))
+
+    def test_trailing_newline_is_not_allowed(self) -> None:
+        # Go RE2 '$' не матчит перед финальным '\n', Python '$' - матчит;
+        # fullmatch фиксирует поведение Go.
+        self.assertFalse(self.allowed("secrets.NVIDIA_API_KEY\n"))
 
     def test_chain_with_literal_key_is_not_allowed(self) -> None:
         # Литерал в цепочке - это уже значение, а не ссылка: не allowlist'им.
@@ -499,8 +510,12 @@ class RealGitleaksBinaryTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertTrue(json.loads((self.out / "gitleaks.json").read_text()))
 
-    def test_real_binary_secret_chain_is_not_flagged(self) -> None:
-        # Одиночная ссылка и цепочки ссылок (A||B, A||B||C) - не секреты.
+    def test_real_binary_secret_expressions_are_not_flagged(self) -> None:
+        # Одиночная ссылка и цепочки ссылок (A||B, A||B||C) - не секреты для
+        # гейта. Это регрессия поведения allowlist'а, а не проверка именно
+        # цепочного regex'а: generic-api-key кладёт в Secret только последний
+        # терм, поэтому тест проходит и с одиночным allowlist'ом #61 (см.
+        # .gitleaks.toml: цепочная форма - defense-in-depth).
         for expression in (
             "${{ secrets.A }}",
             "${{ secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 }}",
@@ -517,7 +532,8 @@ class RealGitleaksBinaryTest(unittest.TestCase):
                 expression)
 
     def test_real_binary_chain_with_literal_key_is_flagged(self) -> None:
-        # secrets.X || 'nvapi-…' - в цепочке настоящее значение ключа.
+        # secrets.X || 'nvapi-…': gitleaks отдаёт в Secret сам литерал,
+        # поэтому он флагается и без цепочного allowlist'а.
         fake_key = "nvapi-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
         (self.out / "patch.diff").write_text(
             make_patch(added="NVIDIA_API_KEY: ${{ secrets.X || '"

@@ -3,15 +3,23 @@
 # ${{ secrets.NAME_A || secrets.NAME_B }}: это ссылки на секреты, а не их
 # значения. Правила НЕ отключаются: [extend] useDefault оставляет штатный
 # набор, а allowlist сужает исключение до случая, когда найденное
-# «секретное» значение целиком является цепочкой expression-токенов
+# «секретное» значение целиком является expression-токеном
 # secrets.<IDENT> (regexTarget = "secret"). Реальные ключи (nvapi-…,
 # ghp_… и т.п.) по-прежнему ловятся: их значение не начинается с
-# "secrets.". Литерал в цепочке (secrets.X || 'nvapi-…') тоже ловится:
-# regex допускает только dot-форму имён секретов и разделитель ||.
+# "secrets.", а литерал в цепочке (secrets.X || 'nvapi-…') gitleaks отдаёт
+# в Secret обычным ключом.
+#
+# Цепочная форма regex'а - defense-in-depth, а не исправление наблюдаемого
+# бага: gitleaks 8.30.1 (generic-api-key) кладёт в Secret только последний
+# терм цепочки, поэтому реальные артефакты покрывает уже одиночный regex из
+# #61. Случай «в Secret попала вся цепочка» сейчас недостижим (группа
+# захвата не включает '|' и пробелы); regex оставлен на случай другого
+# правила/версии. Длина цепочки ограничена 4 термами: более длинная не
+# allowlist'ится (fail-closed).
 [extend]
 useDefault = true
 
 [[allowlists]]
 description = "GitHub Actions secret expressions are references, not secrets"
 regexTarget = "secret"
-regexes = ['''^secrets\.[A-Za-z][A-Za-z0-9_]*(?:[ \t]*\|\|[ \t]*secrets\.[A-Za-z][A-Za-z0-9_]*)*$''']
+regexes = ['''^secrets\.[A-Za-z][A-Za-z0-9_]*(?:[ \t]*\|\|[ \t]*secrets\.[A-Za-z][A-Za-z0-9_]*){0,3}$''']
