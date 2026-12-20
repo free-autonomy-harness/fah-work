@@ -282,6 +282,31 @@ class ReviewRetryTest(unittest.TestCase):
         other_steps = 240 + 45 + 240 + 120
         self.assertLess(tu.REVIEW_CHAIN_BUDGET_SECONDS + other_steps, 45 * 60)
 
+    # 14
+    def test_http_error_detail_redacts_non_nvapi_env_secret(self) -> None:
+        # Секрет не в формате nvapi-…: его ловит только redact(), не regex-маска.
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "sk-live-plain-secret-42"}):
+            detail = tu._http_error_detail(_http_error(
+                410, '{"detail": "auth failed for sk-live-plain-secret-42"}',
+            ))
+        self.assertIn("auth failed", detail)
+        self.assertNotIn("sk-live-plain-secret-42", detail)
+
+    # 15
+    def test_preflight_401_403_fails_closed_via_urlopen(self) -> None:
+        # Настоящий preflight_models: HTTPError из urlopen, без патча функции.
+        for status in (401, 403):
+            with self.subTest(status=status), mock.patch.object(
+                tu.urllib.request, "urlopen",
+                side_effect=_http_error(status, '{"detail": "invalid key"}'),
+            ), mock.patch.object(tu, "nvidia_vision_call") as call:
+                with self.assertRaisesRegex(RuntimeError, "key rejected"):
+                    tu.review_with_fallback(
+                        "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                        models=["m"], preflight=True,
+                    )
+                call.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
