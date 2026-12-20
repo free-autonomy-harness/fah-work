@@ -1871,34 +1871,44 @@ def harness2_strategies() -> tuple[str, str]:
 
 
 def harness2_validate_capabilities(plan: dict[str, Any]) -> dict[str, Any]:
-    """Assembler обязан быть способнее обоих кандидатов (P5.2-лестница).
+    """Сверить лестницу способностей assembler'а и кандидатов (P5.2).
 
-    Сравниваются уровни `MODEL_CAPABILITY_LEVELS` из complexity.py. Модель,
-    которой нет в карте, = неизвестные способности: fail-closed, а не
-    «наверное, умнее». Карту обновляют вместе с model_chain.json.
+    Сравниваются уровни `MODEL_CAPABILITY_LEVELS` из complexity.py.
+    Неизвестный уровень (модели нет в карте, например прямой SubQ) НЕ роняет
+    контур: сравнение assembler'а переходит в детерминированный fallback-ранг
+    (verify pass > fail, attempts, размер патча, имя), в meta пишется
+    `capability: unknown`, в лог — предупреждение. Карту обновляют вместе с
+    model_chain.json; выдумывать уровень нельзя.
     """
-    levels: dict[str, int] = {}
+    levels: dict[str, int | None] = {}
     models: dict[str, str] = {}
     for candidate in plan["candidates"]:
         name = str(candidate["name"])
         model = str(candidate["route"]["model"])
         level = MODEL_CAPABILITY_LEVELS.get(model)
-        if level is None:
-            raise Harness2Error(
-                f"candidate {name}: model has no capability level in "
-                f"MODEL_CAPABILITY_LEVELS: {model}"
-            )
-        levels[name] = int(level)
+        levels[name] = int(level) if level is not None else None
         models[name] = model
     assembler_model = str(plan["assembler"]["route"]["model"])
     assembler_level = MODEL_CAPABILITY_LEVELS.get(assembler_model)
+    unknown: list[str] = []
     if assembler_level is None:
-        raise Harness2Error(
-            "assembler: model has no capability level in "
-            f"MODEL_CAPABILITY_LEVELS: {assembler_model}"
+        unknown.append(f"assembler {assembler_model}")
+    unknown.extend(
+        f"candidate {name} {models[name]}"
+        for name in sorted(levels)
+        if levels[name] is None
+    )
+    check = "strict"
+    if unknown:
+        check = "fallback"
+        log(
+            "WARNING: harness2 capability unknown for "
+            + ", ".join(unknown)
+            + "; assembler comparison falls back to the deterministic candidate rank"
         )
-    strongest = max(levels.values())
-    if int(assembler_level) <= strongest:
+    elif int(assembler_level) <= max(  # type: ignore[arg-type]
+        level for level in levels.values() if level is not None
+    ):
         raise Harness2Error(
             "assembler must be smarter than both candidates: "
             f"{assembler_model} (level {assembler_level}) <= "
@@ -1907,9 +1917,18 @@ def harness2_validate_capabilities(plan: dict[str, Any]) -> dict[str, Any]:
             )
         )
     plan["capabilities"] = {
-        "assembler": {"model": assembler_model, "level": int(assembler_level)},
+        "check": check,
+        "assembler": {
+            "model": assembler_model,
+            "level": int(assembler_level) if assembler_level is not None else None,
+            "capability": "known" if assembler_level is not None else "unknown",
+        },
         "candidates": {
-            name: {"model": models[name], "level": levels[name]}
+            name: {
+                "model": models[name],
+                "level": levels[name],
+                "capability": "known" if levels[name] is not None else "unknown",
+            }
             for name in sorted(levels)
         },
     }
@@ -1932,7 +1951,10 @@ def harness2_plan(available_routes: list[dict[str, Any]]) -> dict[str, Any]:
                 f"{HARNESS2_ASSEMBLER_ROUTE_ENV}={assembler_name!r} is not an available route"
             )
     else:
-        # Цепочка упорядочена по убыванию способностей: первый маршрут — assembler.
+        # По умолчанию assembler — первый маршрут цепочки. В боевом
+        # model_chain.json это прямой SubQ без уровня способностей: сравнение
+        # тогда уходит в fallback, а не роняет контур (см.
+        # harness2_validate_capabilities).
         assembler = available_routes[0]
     candidates = [route for route in available_routes if route["name"] != assembler["name"]][:2]
     if len(candidates) != 2:
@@ -2702,6 +2724,7 @@ def run_harness2(
     log(
         f"harness2 decision={selection['decision']} "
         f"source={selection['decision_source']} patch={selection['final_patch_source']} "
+        f"capability={meta['harness2']['capabilities'].get('check', 'strict')} "
         f"cost_usd={totals.get('estimated_cost_usd', 0)} "
         f"calls={totals.get('api_calls', 0)}"
     )

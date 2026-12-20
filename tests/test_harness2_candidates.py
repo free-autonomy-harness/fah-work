@@ -703,7 +703,8 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(meta["status"], "failed")
         self.assertIn("assembler must be smarter", meta["error"])
 
-    def test_unknown_capability_fails_closed(self) -> None:
+    def test_unknown_capability_falls_back_with_warning(self) -> None:
+        """Неизвестный уровень модели не роняет контур: fallback + предупреждение."""
         self.write_chain(
             [ROUTES[0], {**ROUTES[1], "model": "acme/unknown-1"}, ROUTES[2]]
         )
@@ -711,10 +712,72 @@ class Harness2Test(unittest.TestCase):
             run_chain,
             "ALLOWED_NVIDIA_MODELS",
             run_chain.ALLOWED_NVIDIA_MODELS | {"acme/unknown-1"},
-        ):
+        ), mock.patch.object(run_chain, "log") as log_mock:
             rc = self.run_main(self.fake_runner([]))
-        self.assertEqual(rc, 2)
-        self.assertIn("no capability level", self.read_meta()["error"])
+        self.assertEqual(rc, 0)
+        meta = self.read_meta()
+        self.assertEqual(meta["status"], "success")
+        capabilities = meta["harness2"]["capabilities"]
+        self.assertEqual(capabilities["check"], "fallback")
+        self.assertEqual(capabilities["candidates"]["A"]["capability"], "unknown")
+        self.assertIsNone(capabilities["candidates"]["A"]["level"])
+        self.assertEqual(capabilities["assembler"]["capability"], "known")
+        self.assertTrue(
+            any(
+                "capability unknown" in str(call.args[0])
+                for call in log_mock.call_args_list
+                if call.args
+            )
+        )
+
+    def test_production_chain_with_unleveled_subq_runs_via_fallback(self) -> None:
+        """Боевой model_chain.json (subq первым): не exit 2, а fallback-ранг.
+
+        У `subq-savant-1.4` нет уровня в MODEL_CAPABILITY_LEVELS; Harness²
+        обязан предупредить, записать `capability=unknown` и продолжить.
+        DECISION `MERGED` без патча не исполняется: публикуется кандидат из
+        детерминированного ранга.
+        """
+        production_chain = json.loads(
+            (
+                Path(__file__).resolve().parents[1] / "scripts" / "model_chain.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.write_chain(production_chain)
+        with mock.patch.object(run_chain, "log") as log_mock:
+            rc = self.run_main(
+                self.fake_runner(
+                    [], assembler_decision="DECISION: MERGED\nno assembler patch"
+                )
+            )
+        self.assertEqual(rc, 0)
+        meta = self.read_meta()
+        self.assertEqual(meta["status"], "success")
+        capabilities = meta["harness2"]["capabilities"]
+        self.assertEqual(capabilities["check"], "fallback")
+        self.assertEqual(capabilities["assembler"]["model"], "subq-savant-1.4")
+        self.assertEqual(capabilities["assembler"]["capability"], "unknown")
+        self.assertIsNone(capabilities["assembler"]["level"])
+        # DECISION не исполняется вслепую: без патча MERGED уходит в fallback.
+        self.assertEqual(meta["harness2"]["decision_source"], "fallback")
+        self.assertIn(
+            meta["harness2"]["final_patch_source"], ("A", "B")
+        )
+        self.assertEqual(
+            (self.out / "patch.diff").read_bytes(),
+            (
+                self.run_dir()
+                / meta["harness2"]["final_patch_source"]
+                / "patch.diff"
+            ).read_bytes(),
+        )
+        self.assertTrue(
+            any(
+                "capability unknown" in str(call.args[0])
+                for call in log_mock.call_args_list
+                if call.args
+            )
+        )
 
     # ------------------------------------------------------------- preflight
     def test_preflight_runs_for_all_three_routes_first(self) -> None:
