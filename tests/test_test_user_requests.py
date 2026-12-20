@@ -2168,6 +2168,17 @@ class RepoRenameTableValidationTest(unittest.TestCase):
             len([item for item in problems if item.startswith("malformed")]), 3
         )
 
+    def test_all_dots_segment_is_rejected(self) -> None:
+        # review69 follow-up: "..." matches the character class but is never
+        # a repository name; pin the extra segment check in _valid_repo_name.
+        self.assertFalse(tur._valid_repo_name("..."))
+        self.assertFalse(tur._valid_repo_name("o/..."))
+        self.assertTrue(tur._valid_repo_name("o/.github"))
+        self.assertEqual(
+            tur.validate_repo_renames({"o/a": "..."}),
+            ["malformed rename name: 'o/a' -> '...'"],
+        )
+
     def test_self_rename_is_reported_case_insensitively(self) -> None:
         self.assertEqual(
             tur.validate_repo_renames({"o/a": "O/A"}), ["self rename: o/a"]
@@ -2219,6 +2230,15 @@ class RepoRenameTableValidationTest(unittest.TestCase):
         for value in (None, 0, False, "", "   "):
             self.assertEqual(tur.canonical_repo(value), "")
             self.assertFalse(tur.same_repo(value, "o/core", current="o/core"))
+
+    def test_canonical_key_falsy_is_empty(self) -> None:
+        # review69 follow-up: canonical_repo pre-normalizes, so only a direct
+        # call pins the str(name or "") guard of _canonical_repo_key itself.
+        for value in (None, 0, False, "", "   "):
+            self.assertEqual(tur._canonical_repo_key(value), "")
+        self.assertEqual(
+            tur._canonical_repo_key(" Harness-Core "), "harness-core"
+        )
 
 
 class NumberCoercionTest(unittest.TestCase):
