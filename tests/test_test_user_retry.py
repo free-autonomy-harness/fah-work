@@ -421,6 +421,98 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertEqual(used, "b")
         self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
 
+    # 8
+    def test_url_error_is_not_a_breaker_signal_and_resets_streak(self) -> None:
+        # URLError: retryable, но не 5xx/timeout → breaker не считает и сбрасывает
+        # streak. Мутации «network считается» и «streak не сбрасывается» ловятся
+        # тем, что второй 503 (модель b) не должен открыть breaker.
+        transport, (content, used, errors) = self.run_chain(
+            [
+                _http_error(503),
+                urllib.error.URLError("dns boom"),
+                _http_error(503),
+                "ok",
+            ],
+            models=("a", "b"),
+        )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual(
+            [call["model"] for call in transport.calls], ["a", "a", "b", "b"],
+        )
+        self.assertTrue(any("network" in error for error in errors))
+
+    # 9
+    def test_connection_error_is_not_a_breaker_signal_and_resets_streak(self) -> None:
+        # ConnectionError (OSError) классифицируется как permanent, но это
+        # по-прежнему не недоступность провайдера: breaker её не считает и
+        # сбрасывает streak.
+        transport, (content, used, errors) = self.run_chain(
+            [
+                _http_error(503),
+                ConnectionError("connection reset"),
+                _http_error(503),
+                "ok",
+            ],
+            models=("a", "b"),
+        )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual(
+            [call["model"] for call in transport.calls], ["a", "a", "b", "b"],
+        )
+
+    # 10
+    def test_401_and_403_reset_streak(self) -> None:
+        # 401/403: endpoint ответил (ключ отклонён) → streak сброшен, breaker
+        # не открывается на следующем 503.
+        for status in (401, 403):
+            with self.subTest(status=status):
+                transport, (content, used, errors) = self.run_chain(
+                    [
+                        _http_error(503),
+                        _http_error(status),
+                        _http_error(503),
+                        "ok",
+                    ],
+                    models=("a", "b"),
+                )
+                self.assertEqual((content, used), ("ok", "b"))
+                self.assertEqual(
+                    [call["model"] for call in transport.calls],
+                    ["a", "a", "b", "b"],
+                )
+
+    # 11
+    def test_answered_response_with_empty_content_resets_streak(self) -> None:
+        # HTTP 200 с пустым content: endpoint ответил → streak сброшен.
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(503), "", _http_error(503), "ok"],
+            models=("a", "b"),
+        )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertTrue(any("empty content" in error for error in errors))
+
+    # 12
+    def test_unparseable_verdict_resets_streak(self) -> None:
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(503), "garbage", _http_error(503), "ok"],
+            models=("a", "b"),
+            is_valid=lambda text: text == "ok",
+        )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertTrue(any("unparseable verdict" in error for error in errors))
+
+    # 13
+    def test_streak_is_shared_across_models(self) -> None:
+        # Контракт: streak общий на цепочку (провайдер один), не per-model:
+        # два 5xx от разных моделей подряд открывают breaker.
+        with mock.patch.object(tu, "REVIEW_ATTEMPTS", 1):
+            transport, exc = self.run_chain_failing(
+                [_http_error(503), _http_error(503), "ok"],
+                models=("a", "b", "c"),
+            )
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "b"])
+        self.assertIn("not tried (circuit breaker open): c", str(exc))
+
 
 if __name__ == "__main__":
     unittest.main()
