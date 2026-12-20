@@ -13,8 +13,7 @@
 2. `z-ai/glm-5.3-flash` — GLM 5.3 Flash
 3. `minimaxai/minimax-m3.1-flash` — MiniMax M3.1 Flash
 4. `thinkingmachines/inkling-2-small` — Inkling 2 Small
-5. `mistralai/mistral-large-4-1t-a52b` — Mistral Large 4
-6. `nvidia/nemotron-3.5-super-vl-120b-a12b` — Nemotron 3.5 Super VL 120B A12B
+5. `nvidia/nemotron-3.5-super-vl-120b-a12b` — Nemotron 3.5 Super VL 120B A12B
 
 Fallback сохраняет накопленные правки и передаёт следующей модели ограниченный
 redacted handoff (`harness-state`, список файлов, хвост лога). Общий бюджет
