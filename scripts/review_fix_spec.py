@@ -55,7 +55,7 @@ OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 URL_RE = re.compile(r"https?://[^\s]+")
-CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 SAME_HEAD_RULE = (
     "Тот же SHA не повторять: новый head обязан отличаться от ревьюируемого "
@@ -144,13 +144,18 @@ def find_forbidden_forms(text: str) -> list[str]:
 
 
 def normalize_sha(value: object, field: str = "head_sha") -> str:
-    """Exact 40-hex lowercase SHA; сокращённые/верхние формы отвергаются."""
+    """Exact 40-hex lowercase SHA; сокращённые/верхние формы отвергаются.
+
+    Без strip: «exact» означает exact -- пробелы и переводы строки вокруг SHA
+    тоже невалидны.
+    """
     _require(
         isinstance(value, str),
         f"{field} must be an exact 40-hex lowercase commit SHA "
         f"(got {_describe(value)})",
     )
-    text = value.strip()
+    assert isinstance(value, str)
+    text = value
     _require(
         bool(SHA_RE.fullmatch(text)),
         f"{field} must be an exact 40-hex lowercase commit SHA "
@@ -213,14 +218,13 @@ def validate_repo(
     if expected_owner:
         _require(
             owner.casefold() == str(expected_owner).strip().casefold(),
-            f"{field} {repo} belongs to owner {owner!r}, "
-            f"expected {str(expected_owner).strip()!r}",
+            f"{field} belongs to a different owner than expected",
         )
     if expected_repo:
         expected = validate_repo(expected_repo, field="expected_repo")
         _require(
             repo.casefold() == expected.casefold(),
-            f"{field} {repo} does not match expected repository {expected}",
+            f"{field} does not match expected repository",
         )
     return repo
 
@@ -327,6 +331,11 @@ def load_spec(path: str | Path) -> dict[str, Any]:
         raise ReviewFixSpecError(
             f"spec is not valid JSON: {exc.msg} at line {exc.lineno} "
             f"column {exc.colno}"
+        ) from None
+    except (UnicodeDecodeError, ValueError) as exc:
+        # Байты могут быть не UTF-8; содержимое не эхуем.
+        raise ReviewFixSpecError(
+            f"spec is not valid UTF-8 JSON ({type(exc).__name__})"
         ) from None
     return extract_spec(payload)
 

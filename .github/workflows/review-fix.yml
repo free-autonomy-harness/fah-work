@@ -144,6 +144,11 @@ jobs:
           python3 - "$ARTIFACT_REPO" "$OWNER" <<'PY' >> "$GITHUB_OUTPUT"
           import sys
 
+          # Шаги исполняются из GITHUB_WORKSPACE, а чекаут fah-work лежит в
+          # work/: без этого sys.path[0] -- корень workspace и scripts.*
+          # не импортируется.
+          sys.path.insert(0, "work")
+
           from scripts.repo_scope import validate_repo
 
           # Artifact-токен только читает (actions: read), поэтому immune-list
@@ -174,23 +179,31 @@ jobs:
           github-token: ${{ steps.artifact-token.outputs.token || secrets.GITHUB_TOKEN }}
           path: artifact
 
-      - name: Materialize spec
-        env:
-          MODE: ${{ steps.source.outputs.mode }}
+      - name: Materialize inline spec
+        if: steps.source.outputs.mode == 'inline'
         run: |
           set -euo pipefail
           mkdir -p out
-          if [ "$MODE" = "inline" ]; then
-            if [ -n "${SPEC_JSON//[[:space:]]/}" ]; then
-              printf '%s' "$SPEC_JSON" > out/spec.input.json
-            else
-              printf '%s' "$SPEC_OBJECT" > out/spec.input.json
-            fi
+          if [ -n "${SPEC_JSON//[[:space:]]/}" ]; then
+            printf '%s' "$SPEC_JSON" > out/spec.input.json
           else
-            python3 - <<'PY'
+            printf '%s' "$SPEC_OBJECT" > out/spec.input.json
+          fi
+
+      - name: Extract spec from artifact
+        if: steps.source.outputs.mode == 'artifact'
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 - <<'PY'
           import json
           import sys
           from pathlib import Path
+
+          # Шаги исполняются из GITHUB_WORKSPACE, а чекаут fah-work лежит в
+          # work/: без этого sys.path[0] -- корень workspace и scripts.*
+          # не импортируется (artifact-режим падал с ModuleNotFoundError).
+          sys.path.insert(0, "work")
 
           from scripts.review_fix_spec import ReviewFixSpecError, extract_spec
 
@@ -219,7 +232,6 @@ jobs:
           )
           print(f"review-fix spec extracted from {path}")
           PY
-          fi
 
       - name: Validate review-fix spec
         id: validate
@@ -296,6 +308,14 @@ jobs:
               problems.append("PR head ref differs from spec head_ref")
           if str((base.get("repo") or {}).get("full_name") or "").casefold() != repo.casefold():
               problems.append("PR base repository does not match the spec repo")
+          spec_base = os.environ.get("BASE_SHA", "")
+          if spec_base and str(base.get("sha") or "") != spec_base:
+              # База PR может уехать вперёд между выпуском спеки и запуском:
+              # это не staleness (head проверяется точно), поэтому warning.
+              print(
+                  f"::warning::review-fix PR base moved: spec base_sha {spec_base}, "
+                  f"live base {base.get('sha')} (head is exact-checked)"
+              )
           for problem in problems:
               print(f"::error::review-fix PR check: {problem}")
           if problems:
@@ -357,7 +377,10 @@ jobs:
           exit 1
 
       - name: Upload review-fix context
-        if: always()
+        # Только валидированный контекст: при падении валидации сырой
+        # out/spec.input.json не заливается. always() -- потому что шаг
+        # блокера выше намеренно падает, а контекст нужен.
+        if: always() && steps.validate.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: review-fix-context

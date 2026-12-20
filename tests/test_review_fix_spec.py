@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -153,7 +155,7 @@ class InvalidSpecTest(unittest.TestCase):
         self.assert_invalid(spec(action="cap-reached"), "cap")
 
     def test_non_40_hex_head(self) -> None:
-        for bad in ("abc1234", HEAD.upper(), "g" * 40, HEAD + "a", 123, None):
+        for bad in ("abc1234", HEAD.upper(), "g" * 40, HEAD + "a", HEAD + "\n", 123, None):
             with self.subTest(bad=bad):
                 self.assert_invalid(spec(head_sha=bad), "head_sha")
 
@@ -161,16 +163,20 @@ class InvalidSpecTest(unittest.TestCase):
         self.assert_invalid(spec(head_sha="0" * 40), "null SHA")
 
     def test_foreign_repo(self) -> None:
-        self.assert_invalid(
-            spec(repo="evil-owner/fah-work"),
-            "expected",
-            expected_owner="free-autonomy-harness",
-        )
-        self.assert_invalid(
-            spec(repo="free-autonomy-harness/fah-core"),
-            "does not match expected repository",
-            expected_repo="free-autonomy-harness/fah-work",
-        )
+        with self.assertRaises(ReviewFixSpecError) as ctx:
+            validate_spec(
+                spec(repo="evil-owner/fah-work"),
+                expected_owner="free-autonomy-harness",
+            )
+        self.assertIn("different owner", str(ctx.exception))
+        self.assertNotIn("evil-owner", str(ctx.exception))
+        with self.assertRaises(ReviewFixSpecError) as ctx:
+            validate_spec(
+                spec(repo="free-autonomy-harness/fah-core"),
+                expected_repo="free-autonomy-harness/fah-work",
+            )
+        self.assertIn("does not match expected repository", str(ctx.exception))
+        self.assertNotIn("fah-core", str(ctx.exception))
 
     def test_malformed_repo(self) -> None:
         for bad in ("no-slash", "a/b/c", "owner/", "/name", "-bad/name", "a/ b"):
@@ -193,7 +199,9 @@ class InvalidSpecTest(unittest.TestCase):
         )
 
     def test_control_characters(self) -> None:
-        self.assert_invalid(spec(summary="bad \x1b[31m color"), "control")
+        for bad in ("bad \x1b[31m color", "carriage\rreturn", "bell\x07"):
+            with self.subTest(bad=bad):
+                self.assert_invalid(spec(summary=bad), "control")
 
     def test_text_too_long(self) -> None:
         self.assert_invalid(spec(summary="x" * 8001), "too long")
@@ -332,6 +340,14 @@ class PayloadTest(unittest.TestCase):
                 load_spec(path)
             self.assertIn("too large", str(ctx.exception))
 
+    def test_load_spec_invalid_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            path.write_bytes(b'{"repo": "\xff\xfe"}')
+            with self.assertRaises(ReviewFixSpecError) as ctx:
+                load_spec(path)
+            self.assertIn("UTF-8", str(ctx.exception))
+
 
 class DispatchPayloadTest(unittest.TestCase):
     """Строгий контракт core: repository_dispatch review-fix."""
@@ -404,6 +420,79 @@ class DispatchPayloadTest(unittest.TestCase):
         del payload["spec"]
         with self.assertRaises(ReviewFixSpecError):
             extract_spec(payload)
+
+
+WORKFLOW = ROOT / ".github" / "workflows" / "review-fix.yml"
+
+
+def workflow_step(name: str) -> str:
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for step in doc["jobs"]["review-fix"]["steps"]:
+        if step.get("name") == name:
+            return step["run"]
+    raise AssertionError(f"workflow step not found: {name}")
+
+
+class WorkflowStepsTest(unittest.TestCase):
+    """Шаги workflow гоняются в фейковом workspace: work/ + artifact/.
+
+    Регрессия: шаги исполняются из GITHUB_WORKSPACE, а fah-work чекаутится в
+    work/; импорт scripts.* из heredoc без sys.path.insert падал с
+    ModuleNotFoundError в artifact-режиме.
+    """
+
+    def fake_workspace(self, root: Path) -> None:
+        (root / "work").symlink_to(ROOT, target_is_directory=True)
+        (root / "artifact").mkdir()
+
+    def run_step(
+        self, name: str, root: Path, **env: str
+    ) -> subprocess.CompletedProcess:
+        merged = dict(os.environ)
+        merged.pop("PYTHONPATH", None)
+        merged.update(env)
+        return subprocess.run(
+            ["bash", "-c", workflow_step(name)],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            env=merged,
+            check=False,
+        )
+
+    def test_extract_spec_from_artifact_resolves_work_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            (root / "artifact" / "manual-dev-merge-result.json").write_text(
+                json.dumps({"review_fix_spec": spec()}), encoding="utf-8"
+            )
+            result = self.run_step("Extract spec from artifact", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = json.loads(
+                (root / "out" / "spec.input.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(written["head_sha"], HEAD)
+
+    def test_resolve_artifact_repository_resolves_work_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            output = root / "github_output"
+            output.write_text("", encoding="utf-8")
+            result = self.run_step(
+                "Resolve artifact repository",
+                root,
+                ARTIFACT_REPO="free-autonomy-harness/fah-manage-settings",
+                OWNER="free-autonomy-harness",
+                GITHUB_OUTPUT=str(output),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = output.read_text(encoding="utf-8")
+            self.assertIn(
+                "repo=free-autonomy-harness/fah-manage-settings", written
+            )
+            self.assertIn("name=fah-manage-settings", written)
 
 
 class CliTest(unittest.TestCase):
