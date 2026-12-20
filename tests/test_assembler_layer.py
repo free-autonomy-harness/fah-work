@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -361,6 +363,50 @@ class RunCandidatesTest(unittest.TestCase):
         with self.assertRaises(AssemblerLayerError):
             run_candidates((plan("A"),), executor)
         self.assertEqual(started, [])
+
+    def test_timeout_bounds_wall_clock(self):
+        release = threading.Event()
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            release.wait(timeout=5)
+            return outcome(
+                candidate.name, model=candidate.model, strategy=candidate.strategy
+            )
+
+        started = time.monotonic()
+        try:
+            with self.assertRaisesRegex(
+                AssemblerLayerError, r"did not finish.*: A, B"
+            ):
+                run_candidates(plans(), executor, timeout=0.2)
+        finally:
+            release.set()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 0.2 + 1.0, f"timeout not honored: {elapsed:.2f}s")
+
+    def test_timeout_error_names_unfinished_candidates(self):
+        release = threading.Event()
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "B":
+                release.wait(timeout=5)
+            return outcome(candidate.name)
+
+        try:
+            with self.assertRaisesRegex(AssemblerLayerError, r"seconds: B$"):
+                run_candidates(plans(), executor, timeout=0.2)
+        finally:
+            release.set()
+
+    def test_timeout_must_be_finite_positive(self):
+        for bad in (0, -1, -0.5, True, "1", float("nan"), float("inf"), float("-inf")):
+            with self.subTest(timeout=bad):
+                with self.assertRaisesRegex(AssemblerLayerError, "timeout"):
+                    run_candidates(
+                        plans(),
+                        lambda candidate: outcome(candidate.name),
+                        timeout=bad,  # type: ignore[arg-type]
+                    )
 
 
 class ParseDecisionTest(unittest.TestCase):
@@ -731,15 +777,19 @@ class LoadHarness2ContractTest(unittest.TestCase):
         self.assertEqual(decision.decision, "B")
         self.assertEqual(decision.source, "assembler")
 
-    def test_incomplete_contract_returns_none(self):
+    def test_incomplete_contract_fails_closed(self):
         source = "def decide(results, assembler=None):\n    return None\n"
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsNone(load_harness2_contract(self._write(tmp, source)))
+            with self.assertRaisesRegex(AssemblerLayerError, "missing"):
+                load_harness2_contract(self._write(tmp, source))
+            self.assertNotIn("_fah_work_harness2_contract", sys.modules)
 
-    def test_import_error_returns_none(self):
+    def test_import_error_fails_closed(self):
         source = "raise RuntimeError('broken contract')\n"
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsNone(load_harness2_contract(self._write(tmp, source)))
+            with self.assertRaisesRegex(AssemblerLayerError, "failed to import"):
+                load_harness2_contract(self._write(tmp, source))
+            self.assertNotIn("_fah_work_harness2_contract", sys.modules)
 
 
 class SelectFinalPatchTest(unittest.TestCase):
