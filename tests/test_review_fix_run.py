@@ -56,12 +56,16 @@ class FakeTransport:
         implement_answer: str = "changed README",
         implement=None,
         fail_calls: set[int] | None = None,
+        empty_calls: set[int] | None = None,
+        no_edit_calls: set[int] | None = None,
     ) -> None:
         self.workspace = workspace
         self.plan = plan
         self.implement_answer = implement_answer
         self.implement = implement
         self.fail_calls = fail_calls or set()
+        self.empty_calls = empty_calls or set()
+        self.no_edit_calls = no_edit_calls or set()
         self.calls: list[dict] = []
 
     def __call__(self, cmd, **kwargs):
@@ -86,10 +90,16 @@ class FakeTransport:
                 stdout=json.dumps(init) + "\n",
                 stderr="boom",
             )
+        if index in self.empty_calls:
+            # exit=0 без событий/ответа: run_route повторит legacy-режим,
+            # answer-файла не появится.
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=0, stdout="", stderr=""
+            )
         if phase == "plan":
             answer = self.plan
         else:
-            if self.implement is not None:
+            if self.implement is not None and index not in self.no_edit_calls:
                 self.implement(self.workspace)
             answer = self.implement_answer
         if answer is None:
@@ -212,6 +222,19 @@ class ReviewFixRunTest(unittest.TestCase):
 
         kwargs.setdefault("implement", implement)
         return FakeTransport(workspace=self.workspace, **kwargs)
+
+    def two_route_chain(self) -> Path:
+        chain = self.root / "chain-two.json"
+        chain.write_text(
+            json.dumps(
+                [
+                    make_route("first-route", run_chain.NVIDIA_GLM53_FLASH),
+                    make_route("second-route", run_chain.NVIDIA_MINIMAX_M31_FLASH),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        return chain
 
     # -- happy path ------------------------------------------------------
 
@@ -338,6 +361,27 @@ class ReviewFixRunTest(unittest.TestCase):
         self.assertEqual(fake.calls, [])
         self.assertIn("base_sha", self.result()["error"])
 
+    def test_expected_base_sha_without_task_base_is_fail_closed(self) -> None:
+        """Нет base_sha в task -- не записываем expected в результат молча."""
+        code, fake = self.run_main(
+            self.make_task(), extra=("--expected-base-sha", "d" * 40)
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(fake.calls, [])
+        result = self.result()
+        self.assertIn("no base_sha", result["error"])
+        self.assertIsNone(result["base_sha"])
+
+    def test_expected_base_sha_match_is_recorded(self) -> None:
+        task = self.make_task(base_sha="d" * 40)
+        code, _ = self.run_main(
+            task,
+            transport=self.success_transport(),
+            extra=("--expected-base-sha", "d" * 40),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(self.result()["base_sha"], "d" * 40)
+
     # -- garbage / capped ------------------------------------------------
 
     def test_garbage_task_is_rejected_without_model_call(self) -> None:
@@ -370,6 +414,20 @@ class ReviewFixRunTest(unittest.TestCase):
                 self.assertEqual(fake.calls, [])
                 self.assertIn("cap", self.result()["error"])
 
+    def test_oversized_task_is_rejected_before_read(self) -> None:
+        oversized = self.root / "oversized.json"
+        oversized.write_bytes(
+            b"{" + b" " * (review_fix_run.MAX_TASK_BYTES + 10) + b"}"
+        )
+        with mock.patch.object(
+            Path,
+            "open",
+            side_effect=AssertionError("oversized task must not be read"),
+        ):
+            with self.assertRaises(review_fix_run.ReviewFixRunError) as ctx:
+                review_fix_run.load_task(oversized)
+        self.assertIn("too large", str(ctx.exception))
+
     def test_forbidden_secret_form_is_not_echoed(self) -> None:
         token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" + "KLMNOP"
         task = self.make_task()
@@ -393,6 +451,34 @@ class ReviewFixRunTest(unittest.TestCase):
         self.assertIn("empty patch", result["error"])
         self.assertIsNone(result["patch"])
         self.assertFalse((self.out / "patch.diff").exists())
+
+    def test_empty_answer_falls_back_to_next_route(self) -> None:
+        """exit=0 без answer -- не успех: план уходит на следующий маршрут."""
+        transport = self.success_transport(empty_calls={0, 1})
+        code, fake = self.run_main(
+            self.make_task(), transport=transport, chain=self.two_route_chain()
+        )
+
+        self.assertEqual(code, 0)
+        phases = self.result()["phases"]
+        self.assertEqual(phases[0]["route"], "second-route")
+        self.assertEqual(len(phases[0]["attempts"]), 2)
+        self.assertEqual(phases[0]["attempts"][0]["exit"], 0)
+        self.assertIn("no final answer", phases[0]["attempts"][0]["error"])
+
+    def test_empty_patch_falls_back_to_next_route(self) -> None:
+        """exit=0 без patch -- не успех: implement уходит на следующий маршрут."""
+        transport = self.success_transport(no_edit_calls={1})
+        code, _ = self.run_main(
+            self.make_task(), transport=transport, chain=self.two_route_chain()
+        )
+
+        self.assertEqual(code, 0)
+        phases = self.result()["phases"]
+        self.assertEqual(phases[1]["route"], "second-route")
+        self.assertEqual(len(phases[1]["attempts"]), 2)
+        self.assertIn("empty patch", phases[1]["attempts"][0]["error"])
+        self.assertIn("+fixed", self.patch_text())
 
     def test_plan_without_answer_stops_before_implement(self) -> None:
         transport = FakeTransport(workspace=self.workspace, plan=None)

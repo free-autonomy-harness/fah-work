@@ -22,6 +22,9 @@ CLI::
 ``--base`` -- checkout ветки PR ровно на ревьюируемом ``head_sha``: exact-head
 проверяется по task и по ``git rev-parse HEAD`` (и по ``--expected-head``, если
 workflow передал head живого PR). Патч считается относительно этого checkout.
+
+``--expected-base-sha`` сверяется с ``base_sha`` из task: при отсутствии
+``base_sha`` в task -- fail-closed, значение не записывается в результат.
 """
 from __future__ import annotations
 
@@ -29,8 +32,10 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -394,8 +399,23 @@ def load_task(
     expected_repo: str | None = None,
     expected_owner: str | None = None,
 ) -> dict[str, Any]:
-    """Прочитать task JSON с лимитом размера (без эха содержимого)."""
-    raw = Path(path).read_bytes()
+    """Прочитать task JSON с лимитом размера (без эха содержимого).
+
+    Размер проверяется ДО чтения (stat), а чтение ограничено MAX_TASK_BYTES+1:
+    огромный файл не попадает в память ни целиком, ни гонкой «вырос между
+    stat и read».
+    """
+    task_path = Path(path)
+    try:
+        size = task_path.stat().st_size
+    except OSError as exc:
+        raise ReviewFixRunError(f"cannot read task file: {exc}") from None
+    _require(
+        size <= MAX_TASK_BYTES,
+        f"task file is too large ({size} bytes > {MAX_TASK_BYTES})",
+    )
+    with task_path.open("rb") as handle:
+        raw = handle.read(MAX_TASK_BYTES + 1)
     _require(
         len(raw) <= MAX_TASK_BYTES,
         f"task file is too large ({len(raw)} bytes > {MAX_TASK_BYTES})",
@@ -593,12 +613,19 @@ def run_phase(
     timeout: int,
     image: str,
     seed: int | None,
+    check: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """Один этап (plan/implement) с fallback по маршрутам через run_chain.
 
     Первый маршрут этапа стартует с чистого checkout'а (reset=True), следующие
     продолжают накопленные правки и получают handoff. Это та же семантика,
     что у run_chain._main, но без issue: модель вызывается через run_route.
+
+    ``check`` -- приёмка результата маршрута (как verify/make_patch у _main):
+    exit=0 сам по себе успехом не считается. Если check бросил
+    ReviewFixRunError/ChainError (пустой answer, пустой patch), попытка
+    помечается ошибкой и цепочка идёт к следующему маршруту. Возвращённое
+    check значение кладётся в ``artifact`` результата фазы.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     attempts: list[dict[str, Any]] = []
@@ -639,12 +666,26 @@ def run_phase(
         attempt["kind"] = "route"
         attempts.append(attempt)
         if attempt.get("exit") == 0:
+            artifact = None
+            if check is not None:
+                try:
+                    artifact = check(route)
+                except (ReviewFixRunError, run_chain.ChainError) as exc:
+                    # exit=0 без пригодного результата -- не успех: следующий
+                    # маршрут продолжит с накопленного workspace.
+                    attempt["error"] = str(exc)
+                    run_chain.log(
+                        f"{name}: route {route['name']} produced nothing usable: "
+                        f"{run_chain.redact(str(exc))}"
+                    )
+                    continue
             return {
                 "name": name,
                 "status": "success",
                 "route": route["name"],
                 "model": route["model"],
                 "attempts": [_attempt_summary(a) for a in attempts],
+                "artifact": artifact,
                 "error": None,
             }
     return {
@@ -655,6 +696,14 @@ def run_phase(
         "attempts": [_attempt_summary(a) for a in attempts],
         "error": "all routes failed",
     }
+
+
+def _phase_error(phase: dict[str, Any]) -> str:
+    """Причина провала фазы: последняя ошибка попытки, иначе общий статус."""
+    for attempt in reversed(phase.get("attempts") or []):
+        if attempt.get("error"):
+            return str(attempt["error"])
+    return str(phase.get("error") or "all routes failed")
 
 
 def read_phase_answer(out_dir: Path, route_name: str) -> str:
@@ -747,7 +796,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--expected-base-sha",
         default="",
-        help="live PR base from the workflow; must match the task base_sha",
+        help=(
+            "live PR base from the workflow; requires base_sha in the task "
+            "and must match it exactly (fail-closed, never recorded unverified)"
+        ),
     )
     parser.add_argument("--expected-repo", default="")
     parser.add_argument("--expected-owner", default="")
@@ -781,12 +833,17 @@ def _main(argv: list[str] | None = None) -> int:
         expected_base = args.expected_base_sha.strip()
         if expected_base:
             expected_base = normalize_sha(expected_base, "expected base_sha")
+            # Семантика fail-closed: без base_sha в task сверять не с чем,
+            # поэтому значение не записывается в результат «как есть».
             _require(
-                task.get("base_sha") is None
-                or expected_base == task["base_sha"],
+                task.get("base_sha") is not None,
+                "task has no base_sha: refusing --expected-base-sha "
+                "instead of recording it unverified",
+            )
+            _require(
+                expected_base == task["base_sha"],
                 "expected base_sha does not match the task base_sha",
             )
-            result["base_sha"] = task.get("base_sha") or expected_base
 
         base = Path(args.base).resolve()
         checkout_head = git_head(base)
@@ -811,16 +868,27 @@ def _main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             image=args.image,
             seed=seed,
+            check=lambda route: read_phase_answer(plan_dir, route["name"]),
         )
+        plan_answer = plan.pop("artifact", None)
         result["phases"].append(plan)
         if plan["status"] != "success":
-            raise ReviewFixRunError("plan phase failed: all routes failed")
+            raise ReviewFixRunError(f"plan phase failed: {_phase_error(plan)}")
 
-        plan_text = read_phase_answer(plan_dir, str(plan["route"]))
+        plan_text = str(plan_answer or "")
         (out / "plan.md").write_text(
             run_chain.redact(plan_text) + "\n", encoding="utf-8"
         )
         result["plan"] = "plan.md"
+
+        implement_dir = out / "implement"
+
+        def check_implement(route: dict[str, Any]) -> dict[str, Any]:
+            """Exit=0 недостаточно: должен получиться непустой применимый patch."""
+            candidate = implement_dir / "patch.diff"
+            candidate.unlink(missing_ok=True)
+            patch, files = run_chain.make_patch(base, workspace, candidate)
+            return {"patch": str(patch), "files": list(files)}
 
         implement = run_phase(
             "implement",
@@ -832,24 +900,30 @@ def _main(argv: list[str] | None = None) -> int:
             routes,
             base=base,
             workspace=workspace,
-            out_dir=out / "implement",
+            out_dir=implement_dir,
             timeout=args.timeout,
             image=args.image,
             seed=seed,
+            check=check_implement,
         )
+        implement_artifact = implement.pop("artifact", None)
         result["phases"].append(implement)
         if implement["status"] != "success":
-            raise ReviewFixRunError("implement phase failed: all routes failed")
+            raise ReviewFixRunError(
+                f"implement phase failed: {_phase_error(implement)}"
+            )
+        if not isinstance(implement_artifact, dict):
+            raise ReviewFixRunError("implement phase returned no patch artifact")
 
         patch_path = out / "patch.diff"
         patch_path.unlink(missing_ok=True)
-        patch, files = run_chain.make_patch(base, workspace, patch_path)
+        shutil.copyfile(Path(implement_artifact["patch"]), patch_path)
         result.update(
             {
                 "status": "success",
-                "patch": patch.name,
-                "patch_sha256": run_chain.sha256(patch),
-                "files": list(files),
+                "patch": patch_path.name,
+                "patch_sha256": run_chain.sha256(patch_path),
+                "files": list(implement_artifact["files"]),
                 "error": None,
             }
         )
