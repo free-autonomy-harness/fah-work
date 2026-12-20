@@ -69,6 +69,17 @@ if [[ -z "${MONITOR_API_KEY}" ]]; then
     echo "[run_agent] ${MONITOR_KEY_ENV} not set, subagent monitor disabled"
 else
     echo "[run_agent] Starting subagent monitor..."
+    # Harness² (T122): кандидаты и assembler работают в отдельных workspace,
+    # поэтому монитор слушает и их. Каталоги создаёт run_chain позже: монитор
+    # пропускает ещё не существующие пути и подхватывает их в poll-цикле.
+    MONITOR_WORKSPACE_ARGS=(--workspace "${WORKSPACE}")
+    if [[ -n "${HARNESS2_ENABLED:-}" && "${HARNESS2_ENABLED}" != "0" ]]; then
+        MONITOR_WORKSPACE_ARGS+=(
+            --workspace "${WORKSPACE}-harness2-A"
+            --workspace "${WORKSPACE}-harness2-B"
+            --workspace "${WORKSPACE}-harness2-assembler"
+        )
+    fi
     MONITOR_CHAIN_ARGS=(--chain "${HERMES_CHAIN_FILE}")
     if [[ -n "${HERMES_SUBAGENT_MODEL:-}" ]]; then
         MONITOR_CHAIN_ARGS+=(--model "${HERMES_SUBAGENT_MODEL}")
@@ -89,7 +100,7 @@ else
         MONITOR_PARALLEL_ARGS+=(--max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL}")
     fi
     python3 "${SCRIPT_DIR}/subagent_monitor.py" \
-        --workspace "${WORKSPACE}" \
+        "${MONITOR_WORKSPACE_ARGS[@]}" \
         --api-key "${MONITOR_API_KEY}" \
         "${MONITOR_CHAIN_ARGS[@]}" \
         "${MONITOR_ROUTER_ARGS[@]}" \
