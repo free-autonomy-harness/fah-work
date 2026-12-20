@@ -393,10 +393,11 @@ SYSTEM_PROMPT = """\
   результат);
 - максимум 2 урока; если фактов недостаточно — верни {"lessons": []}.
 
-Схема урока (ровно эти поля):
+Схема урока (ровно эти поля; source_issue и provenance.issue включаются
+только если issue есть в FACTS):
 {"id": "...", "target": "...", "task_type": "...", "language": "...",
  "symptom": "...", "cause": "...", "action": "...", "verify_evidence": "...",
- "evidence_contrast": "...", "source_run": "run-...",
+ "evidence_contrast": "...", "source_run": "run-...", "source_issue": 123,
  "provenance": {"run": "run-..."},
  "created_at": "...", "ttl_days": 180, "outcomes": {"successes": 1, "failures": 0}}
 """
@@ -791,7 +792,34 @@ def extract_lesson(
             # выдуманный pr не должен подменять issue в require_provenance.
             lesson.pop("provenance", None)
             if provenance is not None:
+                # FACTS — источник правды: схема #67 принимает provenance.issue
+                # только вместе с совпадающим source_issue. Модель могла не
+                # вернуть опциональный source_issue — синхронизируем, иначе
+                # черновик пройдёт require_provenance (#45), но не загрузится
+                # retrieval'ом.
+                if issue is not None:
+                    lesson["source_issue"] = issue
                 lesson["provenance"] = dict(provenance)
+                if schema_has_provenance:
+                    # Стамп тоже валидируется: схема проверяет связку
+                    # provenance.run/issue ↔ source_run/source_issue.
+                    stamped, stamp_error = validate_lesson(
+                        lesson,
+                        run_id=run_id,
+                        issue=issue,
+                        target=target,
+                        memory=memory,
+                    )
+                    if stamped is None:
+                        quarantined.append(
+                            quarantine_lesson(
+                                raw,
+                                stamp_error or "invalid stamped provenance",
+                                quarantine_dir,
+                            )
+                        )
+                        continue
+                    lesson = stamped
             valid.append(lesson)
 
         if not valid:

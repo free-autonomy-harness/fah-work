@@ -375,18 +375,74 @@ class ProvenanceStampTest(unittest.TestCase):
         )
 
     def test_model_provenance_is_dropped_without_run_facts(self) -> None:
-        """F1: без run-данных в FACTS провенанс модели не сохраняется."""
+        """F1: без run-данных в FACTS провенанс модели не сохраняется.
+
+        Stub согласован со схемой #67 (run совпадает с source_run), поэтому
+        урок проходит валидацию и проверяется именно отбрасывание провенанса.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             artifact = write_artifact(root)
             self._extract(
                 root,
                 artifact,
-                lesson=valid_lesson(provenance={"run": "run-999"}),
+                lesson=valid_lesson(provenance={"run": f"run-{RUN_ID}"}),
                 structured_memory_dir=_provenance_memory_dir(root / "schema"),
             )
             data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
         self.assertNotIn("provenance", data["lessons"][0])
+
+    def test_final_draft_is_valid_under_provenance_schema(self) -> None:
+        """F2: стамп из FACTS даёт черновик, валидный под схемой #67, даже
+        если модель не вернула опциональный source_issue."""
+        without_issue = valid_lesson()
+        without_issue.pop("source_issue")
+        cases = {
+            "model with source_issue": valid_lesson(),
+            "model without source_issue": without_issue,
+        }
+        for name, lesson in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                self._extract(root, artifact, lesson=lesson, run_id=RUN_ID)
+                data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+                draft = data["lessons"][0]
+                self.assertEqual(draft["source_issue"], ISSUE)
+                self.assertEqual(
+                    draft["provenance"], {"run": f"run-{RUN_ID}", "issue": ISSUE}
+                )
+                validated, error = extractor.validate_lesson(
+                    draft, run_id=RUN_ID, issue=ISSUE, target=TARGET
+                )
+                self.assertIsNone(error)
+                self.assertIsNotNone(validated)
+
+    def test_stamped_provenance_is_validated(self) -> None:
+        """F2: провенанс из FACTS тоже проверяется схемой после стампа."""
+        original = extractor.provenance_from_facts
+
+        def broken(facts):
+            provenance = original(facts)
+            if provenance is not None:
+                provenance["issue"] = ISSUE + 1
+            return provenance
+
+        extractor.provenance_from_facts = broken
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                with self.assertRaises(extractor.ExtractError):
+                    self._extract(root, artifact, run_id=RUN_ID)
+                payloads = [
+                    json.loads(path.read_text(encoding="utf-8"))
+                    for path in (root / "quarantine").glob("*.json")
+                ]
+        finally:
+            extractor.provenance_from_facts = original
+        self.assertEqual(len(payloads), 1)
+        self.assertIn("provenance.issue must match source_issue", payloads[0]["error"])
 
     def test_draft_without_run_facts_has_no_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +459,8 @@ class ProvenanceStampTest(unittest.TestCase):
         self.assertEqual(coerced["provenance"]["issue"], ISSUE)
 
     def test_validator_rejects_bad_provenance(self) -> None:
+        """Не вакуумный: work-копия схемы знает provenance (fah-work#67)."""
+        self.assertIn("provenance", extractor.structured_memory.ALLOWED)
         cases = {
             "unknown key": {"run": f"run-{RUN_ID}", "unknown": 1},
             "missing run": {"issue": ISSUE},
@@ -748,7 +806,9 @@ class ExternalStructuredMemoryTest(unittest.TestCase):
             calls = (root / "fah-shell" / "external-calls.log").read_text(
                 encoding="utf-8"
             )
-            self.assertEqual(calls, "1\n")
+            # Две валидации: базовый урок и финальный черновик после стампа
+            # провенанса из FACTS (F2).
+            self.assertEqual(calls, "1\n1\n")
 
 
 if __name__ == "__main__":
