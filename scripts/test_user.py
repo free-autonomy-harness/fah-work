@@ -1844,6 +1844,7 @@ def annotate_findings(
                 continue
             # allow_regress: T74 доказал решение closed-запроса; кандидат
             # может создаваться как регрессия, memory-gate это не переопределяет.
+            regress_allowed = True
 
         # Repo-existence gate (#288): дешевле memory (без GET комментариев) и
         # идёт раньше неё. Pure create_repository при существующем/неизвестном

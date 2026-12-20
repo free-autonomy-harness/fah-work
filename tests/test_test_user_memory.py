@@ -663,6 +663,124 @@ class TaskRepoDispositionTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# T74 allow_regress vs memory gate
+# ---------------------------------------------------------------------------
+
+
+class RegressAllowedNotOverriddenTest(unittest.TestCase):
+    """Review fix: T74 ``allow_regress`` is final; memory never re-blocks it.
+
+    The head under review initialized ``regress_allowed = False`` and never
+    set it True, so a memory match could turn a proven T74 regression back
+    into ``create_blocked`` against the comment and the PR body.
+    """
+
+    TASK = {
+        "title": "Создать репозиторий проекта",
+        "details": "Нужен репозиторий проекта",
+        "key": "console.repo_creation",
+    }
+
+    class _Comments:
+        """WitnessCommentFetcher stand-in: per-ref comments, no network."""
+
+        def __init__(self, by_ref: dict[str, list[dict]]) -> None:
+            self.by_ref = by_ref
+
+        def comments_for(self, record) -> list[dict]:
+            return list(self.by_ref.get(record.ref, []))
+
+        def map_for(self, records) -> dict[str, list[dict]]:
+            return {
+                record.ref: self.comments_for(record)
+                for record in records
+                if record.state == "closed"
+            }
+
+    @staticmethod
+    def _proof() -> list[dict]:
+        return [
+            {
+                "user": {"login": tu.DEFAULT_BOT_LOGIN},
+                "body": (
+                    "## Harness: готово\n- PR: "
+                    "https://github.com/o/core/pull/7 (`deadbeef1234`)"
+                ),
+            }
+        ]
+
+    def _t74_ledger(self, task: dict):
+        identity = tur.request_identity(task, alias="console")
+        issue = _issue(
+            77,
+            f"[console] {task['title']}",
+            (
+                f"Родитель: {PARENT_REPO}#{PARENT_ISSUE}\n\n"
+                f"{tur.render_request_marker(identity)}"
+            ),
+            state="closed",
+            labels=[{"name": "target:console"}, {"name": "harness:done"}],
+            state_reason="completed",
+        )
+        return _ledger([issue])
+
+    def test_t74_allow_regress_is_not_overridden_by_memory_block(self) -> None:
+        task = dict(self.TASK)
+        ledger = self._t74_ledger(task)
+        # Memory claims the same work was already done without any proof;
+        # only the T74 decision (verified fix on #77) may decide here.
+        memory = _context(
+            _entry(
+                180,
+                self.TASK["title"],
+                tur.CLOSURE_COMPLETED,
+                key="console.other",
+            )
+        )
+        memory_results: dict[int, tum.MemoryDecision] = {}
+        findings = tu.annotate_findings(
+            {"verdict": "new_tasks", "tasks": [task]},
+            ledger,
+            dry_run=True,
+            alias="console",
+            witness_comments=self._Comments({"o/core#77": self._proof()}),
+            memory=memory,
+            repo_exists_value=False,
+            memory_mode="enforce",
+            memory_results=memory_results,
+        )
+        task_findings = [finding for finding in findings if finding.kind == "task"]
+        self.assertEqual(len(task_findings), 1)
+        self.assertEqual(task_findings[0].status, "would_create")
+        self.assertEqual(task_findings[0].reason, "")
+        # T74 already decided: memory-gate is not even consulted.
+        self.assertEqual(memory_results, {})
+
+    def test_memory_block_still_applies_without_t74_decision(self) -> None:
+        memory = _context(
+            _entry(
+                180,
+                self.TASK["title"],
+                tur.CLOSURE_COMPLETED,
+                key="console.other",
+            )
+        )
+        findings = tu.annotate_findings(
+            {"verdict": "new_tasks", "tasks": [dict(self.TASK)]},
+            _ledger([]),
+            dry_run=True,
+            alias="console",
+            memory=memory,
+            repo_exists_value=False,
+            memory_mode="enforce",
+        )
+        task_findings = [finding for finding in findings if finding.kind == "task"]
+        self.assertEqual(len(task_findings), 1)
+        self.assertEqual(task_findings[0].status, "create_blocked")
+        self.assertEqual(task_findings[0].reason, tur.UNRESOLVED_CLOSED_REASON)
+
+
+# ---------------------------------------------------------------------------
 # integration: main() with a fake GitHub and fake LLM
 # ---------------------------------------------------------------------------
 
