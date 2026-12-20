@@ -24,6 +24,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
@@ -67,7 +69,9 @@ class RepositoryChainTest(unittest.TestCase):
         self.assertEqual(first["provider"], "subq")
         self.assertEqual(first["model"], "subq-savant-1.4")
         self.assertEqual(first["key_env"], "SUBQ_API_KEY")
-        self.assertEqual(first["timeout_seconds"], 3300)
+        # 10 мин: остаток бюджета цепочки после 6 NVIDIA-маршрутов по 55 мин
+        # (340 - 330); сумма всех маршрутов не выходит за лимит job'а.
+        self.assertEqual(first["timeout_seconds"], 600)
         self.assertEqual(first["preflight_params"], {"reasoning_effort": "max"})
         self.assertEqual([r["provider"] for r in self.chain].count("subq"), 1)
 
@@ -103,6 +107,18 @@ class SubqEndpointTest(unittest.TestCase):
             os.environ, {"HARNESS_SUBQ_BASE_URL": "http://127.0.0.1:4000/v1/"}, clear=False
         ):
             self.assertEqual(run_chain.subq_base_url(), "http://127.0.0.1:4000/v1")
+
+    def test_whitespace_override_falls_back_to_default(self) -> None:
+        """Пробелы вокруг/вместо URL не дают пустой endpoint."""
+        for raw, expected in (
+            ("   ", SUBQ_BASE),
+            ("\t\n", SUBQ_BASE),
+            ("  http://127.0.0.1:4000/v1  ", "http://127.0.0.1:4000/v1"),
+        ):
+            with self.subTest(raw=raw), mock.patch.dict(
+                os.environ, {"HARNESS_SUBQ_BASE_URL": raw}, clear=False
+            ):
+                self.assertEqual(run_chain.subq_base_url(), expected)
 
     def test_invalid_override_rejected(self) -> None:
         for bad in ("api.subq.ai/v1", "ftp://x/v1", "http://host with space/v1"):
@@ -349,6 +365,28 @@ class FailoverTest(unittest.TestCase):
             subq_attempt = meta["attempts"][0]
             self.assertEqual(subq_attempt["route"], "subq-savant-1.4-direct")
             self.assertIn("SUBQ_API_KEY", str(subq_attempt["error"]))
+
+
+class CheckModelsWorkflowTest(unittest.TestCase):
+    """check-models: секрет выдаётся только маршруту своего провайдера."""
+
+    def _smoke_env(self) -> dict:
+        workflow = (
+            Path(__file__).resolve().parents[1]
+            / ".github" / "workflows" / "check-models.yml"
+        )
+        doc = yaml.safe_load(workflow.read_text(encoding="utf-8")) or {}
+        step = next(
+            s for s in doc["jobs"]["smoke"]["steps"]
+            if str(s.get("name", "")).startswith("Smoke")
+        )
+        return step["env"]
+
+    def test_keys_are_scoped_to_their_route(self) -> None:
+        """SUBQ_API_KEY не должен попадать в env NVIDIA-маршрутов (и наоборот)."""
+        env = self._smoke_env()
+        self.assertIn("matrix.route == 'subq-savant-1.4-direct'", env["SUBQ_API_KEY"])
+        self.assertIn("matrix.route != 'subq-savant-1.4-direct'", env["NVIDIA_API_KEY"])
 
 
 if __name__ == "__main__":

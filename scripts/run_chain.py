@@ -191,10 +191,13 @@ def subq_base_url() -> str:
     """Прямой endpoint SubQ: HARNESS_SUBQ_BASE_URL или https://api.subq.ai/v1.
 
     Не зависит от HERMES_BASE_URL: SubQ-маршрут ходит на свой endpoint даже в
-    freellmapi-режиме. Мусор в override — ChainError на старте.
+    freellmapi-режиме. Пробельное значение ('' / '   ') считается незаданным:
+    strip ДО проверки, иначе `or` оставлял бы пробелы, а нормализация
+    возвращала пустой endpoint. Мусор в override — ChainError на старте.
     """
+    raw = os.environ.get(SUBQ_BASE_URL_ENV, "").strip()
     return _normalized_base_url(
-        os.environ.get(SUBQ_BASE_URL_ENV, "") or SUBQ_BASE_URL_DEFAULT,
+        raw or SUBQ_BASE_URL_DEFAULT,
         source=SUBQ_BASE_URL_ENV,
     )
 

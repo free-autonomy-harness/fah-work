@@ -61,18 +61,19 @@ class ChainTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            [3300] * 7,
+            # SubQ первым получает остаток общего бюджета цепочки:
+            # 340 мин (лимит job 360 - 20 запас) - 6 x 55 мин NVIDIA = 10 мин.
+            [600] + [3300] * 6,
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
-        """Бюджет цепочки должен влезать в лимит job'а.
+        """Сумма бюджетов маршрутов должна влезать в лимит job'а.
 
-        7 маршрутов по 55 мин = 385 мин физически не влезают в 360-мин job
-        (лимит GitHub-hosted). Это штатно: HARNESS_CHAIN_BUDGET_SECONDS мягко
-        останавливает цепочку до Upload harness output, а не даёт job'у умереть
-        по timeout-minutes без артефакта. Поэтому проверяем, что бюджет меньше
-        лимита job'а и покрывает все маршруты, кроме последнего (потерять
-        больше одного fallback'а нельзя).
+        Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
+        выполняется, и вся работа пропадает без артефакта. 7 маршрутов
+        (SubQ 10 мин + 6 NVIDIA по 55 мин = 340 мин) влезают в 360-мин job и
+        ровно покрываются бюджетом цепочки (лимит минус 20 мин запаса):
+        последний fallback не теряется даже в худшем случае.
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
@@ -98,9 +99,11 @@ class ChainTest(unittest.TestCase):
         job_minutes = int(default.group(1))
         route_timeouts = [int(r["timeout_seconds"]) for r in chain]
         total = sum(route_timeouts)
-        # Сумма маршрутов может превышать лимит job'а (7 x 55 мин = 385 > 360):
-        # это штатно, цепочку мягко останавливает HARNESS_CHAIN_BUDGET_SECONDS
-        # до Upload harness output. Поэтому жёсткого assertLess на сумму нет.
+        self.assertLess(
+            total / 60,
+            job_minutes,
+            f"сумма бюджетов маршрутов {total / 60:.0f} мин >= лимита job'а {job_minutes} мин",
+        )
         # Общий бюджет цепочки выводится из того же лимита job'а (plan:
         # лимит минус 20 минут запаса) и тоже меньше лимита: цепочка должна
         # остановиться мягко и отдать артефакт.
@@ -109,8 +112,8 @@ class ChainTest(unittest.TestCase):
         self.assertLess(budget / 60, job_minutes)
         self.assertGreaterEqual(
             budget,
-            total - max(route_timeouts),
-            "бюджет цепочки не покрывает даже все маршруты кроме последнего",
+            total,
+            "бюджет цепочки меньше суммы маршрутов — лишние маршруты не доедут",
         )
 
     def test_chain_budget_stops_before_next_route(self) -> None:
