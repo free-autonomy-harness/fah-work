@@ -7,11 +7,13 @@ files are intentionally NOT byte-identical: publisher-only policy helpers
 where the publish path actually calls them, while fah-work keeps only the
 schema validation and retrieval it uses.
 
-CANONICAL_HEAD_SHA is the exact fah-shell head this subset was reviewed
-against and EXPECTED_SHA256 is the sha256 of scripts/structured_memory.py at
-that exact head (verifiable via the contents API with ?ref=<SHA>). At review
-time fah-shell main did not carry T123 provenance yet; the companion PR #45
-does, so the pin follows #45 and moves to the main merge SHA after it lands.
+The pin on the canonical copy is CONTENT-addressed, never a head SHA:
+EXPECTED_SHA256 is the sha256 of fah-shell scripts/structured_memory.py and
+CANONICAL_REQUIRED/CANONICAL_ALLOWED are its schema surface. Head SHAs move for
+test-only commits, and pinning one here made every bump of the companion pin in
+fah-shell invalidate this one and vice versa (no fixed point). Content does not
+move when a pin is bumped, so the loop is gone: a locator/comment update on
+either side never requires a change here.
 WORK_SHA256 pins the reviewed work bytes: any change to this copy must come
 with a fresh review of the canonical delta.
 """
@@ -29,17 +31,16 @@ sys.path.insert(0, str(WORK_ROOT / "scripts"))
 
 import structured_memory as memory  # noqa: E402
 
-# fah-shell#45 head (T123 provenance in the schema) and the sha256 of its
-# scripts/structured_memory.py. Re-pin to the fah-shell main merge SHA once
-# #45 is merged; the work copy is a reviewed subset, not byte-identical.
-CANONICAL_HEAD_SHA = "aacd0f1025da8761a7f1d0f9e6b3fac00709fdca"
+# sha256 of canonical fah-shell scripts/structured_memory.py with T123
+# provenance (fah-shell#45 content; same bytes at aacd0f1 and bb0e6257).
+# Content pin: no fah-shell head SHA is recorded here on purpose.
 EXPECTED_SHA256 = (
     "f2100a383ffa9d34fc4293e4b3efd7c81bb413dde68b911c85bf57ecbaa20167"
 )
 # Reviewed bytes of this work copy (retrieval subset of the pin above).
 WORK_SHA256 = "edd8dcb45159359b4fd348ffe6c29579202b16b9cc6a038e04971ac91868c3de"
 
-# Schema surface of the canonical copy at CANONICAL_HEAD_SHA.
+# Schema surface of the canonical copy pinned by EXPECTED_SHA256.
 CANONICAL_REQUIRED = {
     "id", "target", "task_type", "language", "symptom", "cause",
     "action", "verify_evidence", "source_run", "created_at",
@@ -80,7 +81,7 @@ class TestStructuredMemoryParity(unittest.TestCase):
 
     def test_schema_surface_matches_canonical_pin(self):
         # Всегда проверяется без shell-checkout: REQUIRED/ALLOWED совпадают с
-        # каноном на закреплённом head, чтобы subset не терял поля схемы.
+        # каноном на закреплённом контенте, чтобы subset не терял поля схемы.
         self.assertEqual(memory.REQUIRED, CANONICAL_REQUIRED)
         self.assertEqual(memory.ALLOWED, CANONICAL_ALLOWED)
 
@@ -90,12 +91,12 @@ class TestStructuredMemoryParity(unittest.TestCase):
             self.skipTest("shell checkout absent")
         digest = hashlib.sha256(sibling.read_bytes()).hexdigest()
         if digest != EXPECTED_SHA256:
-            # Устаревший/чужой sibling-клон не повод падать: паритет закреплён
-            # на exact head SHA, а не на текущем содержимом соседнего checkout.
+            # Устаревший/чужой sibling-клон не повод падать: пин адресуется
+            # контентом канона, а не текущим head соседнего checkout.
             self.skipTest(
-                "sibling checkout is not at pinned fah-shell head "
-                f"{CANONICAL_HEAD_SHA} (sha256 {digest[:12]}… != "
-                f"{EXPECTED_SHA256[:12]}…)"
+                "sibling checkout content is not the pinned canonical copy "
+                f"(sha256 {digest[:12]}… != {EXPECTED_SHA256[:12]}…); "
+                "head SHA is intentionally not pinned"
             )
         work_names = _top_level_names(WORK_COPY.read_text(encoding="utf-8"))
         canonical_names = _top_level_names(sibling.read_text(encoding="utf-8"))
