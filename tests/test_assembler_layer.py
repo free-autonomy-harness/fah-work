@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import scripts.assembler_layer as assembler_layer
 from scripts.assembler_layer import (
     REPORT_SCHEMA,
     AssemblerDecision,
@@ -644,9 +647,99 @@ class ContractTest(unittest.TestCase):
                 contract=_FakeContract(invalid=True),
             )
 
-    def test_loader_is_none_or_a_contract(self):
+    def test_loader_matches_harness2_presence(self):
+        harness2 = Path(assembler_layer.__file__).resolve().parent / "harness2.py"
         contract = load_harness2_contract()
-        self.assertTrue(contract is None or hasattr(contract, "decide"))
+        if harness2.is_file():
+            self.assertIsNotNone(contract)
+            self.assertTrue(hasattr(contract, "decide"))
+        else:
+            self.assertIsNone(contract)
+
+
+CONTRACT_SOURCE = '''\
+"""Synthetic harness2 contract for loader tests."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CandidateResult:
+    name: str
+    model: str = "m"
+    strategy: str = "s"
+    patch: bytes = b"patch"
+    verify_verdict: str = "pass"
+    attempts: int = 1
+
+
+@dataclass(frozen=True)
+class AssemblerResult:
+    text: str = ""
+    model: str | None = None
+    strategy: str | None = None
+    patch: bytes = b""
+
+
+@dataclass(frozen=True)
+class AssemblyDecision:
+    decision: str = "B"
+    source: str = "assembler"
+    final_patch_source: str = "B"
+    fallback_decision: str | None = None
+    notes: tuple[str, ...] = ()
+
+
+def rank_candidates(results):
+    return [{"rank": 1, "name": results[0].name}]
+
+
+def decide(results, assembler=None):
+    return AssemblyDecision()
+'''
+
+
+class LoadHarness2ContractTest(unittest.TestCase):
+    def _write(self, directory: str, source: str = CONTRACT_SOURCE) -> Path:
+        path = Path(directory) / "harness2.py"
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def test_missing_module_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(load_harness2_contract(Path(tmp) / "harness2.py"))
+
+    def test_dataclass_contract_is_imported(self):
+        # dataclasses look their module up in sys.modules while executing; a
+        # loader that does not register the module raises AttributeError and
+        # would swallow a present contract as "absent".
+        with tempfile.TemporaryDirectory() as tmp:
+            contract = load_harness2_contract(self._write(tmp))
+        self.assertIsNotNone(contract)
+        self.assertTrue(hasattr(contract, "CandidateResult"))
+        self.assertTrue(hasattr(contract, "decide"))
+
+    def test_loaded_contract_is_used_by_decide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            contract = load_harness2_contract(self._write(tmp))
+        with mock.patch.object(
+            assembler_layer, "load_harness2_contract", return_value=contract
+        ):
+            decision = decide((outcome("A"), outcome("B", verdict="fail")))
+        # The fallback ranking would pick A; the loaded contract returns B.
+        self.assertEqual(decision.decision, "B")
+        self.assertEqual(decision.source, "assembler")
+
+    def test_incomplete_contract_returns_none(self):
+        source = "def decide(results, assembler=None):\n    return None\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(load_harness2_contract(self._write(tmp, source)))
+
+    def test_import_error_returns_none(self):
+        source = "raise RuntimeError('broken contract')\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(load_harness2_contract(self._write(tmp, source)))
 
 
 class SelectFinalPatchTest(unittest.TestCase):

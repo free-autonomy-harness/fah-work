@@ -25,18 +25,16 @@ Pure orchestration, no network and no workflow calls:
 Assembler contract and the live fallback
 ----------------------------------------
 The canonical assembler contract lives in ``scripts/harness2.py`` (T122,
-fah-work#68). Live check 2026-12-20: ``harness2.py`` is NOT on origin/main --
-it exists only in the open PR #68 -- so it cannot be imported read-only from
-main and this module uses its own deterministic fallback ranking::
+fah-work#68, merged into main). ``load_harness2_contract`` checks the
+checked-out tree read-only at runtime: when ``harness2.py`` is present,
+``decide`` delegates to its ``decide``/``rank_candidates`` contract; when it
+is absent (older checkout) this module uses its own deterministic fallback
+ranking::
 
     verify pass > fail, attempts ascending, patch size ascending, name.
 
-``load_harness2_contract`` repeats the read-only check at runtime: once
-``harness2.py`` is in the checked-out tree, ``decide`` delegates to its
-``decide``/``rank_candidates`` contract automatically. The local ranking is
-therefore an explicit fallback until the T128/#81 wiring connects this layer
-to the template; after that wiring the harness2 contract becomes the source
-of truth.
+The local ranking is therefore an explicit fallback, not a second source of
+truth. The T128/#81 wiring connects this layer to the template.
 
 ``DECISION:`` lines are parsed strictly as data (the first token of a line,
 mirroring ``harness2.py``/``candidate_report.py``); they are never executed.
@@ -48,6 +46,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,8 +55,6 @@ from typing import Any, Callable, Mapping, Sequence
 try:  # imported as ``scripts.assembler_layer`` from the repo root
     from scripts.redact import redact
 except ImportError:  # pragma: no cover - direct script execution
-    import sys
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from scripts.redact import redact
 
@@ -507,24 +504,38 @@ class AssemblerDecision:
     notes: tuple[str, ...] = ()
 
 
-def load_harness2_contract():
+def load_harness2_contract(path: str | Path | None = None):
     """Read-only import of ``scripts/harness2.py`` when it is present.
 
-    Live check 2026-12-20: harness2.py is not on origin/main (only in open
-    fah-work#68), so this returns ``None`` on main and the local fallback
-    ranking is used. No file is written and no network call is made.
+    ``harness2.py`` is on origin/main since fah-work#68 merged, so ``decide``
+    delegates to its contract whenever the file is in the checked-out tree.
+    When the file is absent the local fallback ranking is used. No file is
+    written and no network call is made. ``path`` overrides the module
+    location for tests; the default is ``harness2.py`` next to this file.
     """
-    path = Path(__file__).resolve().parent / "harness2.py"
-    if not path.is_file():
+    module_path = (
+        Path(path).expanduser()
+        if path is not None
+        else Path(__file__).resolve().parent / "harness2.py"
+    )
+    if not module_path.is_file():
         return None
     try:
         spec = importlib.util.spec_from_file_location(
-            "_fah_work_harness2_contract", path
+            "_fah_work_harness2_contract", module_path
         )
         if spec is None or spec.loader is None:
             return None
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        # dataclasses (and other decorators) look the module up in sys.modules
+        # while executing; without this registration harness2.py fails to
+        # import and the contract would silently never load.
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(spec.name, None)
+            raise
     except Exception:  # noqa: BLE001 - an unimportable contract means fallback
         return None
     required = ("CandidateResult", "AssemblerResult", "rank_candidates", "decide")
