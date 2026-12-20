@@ -58,6 +58,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # PyYAML нужен селектору очереди для чтения fah.config.yml
+      # (в конфиге только имена секретов/очередь/лимит, значений нет).
+      - name: Install PyYAML (key selector config)
+        run: python -m pip install 'PyYAML>=6.0,<7'
+
       # Имя репо для scope токена: `repositories:` ждёт ИМЯ (без owner) —
       # owner/name там даёт 404 (живой баг 2026-12-06, CV107).
       - name: Resolve work repo name
@@ -77,6 +82,28 @@ jobs:
           repositories: ${{ steps.work.outputs.name }}
           permission-actions: read
 
+      # Q2 (service) key selection: alias from fah.config.yml has priority
+      # when available; otherwise Python enumerates the secret NAMES from the
+      # allowlist env below (only even-numbered NVIDIA_API_KEY_2/4/6…),
+      # stable per numeric run_id. Only the key NAME reaches outputs/logs —
+      # never values. Missing secrets arrive as empty strings and are
+      # ignored. Fail-closed: empty Q2 → step fails, no Q1 fallback.
+      # NOTE: Q1 base/odd keys are deliberately NOT in this allowlist, and
+      # the whole secrets context is never dumped into env.
+      - name: Select NVIDIA key (Q2 service queue)
+        id: nvidia-key
+        env:
+          NVIDIA_API_KEY_2: ${{ secrets.NVIDIA_API_KEY_2 }}
+          NVIDIA_API_KEY_4: ${{ secrets.NVIDIA_API_KEY_4 }}
+          NVIDIA_API_KEY_6: ${{ secrets.NVIDIA_API_KEY_6 }}
+          NVIDIA_API_KEY_8: ${{ secrets.NVIDIA_API_KEY_8 }}
+          NVIDIA_API_KEY_10: ${{ secrets.NVIDIA_API_KEY_10 }}
+          NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
+          NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
+          NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
+          DISCRIMINATOR: ${{ inputs.run_id }}
+        run: python3 work/scripts/key_slots.py select-queue --queue service --discriminator "$DISCRIMINATOR" --config work/fah.config.yml
+
       # Только извлечение черновика: валидация схемы идёт по work-копии
       # structured_memory (scripts/ этого репозитория, дефолт extractor'а);
       # публикатор в fah-shell повторно валидирует черновик своей копией
@@ -84,7 +111,7 @@ jobs:
       - name: Extract lesson from verified run
         env:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           RUN_ID: ${{ inputs.run_id }}
           WORK_REPO: ${{ github.repository }}
           LESSON_MODEL: ${{ github.event.inputs.lesson_model || vars.LESSON_MODEL }}
