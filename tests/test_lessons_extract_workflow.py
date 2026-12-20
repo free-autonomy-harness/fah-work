@@ -16,15 +16,18 @@
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
 
-WORKFLOW = (
-    Path(__file__).resolve().parents[1]
-    / ".github" / "workflows" / "lessons-extract.yml"
-)
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "lessons-extract.yml"
 
 
 class LessonsExtractWorkflowTest(unittest.TestCase):
@@ -146,6 +149,178 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
         self.assertLess(checkout_idx, extract_idx)
         self.assertLess(token_idx, extract_idx)
         self.assertLess(extract_idx, upload_idx)
+
+
+class LessonsExtractQ2QueueTest(unittest.TestCase):
+    """Q2 (service) wiring: allowlist env → selector → dynamic secrets[name].
+
+    Контракт T108:
+    - lessons/assembler берёт Q2 через существующий
+      `key_slots.py select-queue --queue service`, discriminator стабилен
+      по numeric run_id, alias из fah.config.yml приоритетен;
+    - в extractor передаётся только выбранное ИМЯ:
+      `${{ secrets[steps.nvidia-key.outputs.name] }}`;
+    - только чётные Q2, base/нечётные Q1 не смешиваются, пустая Q2 →
+      fail-closed без Q1 fallback;
+    - read-only границы сохранены: без write-токенов и значений секретов.
+    """
+
+    EVEN_KEYS = [f"NVIDIA_API_KEY_{n}" for n in range(2, 17, 2)]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+        cls.doc = yaml.safe_load(cls.text)
+        cls.steps = cls.doc["jobs"]["extract"]["steps"]
+
+    def _step(self, step_id: str) -> dict:
+        return next(s for s in self.steps if s.get("id") == step_id)
+
+    def _by_name(self, name: str) -> dict:
+        return next(s for s in self.steps if s.get("name") == name)
+
+    def _run_selector(
+        self,
+        *,
+        env: dict[str, str],
+        config: Path,
+        discriminator: str,
+        github_output: Path | None = None,
+    ) -> subprocess.CompletedProcess:
+        full_env = {"PATH": os.environ.get("PATH", "")}
+        full_env.update(env)
+        if github_output is not None:
+            full_env["GITHUB_OUTPUT"] = str(github_output)
+        return subprocess.run(
+            [
+                sys.executable,
+                "scripts/key_slots.py",
+                "select-queue",
+                "--queue", "service",
+                "--discriminator", discriminator,
+                "--config", str(config),
+            ],
+            cwd=ROOT,
+            env=full_env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_selector_uses_existing_service_queue_cli(self) -> None:
+        step = self._step("nvidia-key")
+        run = step["run"]
+        self.assertIn("work/scripts/key_slots.py", run)
+        self.assertIn("select-queue", run)
+        self.assertIn("--queue service", run)
+        self.assertIn('--discriminator "$DISCRIMINATOR"', run)
+        self.assertIn("--config work/fah.config.yml", run)
+        # Второго selector'а нет: ровно один шаг вызывает CLI.
+        selectors = [
+            s for s in self.steps if "select-queue" in str(s.get("run") or "")
+        ]
+        self.assertEqual(selectors, [step])
+
+    def test_selector_allowlist_is_even_q2_only(self) -> None:
+        env = self._step("nvidia-key")["env"]
+        key_names = sorted(k for k in env if k != "DISCRIMINATOR")
+        self.assertEqual(key_names, sorted(self.EVEN_KEYS))
+        for name in self.EVEN_KEYS:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        # Стабильный discriminator: numeric run_id, вход только через env.
+        self.assertEqual(env["DISCRIMINATOR"], "${{ inputs.run_id }}")
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+
+    def test_selector_run_has_no_literal_secret_names(self) -> None:
+        run = self._step("nvidia-key")["run"]
+        for name in self.EVEN_KEYS:
+            self.assertNotIn(name, run)
+        self.assertNotIn("secrets.", run)
+
+    def test_extract_uses_selected_name_dynamically(self) -> None:
+        env = self._by_name("Extract lesson from verified run")["env"]
+        self.assertEqual(
+            env["NVIDIA_API_KEY"],
+            "${{ secrets[steps.nvidia-key.outputs.name] }}",
+        )
+
+    def test_no_literal_nvidia_secret_outside_allowlist_step(self) -> None:
+        self.assertNotIn("toJSON(secrets)", self.text)
+        for step in self.steps:
+            if step.get("id") == "nvidia-key":
+                continue
+            blob = json.dumps(step)
+            self.assertNotRegex(blob, r"secrets\.NVIDIA_API_KEY")
+
+    def test_no_q1_base_or_odd_key_anywhere(self) -> None:
+        # base NVIDIA_API_KEY и нечётные индексы = Q1: в Q2-workflow их нет.
+        self.assertNotRegex(self.text, r"secrets\.NVIDIA_API_KEY(?!_)")
+        for odd in range(1, 17, 2):
+            # (?!\d): _1 не должен ловиться внутри _10/_12/_14/_16.
+            self.assertNotRegex(
+                self.text, rf"secrets\.NVIDIA_API_KEY_{odd}(?!\d)"
+            )
+
+    def test_install_pyyaml_before_selector(self) -> None:
+        names = [s.get("name") for s in self.steps]
+        install_idx = names.index("Install PyYAML (key selector config)")
+        select_idx = names.index("Select NVIDIA key (Q2 service queue)")
+        checkout_idx = names.index("Checkout work")
+        self.assertLess(checkout_idx, install_idx)
+        self.assertLess(install_idx, select_idx)
+
+    def test_trusted_read_only_boundaries_unchanged(self) -> None:
+        self.assertEqual(
+            self.doc["permissions"], {"contents": "read", "actions": "read"}
+        )
+        self.assertIn("refs/heads/main", self.doc["jobs"]["extract"]["if"])
+        self.assertNotIn("permission-actions: write", self.text)
+        for step in self.steps:
+            with_ = step.get("with") or {}
+            self.assertNotEqual(with_.get("permission-contents"), "write")
+            self.assertNotEqual(with_.get("permission-pull-requests"), "write")
+            self.assertNotEqual(with_.get("permission-actions"), "write")
+        selector = self._step("nvidia-key")
+        # Селектор не ходит в сеть и не держит токенов: только env + run.
+        self.assertNotIn("uses", selector)
+        self.assertNotIn("with", selector)
+
+    def test_empty_q2_fails_closed_without_q1_fallback(self) -> None:
+        q1_only = {
+            "NVIDIA_API_KEY": "q1-base-value",
+            "NVIDIA_API_KEY_1": "q1-odd-value",
+        }
+        result = self._run_selector(
+            env=q1_only, config=ROOT / "fah.config.yml", discriminator="7"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Q2", result.stderr)
+        self.assertNotIn("name=", result.stdout)
+        combined = result.stdout + result.stderr
+        for value in q1_only.values():
+            self.assertNotIn(value, combined)
+
+    def test_even_rotation_is_stable_and_never_q1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {name: f"value-{name}" for name in self.EVEN_KEYS}
+            selected = []
+            for attempt in range(2):
+                output = Path(tmp) / f"github-output-{attempt}.txt"
+                result = self._run_selector(
+                    env=env,
+                    config=Path(tmp) / "absent-fah.config.yml",
+                    discriminator="12345",
+                    github_output=output,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                combined = result.stdout + result.stderr
+                for value in env.values():
+                    self.assertNotIn(value, combined)
+                line = output.read_text(encoding="utf-8").strip()
+                self.assertRegex(line, r"^name=NVIDIA_API_KEY_\d+$")
+                selected.append(line.split("=", 1)[1])
+            # Один discriminator (run_id) → один и тот же Q2-ключ, всегда чётный.
+            self.assertEqual(selected[0], selected[1])
+            self.assertIn(selected[0], self.EVEN_KEYS)
 
 
 if __name__ == "__main__":
