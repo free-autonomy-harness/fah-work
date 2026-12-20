@@ -9,7 +9,9 @@
   в ``fah.config.yml`` (источник истины) + env-override
   ``HARNESS_KEY_LIMIT_<PROVIDER>``, а не константой кода;
   слоты = сумма лимитов живых ключей;
-- слот k → ключ k по кругу; нет ключа слота → fail-closed, без подмены;
+- слот k → ключ: NVIDIA -- k-е имя по кругу; SubQ -- канонический индекс
+  ``(k-1)//limit + 1`` (Q6 = 11..15 при лимите 5); нет ключа слота →
+  fail-closed, без подмены;
 - 1 ключ = прежнее поведение; 2 ключа = резерв/новая очередь;
 - значения ключей никогда не попадают в отчёты/ошибки/логи.
 """
@@ -37,11 +39,15 @@ VALUE_4 = "subq-secret-value-four"
 
 
 def clean_env(**overrides: str) -> dict[str, str]:
+    # GITHUB_OUTPUT -- CI-пламбинг, а не данные теста: если он утекает в
+    # mock.patch.dict(clear=True), _emit_outputs пишет в файл вместо stdout
+    # и CLI-тесты видят пустой stdout (native CI краснел именно на этом).
     env = {
         name: value
         for name, value in os.environ.items()
         if not name.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY"))
         and not name.startswith(("HARNESS_KEY_SLOT", "HARNESS_KEY_LIMIT"))
+        and name != "GITHUB_OUTPUT"
     }
     env.update(overrides)
     return env
@@ -350,6 +356,9 @@ class ApplyProviderSlotTest(unittest.TestCase):
         info = key_slots.apply_provider_key_slot("subq", 7, env, config={})
         self.assertEqual(info["name"], "SUBQ_API_KEY_3")
         self.assertEqual(info["slot"], 12)
+        # slots -- ёмкость (1 ключ × 5), а не максимум канонического номера:
+        # «slot 12 of 5» -- штатная наблюдаемость дырявой нумерации.
+        self.assertEqual(info["slots"], 5)
         self.assertEqual(env["SUBQ_API_KEY"], VALUE_2)
         self.assertTrue(info["configured"])
 
@@ -587,12 +596,43 @@ class SubqPriorityTest(unittest.TestCase):
             )
             for disc in range(6)
         ]
-        # Q4/Q5 первыми, Q6 -- последним (только когда очередь дошла до него).
-        self.assertEqual(
-            names,
-            ["SUBQ_API_KEY", "SUBQ_API_KEY_2", "SUBQ_API_KEY_3"] * 2,
-        )
-        self.assertNotIn("SUBQ_API_KEY_3", names[:2])
+        # Ротация внутри Q4/Q5: Q6 не берётся, пока живы предпочтительные.
+        self.assertEqual(names, ["SUBQ_API_KEY", "SUBQ_API_KEY_2"] * 3)
+        self.assertNotIn("SUBQ_API_KEY_3", names)
+
+    def test_service_uses_q6_only_without_q4_q5(self) -> None:
+        env = clean_env(SUBQ_API_KEY_3=self.VALUE_3)
+        for disc in range(3):
+            with self.subTest(disc=disc):
+                self.assertEqual(
+                    key_slots.select_queue_key_name(
+                        "subq", disc, env, purpose="service", config=self.CONFIG
+                    ),
+                    "SUBQ_API_KEY_3",
+                )
+
+    def test_issue_stays_on_q6_for_discriminator_beyond_len(self) -> None:
+        # Q6 закреплён за issue-потоком: disc больше длины очереди не
+        # «прокручивает» его на Q4/Q5 (модульная ротация по всем именам дала
+        # бы Q4 на disc=1 и Q4 снова на disc=4).
+        for disc in range(7):
+            with self.subTest(disc=disc):
+                self.assertEqual(
+                    key_slots.select_queue_key_name(
+                        "subq", disc, self.ENV, purpose="issue", config=self.CONFIG
+                    ),
+                    "SUBQ_API_KEY_3",
+                )
+
+    def test_issue_falls_back_to_rotation_without_q6(self) -> None:
+        env = clean_env(SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2)
+        names = [
+            key_slots.select_queue_key_name(
+                "subq", disc, env, purpose="issue", config=self.CONFIG
+            )
+            for disc in range(4)
+        ]
+        self.assertEqual(names, ["SUBQ_API_KEY", "SUBQ_API_KEY_2"] * 2)
 
     def test_service_degradation_uses_q4_first(self) -> None:
         result = key_slots.select_queue_key_with_degradation(
@@ -695,6 +735,36 @@ class SubqPriorityTest(unittest.TestCase):
             self.assertIn("name=SUBQ_API_KEY\n", run())
             self.assertIn("name=SUBQ_API_KEY_3\n", run("--purpose", "issue"))
             self.assertIn("name=SUBQ_API_KEY\n", run("--purpose", "service"))
+
+    def test_cli_purpose_keeps_nvidia_alias(self) -> None:
+        # --purpose управляет только SubQ-порядком: на Q2 (service) не
+        # декларативный NVIDIA alias сохраняется (disc 0 иначе ротировал бы
+        # на _2 вместо alias _4).
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "fah.config.yml"
+            cfg.write_text(
+                "providers:\n"
+                "  nvidia:\n"
+                "    secret: NVIDIA_API_KEY_4\n"
+                "    queue: service\n",
+                encoding="utf-8",
+            )
+            env = clean_env(NVIDIA_API_KEY_2=VALUE_2, NVIDIA_API_KEY_4=VALUE_4)
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                code = key_slots.select_queue_cli(
+                    [
+                        "select-queue",
+                        "--queue", "service",
+                        "--purpose", "service",
+                        "--discriminator", "0",
+                        "--config", str(cfg),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("name=NVIDIA_API_KEY_4\n", stdout.getvalue())
 
 
 class RepoConfigTest(unittest.TestCase):

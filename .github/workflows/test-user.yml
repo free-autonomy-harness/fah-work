@@ -179,7 +179,7 @@ jobs:
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
           DISCRIMINATOR: ${{ github.event.inputs.issue }}
-        run: python scripts/key_slots.py select-queue --queue service --discriminator "$DISCRIMINATOR" --config fah.config.yml
+        run: python scripts/key_slots.py select-queue --queue service --purpose service --discriminator "$DISCRIMINATOR" --config fah.config.yml
 
       - name: Test user review
         env:

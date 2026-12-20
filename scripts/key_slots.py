@@ -28,18 +28,25 @@ run_chain доверяет ему и не пересчитывает. Без ``H
   ``NVIDIA_API_KEY_1/3/5…``: выполнение issue (agent, target-задачи);
 - Q2 ``service`` — только чётные ``NVIDIA_API_KEY_2/4/6…``: test-user,
   meta-review, shell/lessons/assembler. Никакого fallback на Q1.
-- Q4/Q5 ``subq`` — ``SUBQ_API_KEY`` (ключ 1) + ``SUBQ_API_KEY_2..16``
-  (allowlist, ASCII-цифры): прямые SubQ-потоки. Деградация на NVIDIA —
-  только явная, с записью причины в лог (``select_queue_key_with_degradation``).
+- Q4/Q5/Q6 ``subq`` — ``SUBQ_API_KEY`` (ключ 1 = Q4) + ``SUBQ_API_KEY_2..16``
+  (allowlist, ASCII-цифры; ``_2`` = Q5, ``_3`` = Q6): прямые SubQ-потоки.
+  Деградация на NVIDIA — только явная, с записью причины в лог
+  (``select_queue_key_with_degradation``).
 
 Нумерация ключей НЕ обрывается на дыре: живые ключи после пропуска
 сохраняются (``discover_provider_keys``). Лимит задач на ключ не
 хардкодится: источник истины — ``providers.<provider>.limit`` в
 ``fah.config.yml``, env-override ``HARNESS_KEY_LIMIT_<PROVIDER>``
 (NVIDIA 1, SubQ 5 задаёт деплой, не код); слоты = сумма лимитов живых
-ключей (``provider_slot_count``). Слот k → ключ k по кругу; слота/ключа
-нет → fail-closed (``KeySlotError``): отсутствующий ключ НИКОГДА не
-подменяется чужим.
+ключей (``provider_slot_count``). Номер слота → ключ:
+
+- NVIDIA: слот k → k-е имя по кругу упорядоченного списка живых ключей;
+- SubQ: слот k принадлежит КАНОНИЧЕСКОМУ индексу ``(k-1)//limit + 1``
+  (Q4 = 1..limit, Q5 = limit+1..2*limit, Q6 = 2*limit+1..3*limit);
+  ordinal-подмены нет.
+
+Слота/ключа нет → fail-closed (``KeySlotError``): отсутствующий ключ
+НИКОГДА не подменяется чужим.
 
 ``queue_key_names`` / ``select_queue_key_name`` реализуют динамическое
 обнаружение: Python перечисляет имена с непустыми значениями — без
@@ -336,6 +343,30 @@ def order_subq_key_names(
     return ordered
 
 
+def preferred_queue_candidates(
+    kind: str,
+    candidates: list[str],
+    purpose: str | None,
+    config: Mapping | None = None,
+) -> list[str]:
+    """Пул ротации для purpose: приоритетные живые ключи, иначе все кандидаты.
+
+    ``priority`` -- предпочтение, а не просто сортировка: при ``issue: [3]``
+    и живом Q6 весь issue-поток идёт на Q6 (одной очереди достаточно), Q4/Q5
+    становятся fallback'ом только когда Q6 не сконфигурирован. При
+    ``service: [1, 2]`` ротация идёт внутри Q4/Q5, Q6 -- только если Q4/Q5
+    нет. Пустой/неприменимый приоритет → прежняя ротация по всем кандидатам.
+    """
+    if kind != QUEUE_SUBQ or purpose is None:
+        return candidates
+    priority = subq_key_priority(purpose, config)
+    if not priority:
+        return candidates
+    by_index = {_subq_index(name): name for name in candidates}
+    preferred = [by_index[index] for index in priority if index in by_index]
+    return preferred or candidates
+
+
 def provider_slot_count(
     provider: str,
     env: Mapping[str, str] | None = None,
@@ -362,6 +393,12 @@ def resolve_key_for_slot(
     ключ индекса НЕ подменяется другим живым ключом: ordinal-подмена
     запрещена каноном. NVIDIA: прежний контракт -- слот указывает на живое
     имя по порядку (разреженные индексы не дают несуществующий секрет).
+
+    ``slots`` в отчёте -- ЁМКОСТЬ (``живые ключи × limit``), а не максимум
+    канонического номера: при дырявой нумерации канонический слот может быть
+    больше ёмкости и это штатно наблюдаемо (например, жив только Q6:
+    ``slot 12 of 5``). Потребитель обязан брать номера из
+    :func:`canonical_slot_numbers`, а не ``range(1, slots + 1)``.
 
     Отчёт содержит только ИМЯ ключа и счётчики, никогда значение.
     """
@@ -795,10 +832,13 @@ def select_queue_key_name(
     канон и принадлежность очереди ДО чтения значения (см.
     :func:`_validate_queue_alias`); если доступен (есть в секретах с непустым
     значением), выбирается ВСЕГДА он; иначе — динамическое обнаружение
-    очереди, ``index = int(discriminator) % len(candidates)``, 0 → первый
-    кандидат. Один и тот же issue всегда попадает на один и тот же ключ;
-    добавление нового ключа очереди автоматически расширяет ротацию — без
-    правок конфига/vars/кода.
+    очереди и ``index = int(discriminator) % len(pool)``, 0 → первый
+    кандидат. ``pool`` для SubQ с ``purpose`` сужен приоритетом
+    (:func:`preferred_queue_candidates`): issue при живом Q6 всегда берёт
+    Q6, service ротирует Q4/Q5 и берёт Q6 только при их отсутствии. Один и
+    тот же issue всегда попадает на один и тот же ключ; добавление нового
+    ключа очереди автоматически расширяет ротацию — без правок
+    конфига/vars/кода.
 
     Fail-closed: пустая очередь → :class:`QueueSelectionError` с явной
     причиной (никакого fallback на другую очередь). Значения ключей никогда
@@ -838,7 +878,8 @@ def select_queue_key_name(
         ) from None
     if disc < 0:
         raise QueueSelectionError(f"discriminator must be >= 0, got {disc}")
-    return candidates[disc % len(candidates)]
+    pool = preferred_queue_candidates(kind, candidates, purpose, config)
+    return pool[disc % len(pool)]
 
 
 def select_queue_key_with_degradation(
@@ -924,8 +965,9 @@ def select_queue_cli(argv: list[str] | None = None) -> int:
         choices=("issue", "service"),
         default=None,
         help=(
-            "SubQ key order from providers.subq.priority.<purpose> "
-            "(issue: Q6 first; service: Q4/Q5 first). Default: canonical order."
+            "SubQ key pool from providers.subq.priority.<purpose> "
+            "(issue: Q6 only while it is live; service: rotate Q4/Q5, "
+            "Q6 last). Default: canonical rotation over all keys."
         ),
     )
     sel.add_argument(
@@ -955,10 +997,12 @@ def select_queue_cli(argv: list[str] | None = None) -> int:
                 env = _parse_secrets_json(raw_json)
             config = load_key_config(args.config)
             # resolve_queue_alias валидирует объявленную очередь, но сам alias
-            # при --purpose не передаётся: alias-ветка выбора вернула бы имя
-            # основного секрета до учёта priority и отменила бы приоритет.
+            # при --purpose не передаётся для SubQ: alias-ветка выбора вернула
+            # бы имя основного секрета до учёта priority и отменила бы
+            # приоритет. NVIDIA-очереди (issue/service) purpose не
+            # используют -- их декларативный alias сохраняется.
             alias = resolve_queue_alias(config, args.queue)
-            if args.purpose is not None:
+            if args.purpose is not None and _queue_kind(args.queue) == QUEUE_SUBQ:
                 alias = ""
             name = select_queue_key_name(
                 args.queue,

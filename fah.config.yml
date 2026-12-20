@@ -14,8 +14,9 @@ providers:
     limit: 5
     # Порядок предпочтения SubQ-ключей по назначению (канонические индексы:
     # SUBQ_API_KEY=1/Q4, SUBQ_API_KEY_2=2/Q5, SUBQ_API_KEY_3=3/Q6).
-    # Имена ключей в коде не хардкодятся. issue: Q6 первым; service
-    # (meta-review/merge): Q4/Q5 первыми, Q6 -- только последним.
+    # Имена ключей в коде не хардкодятся. issue: Q6 первым -- весь
+    # issue-поток идёт на Q6, пока он жив; service (meta-review/merge):
+    # Q4/Q5 первыми (ротация между ними), Q6 -- только последним.
     priority:
       issue: [3]
       service: [1, 2]
