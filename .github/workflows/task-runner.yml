@@ -44,10 +44,11 @@ permissions:
 
 concurrency:
   # Кандидаты assembler'а идут ПАРАЛЛЕЛЬНО (несколько вызовов на одну
-  # задачу), поэтому группа не сериализует по задаче: PR-уровень
+  # задачу): github.job различает вызовы внутри одного run, иначе все
+  # кандидаты попали бы в одну группу и сериализовались. PR-уровень
   # упорядочивает вызывающий контур. cancel-in-progress: false -- прогон
   # агента нельзя обрывать на полпути.
-  group: work-task-runner-${{ github.run_id }}-${{ github.run_attempt }}
+  group: work-task-runner-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
   cancel-in-progress: false
 
 jobs:

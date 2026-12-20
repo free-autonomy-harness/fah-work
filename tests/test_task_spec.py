@@ -780,9 +780,12 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertNotIn("--force", push["run"])
         self.assertEqual(self.text.count("git -C target push"), 1)
 
-    def test_concurrency_is_run_scoped_and_never_cancels(self) -> None:
+    def test_concurrency_distinguishes_candidate_jobs_and_never_cancels(self) -> None:
         concurrency = self.doc["concurrency"]
         self.assertIn("github.run_id", concurrency["group"])
+        # Кандидаты -- разные job'ы одного run: без github.job они бы
+        # сериализовались в одной группе.
+        self.assertIn("github.job", concurrency["group"])
         self.assertFalse(concurrency["cancel-in-progress"])
 
     def test_full_upload_only_after_clean_gitleaks(self) -> None:
