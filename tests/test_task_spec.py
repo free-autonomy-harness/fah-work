@@ -202,6 +202,36 @@ class ReviewFixCompatTest(unittest.TestCase):
             task_spec.normalize_task_spec(flat_review_fix(capped=True))
         self.assertIn("capped", str(ctx.exception))
 
+    def test_action_cap_reached_rejected_even_without_capped(self) -> None:
+        # Контракт merger'а (#80): action=cap-reached -- тоже отказ.
+        for payload in (
+            flat_review_fix(action="cap-reached", capped=False),
+            flat_review_fix(action="cap-reached"),
+        ):
+            with self.subTest(action=payload.get("action")):
+                with self.assertRaises(task_spec.TaskSpecError) as ctx:
+                    task_spec.normalize_task_spec(payload)
+                self.assertIn("capped", str(ctx.exception))
+
+    def test_action_cap_reached_in_envelope_rejected(self) -> None:
+        payload = {
+            "repo": REPO,
+            "pr": 7,
+            "head_sha": HEAD_SHA,
+            "head_ref": "fix/retry",
+            "base_sha": BASE_SHA,
+            "spec": review_spec(capped=False),
+            "action": "cap-reached",
+        }
+        with self.assertRaises(task_spec.TaskSpecError):
+            task_spec.normalize_task_spec(payload)
+
+    def test_emitted_must_be_true(self) -> None:
+        for bad in (0, False, "false", "true", 1):
+            with self.subTest(bad=bad):
+                with self.assertRaises(task_spec.TaskSpecError):
+                    task_spec.normalize_task_spec(flat_review_fix(emitted=bad))
+
     def test_extra_envelope_fields_ignored_in_compat(self) -> None:
         payload = flat_review_fix(artifact_run_id=99, artifact_name="result")
         self.assertEqual(task_spec.normalize_task_spec(payload)["kind"], "pr-fix")
@@ -241,6 +271,16 @@ class GarbageTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assert_rejected(issue_payload(repo=bad))
 
+    def test_repo_dot_components(self) -> None:
+        for bad in ("owner/.", "owner/..", "owner/../x"):
+            with self.subTest(bad=bad):
+                self.assert_rejected(issue_payload(repo=bad))
+
+    def test_ref_component_with_trailing_dot(self) -> None:
+        for bad in ("fix./x", "fix/x./y"):
+            with self.subTest(bad=bad):
+                self.assert_rejected(pr_payload(head_ref=bad))
+
     def test_negative_or_non_int_pr(self) -> None:
         for bad in (-1, 0, "7", True, 7.0):
             with self.subTest(bad=bad):
@@ -258,6 +298,13 @@ class GarbageTest(unittest.TestCase):
         self.assert_rejected(
             pr_payload(spec=review_spec(instruction="y" * 4001)), contains="4000"
         )
+
+    def test_empty_point_rejected(self) -> None:
+        for bad in ("", "   ", "\n"):
+            with self.subTest(bad=bad):
+                self.assert_rejected(
+                    pr_payload(spec=review_spec(points=[bad])), contains="points[0]"
+                )
 
     def test_secret_like_texts_rejected_without_echo(self) -> None:
         token = "ghp_" + "A" * 36
@@ -600,6 +647,46 @@ class WorkflowContractTest(unittest.TestCase):
         run = verify["run"]
         self.assertIn("git -C target rev-parse HEAD", run)
         self.assertIn("EXPECTED", run)
+
+    def test_model_secrets_declared_optional(self) -> None:
+        secrets = self.call.get("secrets") or {}
+        self.assertLessEqual(
+            {"TASK_TOKEN", "NVIDIA_API_KEY", "SUBQ_API_KEY"}, set(secrets)
+        )
+        for name, block in secrets.items():
+            with self.subTest(secret=name):
+                self.assertFalse(block.get("required", False))
+
+    def test_no_input_or_secret_interpolation_in_run_blocks(self) -> None:
+        for step in self.doc["jobs"]["task"]["steps"]:
+            run = step.get("run") or ""
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("${{ inputs.", run)
+                self.assertNotIn("${{ secrets.", run)
+
+    def test_push_is_not_always_and_requires_successful_chain(self) -> None:
+        step = next(
+            s for s in self.doc["jobs"]["task"]["steps"]
+            if s.get("name") == "Push new head (PR kinds)"
+        )
+        condition = step["if"]
+        self.assertNotIn("always()", condition)
+        self.assertIn("chain_noissue.outcome == 'success'", condition)
+
+    def test_concurrency_is_run_scoped_and_never_cancels(self) -> None:
+        concurrency = self.doc["concurrency"]
+        self.assertIn("github.run_id", concurrency["group"])
+        self.assertFalse(concurrency["cancel-in-progress"])
+
+    def test_upload_is_always_and_uses_no_raw_input(self) -> None:
+        step = next(
+            s for s in self.doc["jobs"]["task"]["steps"]
+            if s.get("name") == "Upload task output"
+        )
+        self.assertEqual(step["if"], "always()")
+        name = step["with"]["name"]
+        self.assertIn("github.run_id", name)
+        self.assertNotIn("inputs.", str(step.get("with")))
 
     def test_actions_are_sha_pinned(self) -> None:
         for job in (self.doc.get("jobs") or {}).values():

@@ -29,6 +29,14 @@ on:
           видит только этот репозиторий. Модельные ключи вызывающий передаёт
           через `secrets: inherit`.
         required: false
+      NVIDIA_API_KEY:
+        description: >
+          Модельный ключ NVIDIA для цепочки (обычно `secrets: inherit`).
+        required: false
+      SUBQ_API_KEY:
+        description: >
+          Модельный ключ SubQ для цепочки (обычно `secrets: inherit`).
+        required: false
 
 permissions:
   contents: read
@@ -110,6 +118,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json
+          import re
           import sys
           from pathlib import Path
 
@@ -137,7 +146,10 @@ jobs:
           Path("out/task-spec.input.json").write_text(
               matches[0].read_text(encoding="utf-8"), encoding="utf-8"
           )
-          print(f"task spec extracted from {matches[0]}")
+          # Путь -- недоверенный ввод из artifact'а: печатаем только
+          # разрешённые символы, без control/ANSI и workflow-команд.
+          safe = re.sub(r"[^A-Za-z0-9._/-]", "_", str(matches[0]))[:200]
+          print(f"task spec extracted from {safe}")
           PY
 
       - name: Validate task spec

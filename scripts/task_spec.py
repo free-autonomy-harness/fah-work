@@ -39,7 +39,9 @@
 ``review_fix_spec`` и core-событие ``{repo, pr, head_sha, head_ref, base_sha,
 spec}`` принимаются как ``kind=pr-fix``. В compat-режиме лишние поля
 envelope игнорируются (их несут старые producer'ы), а отсутствующий base_sha
-допускается -- прогон, которому он нужен, падает позже явно.
+допускается -- прогон, которому он нужен, падает позже явно. ``emitted``
+(если задан) обязан быть true; ``capped=true`` или ``action=cap-reached`` --
+отказ.
 
 Ошибки никогда не повторяют значения: только имя поля и метку запрещённой
 формы (например ``github-token``). Иначе валидатор сам стал бы утечкой.
@@ -295,6 +297,8 @@ def _repo(value: object, expected_owner: str | None) -> str:
         and NAME_RE.fullmatch(name) is not None,
         "repo must be 'owner/name'",
     )
+    # "." и ".." -- зарезервированные path-компоненты, не имена репозиториев.
+    _require(name not in (".", ".."), "repo must be 'owner/name'")
     if expected_owner:
         _require(
             owner.casefold() == expected_owner.casefold(),
@@ -323,7 +327,7 @@ def _ref(value: object, field: str) -> str:
     components = ref.split("/")
     _require(
         all(component and not component.startswith(".") for component in components)
-        and all(not component.endswith(".lock") for component in components),
+        and all(not component.endswith((".", ".lock")) for component in components),
         f"{field} is not a valid git branch name",
     )
     return ref
@@ -374,10 +378,12 @@ def _normalize_spec(value: object, kind: str) -> dict[str, Any] | None:
         len(points_raw) <= MAX_POINTS,
         f"spec.points has more than {MAX_POINTS} items",
     )
-    points = [
-        _text(item, f"spec.points[{index}]", max_chars=MAX_POINT_CHARS)
-        for index, item in enumerate(points_raw)
-    ]
+    points = []
+    for index, item in enumerate(points_raw):
+        point = _text(item, f"spec.points[{index}]", max_chars=MAX_POINT_CHARS)
+        # Пустой пункт -- не пункт: он попал бы в prompt строкой "- ".
+        _require(point.strip() != "", f"spec.points[{index}] must not be empty")
+        points.append(point)
     instruction = _text(
         value.get("instruction", ""),
         "spec.instruction",
@@ -486,18 +492,27 @@ def _normalize_token_scope(value: object, kind: str) -> dict[str, str]:
 
 def _compat_spec(data: dict[str, Any]) -> dict[str, Any]:
     """Плоская/вложенная review-fix спека -> вид канонического spec."""
-    _require(
-        data.get("emitted") is not False,
-        "review-fix signal was not emitted (emitted=false)",
-    )
+    emitted = data.get("emitted")
+    if emitted is not None:
+        # 0/"false" и прочие truthy-строки -- не сигнал: принимаем только true.
+        _require(
+            emitted is True,
+            "review-fix signal was not emitted (emitted is not true)",
+        )
     inner = data.get("spec")
     inner = inner if isinstance(inner, dict) else {}
+    capped = inner.get("capped", data.get("capped", False))
+    # Контракт merger'а (#80): отказ и при capped=true, и при
+    # action=cap-reached (cap исчерпан, даже если capped не выставлен).
+    action = inner.get("action", data.get("action"))
+    if action == "cap-reached":
+        capped = True
     return {
         "title": inner.get("title", data.get("title", "")),
         "summary": inner.get("summary", data.get("summary", "")),
         "points": inner.get("points", data.get("points", [])),
         "instruction": inner.get("instruction", data.get("instruction", "")),
-        "capped": inner.get("capped", data.get("capped", False)),
+        "capped": capped,
         # Producer пишет 0, когда run id неизвестен: это null, а не id.
         "review_run_id": (
             inner.get("review_run_id", data.get("review_run_id")) or None
