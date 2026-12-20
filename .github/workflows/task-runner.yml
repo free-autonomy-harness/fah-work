@@ -1,0 +1,436 @@
+name: work / task-runner
+# Общий агентский прогон для issue-, PR-fix- и (позже) meta-review-контура.
+# Интерфейс -- ОДИН JSON task-spec (scripts/task_spec.py): шаблон сам делает
+# checkout, сборку контекста, prompt, цепочку моделей и валидацию выхода.
+# Assembler/бенчи/два кандидата -- слой ВЫШЕ: каждый кандидат -- отдельный
+# вызов этого workflow, поэтому concurrency не сериализует кандидатов.
+on:
+  workflow_call:
+    inputs:
+      task_spec_json:
+        description: >
+          Единый JSON task-spec (kind/repo/issue/pr/base_sha/head_sha/head_ref/
+          spec/constraints/token_scope). Пустая строка допустима только вместе
+          с spec_artifact.
+        required: true
+        type: string
+      spec_artifact:
+        description: >
+          Необязательный artifact со спекой вместо inline JSON:
+          {"run_id": <int>, "name": "<artifact name>"} (artifact этого репо).
+        required: false
+        type: string
+        default: ""
+    secrets:
+      TASK_TOKEN:
+        description: >
+          Токен target-репозитория в пределах token_scope (checkout, push
+          нового head, PR-комментарий). По умолчанию -- github.token, он
+          видит только этот репозиторий. Модельные ключи вызывающий передаёт
+          через `secrets: inherit`.
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  # Кандидаты assembler'а идут ПАРАЛЛЕЛЬНО (несколько вызовов на одну
+  # задачу), поэтому группа не сериализует по задаче: PR-уровень
+  # упорядочивает вызывающий контур. cancel-in-progress: false -- прогон
+  # агента нельзя обрывать на полпути.
+  group: work-task-runner-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TASK_SPEC_JSON: ${{ inputs.task_spec_json }}
+      SPEC_ARTIFACT: ${{ inputs.spec_artifact }}
+    steps:
+      - name: Checkout work
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: work
+          persist-credentials: false
+
+      # Тот же гейт, что у agent.yml/review-fix.yml: ручной запуск -- только
+      # оператор, автоматический -- harness-бот, остальные отклоняются
+      # fail-closed до работы с токенами.
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 work/scripts/actor_gate.py
+
+      # Inline JSON и artifact взаимоисключающие: два источника одной спеки
+      # нельзя молча смешивать. Значения input'ов идут через env, не через
+      # интерполяцию в run.
+      - name: Materialize task spec
+        id: source
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          inline="$(printf '%s' "${TASK_SPEC_JSON}" | tr -d '[:space:]')"
+          if [ -n "$inline" ] && [ -n "${SPEC_ARTIFACT}" ]; then
+            echo "::error::ambiguous spec source: pass either task_spec_json or spec_artifact, not both" >&2
+            exit 1
+          fi
+          if [ -n "$inline" ]; then
+            printf '%s' "$TASK_SPEC_JSON" > out/task-spec.input.json
+            echo "mode=inline" >> "$GITHUB_OUTPUT"
+          elif [ -n "${SPEC_ARTIFACT}" ]; then
+            python3 work/scripts/task_spec.py artifact-locator \
+              --locator "$SPEC_ARTIFACT" >> "$GITHUB_OUTPUT"
+            echo "mode=artifact" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::no spec source: task_spec_json is empty and spec_artifact is not set" >&2
+            exit 1
+          fi
+
+      - name: Download spec artifact
+        if: steps.source.outputs.mode == 'artifact'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ steps.source.outputs.artifact_name }}
+          run-id: ${{ steps.source.outputs.artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: artifact
+
+      # Artifact может содержать несколько JSON: берём ровно один, который
+      # вообще похож на task-spec. Два кандидата или ноль -- явная ошибка,
+      # содержимое не печатается.
+      - name: Extract task spec from artifact
+        if: steps.source.outputs.mode == 'artifact'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "work")
+
+          from scripts.task_spec import TaskSpecError, extract_spec
+
+          matches = []
+          for path in sorted(Path("artifact").rglob("*.json")):
+              try:
+                  payload = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  continue
+              try:
+                  extract_spec(payload)
+              except TaskSpecError:
+                  continue
+              matches.append(path)
+          if not matches:
+              sys.exit("no task-spec JSON found in the downloaded artifact")
+          if len(matches) > 1:
+              sys.exit(
+                  "ambiguous artifact: %d task-spec candidates" % len(matches)
+              )
+          Path("out/task-spec.input.json").write_text(
+              matches[0].read_text(encoding="utf-8"), encoding="utf-8"
+          )
+          print(f"task spec extracted from {matches[0]}")
+          PY
+
+      - name: Validate task spec
+        id: validate
+        env:
+          EXPECTED_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          python3 work/scripts/task_spec.py validate \
+            --spec out/task-spec.input.json \
+            --out-dir out \
+            --expected-owner "$EXPECTED_OWNER" >> "$GITHUB_OUTPUT"
+
+      # token_scope -- потолок того, что прогону разрешено: write требует
+      # переданного TASK_TOKEN (github.token здесь read-only), а чужой repo
+      # без токена вообще не чекаутится.
+      - name: Check token scope
+        env:
+          TASK_TOKEN: ${{ secrets.TASK_TOKEN }}
+          CONTENTS: ${{ steps.validate.outputs.contents }}
+          PULL_REQUESTS: ${{ steps.validate.outputs.pull_requests }}
+          ACTIONS: ${{ steps.validate.outputs.actions }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          CURRENT_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "token scope: contents=$CONTENTS pull_requests=$PULL_REQUESTS actions=$ACTIONS"
+          if [ "$CONTENTS" = "write" ] && [ -z "${TASK_TOKEN:-}" ]; then
+            echo "::error::token_scope.contents=write requires the TASK_TOKEN secret (github.token is read-only here)" >&2
+            exit 1
+          fi
+          if [ "$REPO" != "$CURRENT_REPO" ] && [ -z "${TASK_TOKEN:-}" ]; then
+            echo "::error::checkout of $REPO requires the TASK_TOKEN secret (github.token is scoped to $CURRENT_REPO)" >&2
+            exit 1
+          fi
+
+      - name: Checkout target at base SHA (issue)
+        if: steps.validate.outputs.kind == 'issue'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.validate.outputs.repo }}
+          ref: ${{ steps.validate.outputs.base_sha }}
+          token: ${{ secrets.TASK_TOKEN || github.token }}
+          path: target
+          persist-credentials: false
+
+      # PR-контур: ветка PR по head_ref, а для meta-review без head_ref --
+      # refs/pull/<pr>/head. Точный head проверяется следующим шагом.
+      - name: Checkout target PR head (pr-fix/meta-review)
+        if: steps.validate.outputs.kind != 'issue'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.validate.outputs.repo }}
+          ref: ${{ steps.validate.outputs.checkout_ref }}
+          token: ${{ secrets.TASK_TOKEN || github.token }}
+          path: target
+          persist-credentials: false
+
+      - name: Verify checked-out head
+        env:
+          EXPECTED: ${{ steps.validate.outputs.checkout_sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git -C target rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::checked-out head $actual != expected $EXPECTED (branch moved or spec is stale)" >&2
+            exit 1
+          fi
+          echo "checked out $actual"
+
+      # Контекст из task-spec (spec есть у pr-fix/meta-review всегда и может
+      # быть у issue). Prompt строится только из провалидированных полей.
+      - name: Build task context
+        if: steps.validate.outputs.has_spec == 'true'
+        run: |
+          set -euo pipefail
+          python3 work/scripts/task_spec.py context \
+            --spec out/task-spec.json \
+            --out-dir out
+
+      # Issue без spec в payload: прежний путь prompt'а из issue
+      # (fetch_issue.py). Ему нужен issues:read -- вызывающий передаёт
+      # подходящий TASK_TOKEN; иначе шаг честно падает, а не выдумывает тело.
+      - name: Build prompt from issue (existing path)
+        if: steps.validate.outputs.kind == 'issue' && steps.validate.outputs.has_spec != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TASK_TOKEN || github.token }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          ISSUE: ${{ steps.validate.outputs.issue }}
+          BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          TARGET: ${{ steps.validate.outputs.repo_name }}
+          EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          python3 work/scripts/fetch_issue.py \
+            --repo "$REPO" \
+            --issue "$ISSUE" \
+            --target "$TARGET" \
+            --base-sha "$BASE_SHA" \
+            --template work/scripts/prompt.md \
+            --out-dir out
+
+      # Issue-прогон идёт прежней цепочкой: run_agent.sh -> run_chain.py.
+      # Ключ слота вызывающий резолвит сам (как plan в agent.yml) и передаёт
+      # уже как NVIDIA_API_KEY; шаблон не подменяет отсутствующий ключ.
+      - name: Run agent chain (issue)
+        id: chain_issue
+        if: steps.validate.outputs.kind == 'issue'
+        env:
+          TARGET: ${{ steps.validate.outputs.repo_name }}
+          ISSUE: ${{ steps.validate.outputs.issue }}
+          BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
+          HERMES_TIMEOUT_SECONDS: "3600"
+          HARNESS_CHAIN_BUDGET_SECONDS: ${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}
+          HARNESS_SUBAGENT_MAX_PARALLEL: ${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}
+          HARNESS_COMPLEXITY_GRADING: ${{ vars.HARNESS_COMPLEXITY_GRADING || '0' }}
+          DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
+          EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p workspace
+          bash work/scripts/run_agent.sh \
+            "$PWD/target" \
+            "$PWD/workspace" \
+            "$PWD/out" \
+            "$PWD/out/prompt.txt" \
+            "$TARGET" \
+            "$ISSUE" \
+            "$BASE_SHA" \
+            ""
+
+      # Issue-less режим (pr-fix/meta-review) держат #77/#78: run_chain.py
+      # сейчас требует --issue. Проверяем это динамически по исходнику:
+      # когда required=True уберут, шаблон начнёт прогон без правок здесь.
+      # Успех не имитируется -- при блокере шаг падает с явным перечнем.
+      - name: Check issue-less chain support
+        id: noissue
+        if: steps.validate.outputs.kind != 'issue'
+        env:
+          KIND: ${{ steps.validate.outputs.kind }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+          BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          blockers=()
+          if grep -Eq 'add_argument\("--issue", required=True' work/scripts/run_chain.py; then
+            blockers+=("scripts/run_chain.py requires --issue (argparse required=True) for key-slot/meta.json")
+          fi
+          if [ -z "${BASE_SHA}" ]; then
+            blockers+=("base_sha is missing in the task spec: the chain needs it (--base-sha)")
+          fi
+          if grep -Fq 'ISSUE="${6:?issue number}"' work/scripts/run_agent.sh; then
+            echo "::notice::run_agent.sh still requires ISSUE; the issue-less path calls run_chain.py directly (no subagent monitor)"
+          fi
+          if [ "${#blockers[@]}" -gt 0 ]; then
+            for blocker in "${blockers[@]}"; do
+              echo "::error::task-runner blocked (${KIND}): ${blocker}"
+            done
+            echo "::error::task spec was validated and ${REPO} checked out at ${HEAD_SHA}; no agent was run and no new head was produced. Issue-less mode is a remaining item in the fah-work #77/#78 zone."
+            exit 1
+          fi
+          echo "supported=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run agent chain (issue-less)
+        id: chain_noissue
+        if: steps.noissue.outputs.supported == 'true'
+        env:
+          TARGET: ${{ steps.validate.outputs.repo_name }}
+          BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
+          HERMES_TIMEOUT_SECONDS: "3600"
+          HARNESS_CHAIN_BUDGET_SECONDS: ${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}
+          HARNESS_SUBAGENT_MAX_PARALLEL: ${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}
+          DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
+          EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          mkdir -p workspace
+          python3 work/scripts/run_chain.py \
+            --prompt "$PWD/out/prompt.txt" \
+            --base "$PWD/target" \
+            --workspace "$PWD/workspace" \
+            --out "$PWD/out" \
+            --target "$TARGET" \
+            --base-sha "$BASE_SHA"
+
+      # Валидация выхода: скан ТОЛЬКО патча агента (added lines), а не всего
+      # workspace -- чужие фикстуры не блокируют, спрятанный секрет ловится.
+      - name: Install gitleaks (sha256-pinned)
+        if: always() && (steps.chain_issue.outcome == 'success' || steps.chain_noissue.outcome == 'success')
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "/tmp/${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          echo "${GITLEAKS_SHA256}  /tmp/${archive}" | sha256sum --check --strict -
+          tar -xz -C "$HOME/.local/bin" -f "/tmp/${archive}" gitleaks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Gitleaks scan agent patch
+        if: always() && (steps.chain_issue.outcome == 'success' || steps.chain_noissue.outcome == 'success')
+        run: |
+          set -euo pipefail
+          python3 work/scripts/gitleaks_scan.py \
+            --out-dir out \
+            --workspace workspace
+
+      # Push нового head -- обязанность шаблона для PR-контура. Шаг честно
+      # заперт: он возможен только после issue-less прогона цепочки (сейчас
+      # блокер выше) и требует contents:write. Тот же SHA не пушится:
+      # assert_new_head.
+      - name: Push new head (PR kinds)
+        # Без always(): push не должен выполняться, если gitleaks нашёл секрет
+        # в патче или предыдущий шаг упал.
+        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write' && steps.chain_noissue.outcome == 'success'
+        env:
+          TASK_TOKEN: ${{ secrets.TASK_TOKEN }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          HEAD_REF: ${{ steps.validate.outputs.head_ref }}
+          PR: ${{ steps.validate.outputs.pr }}
+          OLD_HEAD: ${{ steps.validate.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HEAD_REF}" ]; then
+            echo "::error::push requires head_ref in the task spec" >&2
+            exit 1
+          fi
+          if [ -z "${TASK_TOKEN:-}" ]; then
+            echo "::error::push requires the TASK_TOKEN secret (contents: write)" >&2
+            exit 1
+          fi
+          if [ ! -s out/patch.diff ]; then
+            echo "::error::agent produced no patch: refusing to push an empty head" >&2
+            exit 1
+          fi
+          git -C target apply --index "$PWD/out/patch.diff"
+          git -C target \
+            -c user.name="free-autonomy-harness-bot[bot]" \
+            -c user.email="free-autonomy-harness-bot[bot]@users.noreply.github.com" \
+            commit -m "fix: address review for PR #${PR}"
+          NEW_HEAD="$(git -C target rev-parse HEAD)"
+          python3 work/scripts/task_spec.py new-head --old "$OLD_HEAD" --new "$NEW_HEAD"
+          # Токен не попадает ни в URL remote, ни в argv: credential helper
+          # читает его из env в момент push, ошибки git его не печатают.
+          git -C target config credential.helper \
+            '!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=${TASK_TOKEN}"; }; f'
+          git -C target remote add push "https://github.com/${REPO}.git"
+          git -C target push push "HEAD:${HEAD_REF}"
+
+      # Artifact-имя run-scoped: внутри одного run уникален и github.job
+      # (кандидаты -- разные job'ы вызова). Параллельные кандидаты одного
+      # job'а не запускаются.
+      - name: Upload task output
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: task-runner-output-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: out/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Job summary
+        if: always()
+        env:
+          KIND: ${{ steps.validate.outputs.kind }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          ISSUE: ${{ steps.validate.outputs.issue }}
+          PR: ${{ steps.validate.outputs.pr }}
+          BASE_SHA: ${{ steps.validate.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
+          CONTENTS: ${{ steps.validate.outputs.contents }}
+          PULL_REQUESTS: ${{ steps.validate.outputs.pull_requests }}
+          ACTIONS: ${{ steps.validate.outputs.actions }}
+          CHAIN_ISSUE: ${{ steps.chain_issue.outcome }}
+          CHAIN_NOISSUE: ${{ steps.chain_noissue.outcome }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## work / task-runner"
+            echo "- kind: ${KIND:-unknown}"
+            echo "- repo: ${REPO:-unknown}"
+            echo "- issue: ${ISSUE:-none} pr: ${PR:-none}"
+            echo "- base: ${BASE_SHA:-none} head: ${HEAD_SHA:-none}"
+            echo "- token scope: contents=${CONTENTS:-?} pull_requests=${PULL_REQUESTS:-?} actions=${ACTIONS:-?}"
+            echo "- chain: issue=${CHAIN_ISSUE:-not-run} issue-less=${CHAIN_NOISSUE:-not-run}"
+          } >> "$GITHUB_STEP_SUMMARY"
