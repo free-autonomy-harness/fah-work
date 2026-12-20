@@ -380,9 +380,11 @@ SYSTEM_PROMPT = """\
 - language — язык целевого кода по именам файлов (например typescript), иначе
   "unknown";
 - target — ровно значение target из FACTS;
-- source_run — ровно "run-<id>" из FACTS; source_issue — номер issue из FACTS;
+- source_run — ровно "run-<id>" из FACTS; source_issue — номер issue из FACTS,
+  если он там есть (нет issue — не выдумывай его);
 - provenance — объект {"run": "run-<id>"} строго из FACTS; issue добавляй только
-  если он есть в FACTS (тогда provenance.issue = source_issue);
+  если он есть в FACTS (тогда provenance.issue = source_issue); нет issue в
+  FACTS — не включай provenance.issue (и не пиши 0);
 - created_at — ISO-8601 с таймзоной (например 2026-12-08T12:00:00+00:00);
 - ttl_days — целое > 0 (обычно 180);
 - outcomes — {"successes": 1, "failures": 0};
@@ -394,7 +396,7 @@ SYSTEM_PROMPT = """\
 Схема урока (ровно эти поля):
 {"id": "...", "target": "...", "task_type": "...", "language": "...",
  "symptom": "...", "cause": "...", "action": "...", "verify_evidence": "...",
- "evidence_contrast": "...", "source_run": "run-...", "source_issue": 0,
+ "evidence_contrast": "...", "source_run": "run-...",
  "provenance": {"run": "run-..."},
  "created_at": "...", "ttl_days": 180, "outcomes": {"successes": 1, "failures": 0}}
 """
@@ -784,13 +786,12 @@ def extract_lesson(
                     quarantine_lesson(raw, error or "invalid lesson", quarantine_dir)
                 )
                 continue
+            # T123: провенанс черновика берётся только из FACTS детерминированно
+            # (run/issue сверены с source_* выше), а не из ответа модели:
+            # выдуманный pr не должен подменять issue в require_provenance.
+            lesson.pop("provenance", None)
             if provenance is not None:
-                # T123: провенанс черновика берётся из FACTS детерминированно
-                # (run/issue сверены с source_* выше), а не из ответа модели;
-                # уже валидированный pr сохраняется, если модель его дала.
-                stamped = dict(lesson.get("provenance") or {})
-                stamped.update(provenance)
-                lesson["provenance"] = stamped
+                lesson["provenance"] = dict(provenance)
             valid.append(lesson)
 
         if not valid:

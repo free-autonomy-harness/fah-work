@@ -265,12 +265,35 @@ class SchemaValidationTest(unittest.TestCase):
         self.assertIsNone(lesson)
         self.assertIn("target", error or "")
 
+        # F2: подстрочное совпадение не считается ссылкой на прогон:
+        # run-1<RUN_ID> содержит RUN_ID, но относится к другому прогону.
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(source_run=f"run-1{RUN_ID}"),
+            run_id=RUN_ID,
+            issue=ISSUE,
+            target=TARGET,
+        )
+        self.assertIsNone(lesson)
+        self.assertIn("source_run", error or "")
+
+        # Нормализация run-<id> ≡ <id>: голый id принимается.
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(source_run=RUN_ID),
+            run_id=RUN_ID,
+            issue=ISSUE,
+            target=TARGET,
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(lesson)
+
 
 class ProvenanceStampTest(unittest.TestCase):
     """T123: провенанс урока проставляется из FACTS (fah-work#67, fah-shell#45)."""
 
-    def _extract(self, root: Path, artifact: Path, **kwargs):
-        stub = NIMStub(json.dumps({"lessons": [valid_lesson()]}))
+    def _extract(self, root: Path, artifact: Path, lesson: dict | None = None, **kwargs):
+        stub = NIMStub(
+            json.dumps({"lessons": [lesson if lesson is not None else valid_lesson()]})
+        )
         original = extractor.post_json
         extractor.post_json = stub
         try:
@@ -331,6 +354,39 @@ class ProvenanceStampTest(unittest.TestCase):
         self.assertEqual(
             lesson["provenance"], {"run": f"run-{RUN_ID}", "issue": ISSUE}
         )
+
+    def test_model_provenance_is_not_stamped(self) -> None:
+        """F1: схема #67 пропускает provenance модели, но в черновик идёт
+        только провенанс из FACTS: выдуманный pr не подменяет issue."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(
+                root,
+                artifact,
+                lesson=valid_lesson(provenance={"run": f"run-{RUN_ID}", "pr": 999}),
+                run_id=RUN_ID,
+                structured_memory_dir=_provenance_memory_dir(root / "schema"),
+            )
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["lessons"][0]["provenance"],
+            {"run": f"run-{RUN_ID}", "issue": ISSUE},
+        )
+
+    def test_model_provenance_is_dropped_without_run_facts(self) -> None:
+        """F1: без run-данных в FACTS провенанс модели не сохраняется."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(
+                root,
+                artifact,
+                lesson=valid_lesson(provenance={"run": "run-999"}),
+                structured_memory_dir=_provenance_memory_dir(root / "schema"),
+            )
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertNotIn("provenance", data["lessons"][0])
 
     def test_draft_without_run_facts_has_no_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -622,6 +678,20 @@ def validate_lesson(data, strict=True):
     return _original_validate_lesson(data, strict=strict)
 '''
     (scripts / "structured_memory.py").write_text(wrapper, encoding="utf-8")
+    return scripts
+
+
+def _provenance_memory_dir(root: Path) -> Path:
+    """Копия structured_memory с provenance в ALLOWED (схема fah-work#67)."""
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    source = (SCRIPTS / "structured_memory.py").read_text(encoding="utf-8")
+    patched = source.replace(
+        "ALLOWED = REQUIRED | {", 'ALLOWED = REQUIRED | {"provenance",', 1
+    )
+    if patched == source:
+        raise AssertionError("ALLOWED не найден в structured_memory для патча")
+    (scripts / "structured_memory.py").write_text(patched, encoding="utf-8")
     return scripts
 
 
