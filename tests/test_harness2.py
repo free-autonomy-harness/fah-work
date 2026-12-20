@@ -227,6 +227,14 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaises(harness2.Harness2Error):
                     harness2.read_config(value)
 
+    def test_read_config_rejects_huge_integer_fail_closed(self) -> None:
+        # json.loads raises a plain ValueError (not JSONDecodeError) for an
+        # integer literal above sys.get_int_max_str_digits(); the config
+        # reader must still fail closed with Harness2Error, not a traceback.
+        huge = '{"schema": ' + "1" * 5000 + "}"
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.read_config(huge)
+
     def test_resolve_models(self) -> None:
         config = harness2.resolve_models(
             harness2.parse_config(config_document()), chain()
