@@ -626,7 +626,8 @@ class GitleaksFeedbackTest(unittest.TestCase):
 
     def test_env_secret_in_file_is_redacted(self) -> None:
         """File из отчёта проходит redact: секрет в пути не утекает в state."""
-        env_secret = "sentinel-env-secret-0123456789"
+        # Собирается в runtime: секрет-подобные литералы в фикстурах запрещены.
+        env_secret = "-".join(["sentinel", "env", "secret", "0123456789"])
         self.write_report(
             [
                 {
@@ -649,6 +650,40 @@ class GitleaksFeedbackTest(unittest.TestCase):
         )
         state = self.body_of(self.run_notify(), 10)
         self.assertIn('"line": null', state)
+
+    def test_huge_start_line_is_capped(self) -> None:
+        """Огромный int в StartLine не раздувает state выше лимита GitHub 65k."""
+        huge = 10**4000
+        self.write_report(
+            [
+                {"RuleID": "generic-api-key", "File": "a.py", "StartLine": huge},
+                {"RuleID": "generic-api-key", "File": "b.py", "StartLine": -5},
+                {
+                    "RuleID": "generic-api-key",
+                    "File": "c.py",
+                    "StartLine": notify.GITLEAKS_LINE_MAX,
+                },
+            ]
+        )
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertEqual(state.count('"line": null'), 2)
+        self.assertIn(f'"line": {notify.GITLEAKS_LINE_MAX}', state)
+        self.assertNotIn("1" + "0" * 99, state)
+        self.assertLess(len(state), 65000)
+
+    def test_overlong_int_report_does_not_crash(self) -> None:
+        """Число длиннее лимита парсера int: отчёт игнорируется, notify жив."""
+        raw = (
+            '[{"RuleID": "generic-api-key", "File": "a.py", "StartLine": '
+            + "9" * 5000
+            + "}]"
+        )
+        (self.artifact / "gitleaks.json").write_text(raw, encoding="utf-8")
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertIn('"gitleaks": []', state)
+        self.assertIn('"run_id": "345"', state)
 
     def test_non_dict_entries_are_ignored(self) -> None:
         self.write_report(

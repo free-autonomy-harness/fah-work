@@ -161,6 +161,10 @@ GITLEAKS_DETAIL_LIMIT = 5
 GITLEAKS_STATE_LIMIT = 20
 # rule/file приходят из отчёта, который мог быть подделан агентом.
 GITLEAKS_FIELD_CHARS = 200
+# StartLine оттуда же: огромный int (тысячи цифр) раздул бы state/detail
+# выше лимита комментария GitHub 65k. Реальные номера строк на много
+# порядков меньше.
+GITLEAKS_LINE_MAX = 1_000_000_000
 
 
 def gitleaks_field(value: Any) -> str:
@@ -171,6 +175,20 @@ def gitleaks_field(value: Any) -> str:
     """
     text = str(value or "").replace("\n", " ").replace("\r", " ").strip()
     return redact(text)[:GITLEAKS_FIELD_CHARS]
+
+
+def gitleaks_line(value: Any) -> int | None:
+    """StartLine: только не-bool int в разумных границах.
+
+    Огромный int из подделанного отчёта раздувает state/detail выше лимита
+    комментария GitHub (65k), поэтому значение ограничено GITLEAKS_LINE_MAX;
+    отрицательные и выходящие за границы номера строк бессмысленны.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    if not 0 <= value <= GITLEAKS_LINE_MAX:
+        return None
+    return value
 
 
 def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
@@ -185,7 +203,9 @@ def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
     path = Path(artifact_dir) / GITLEAKS_REPORT
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+        # длины int: число в отчёте может быть длиннее лимита парсера.
         return []
     if not isinstance(data, list):
         return []
@@ -195,14 +215,14 @@ def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
             continue
         rule = gitleaks_field(item.get("RuleID"))
         file = gitleaks_field(item.get("File"))
-        line = item.get("StartLine")
+        line = gitleaks_line(item.get("StartLine"))
         if not rule and not file:
             continue
         findings.append(
             {
                 "rule": rule,
                 "file": file,
-                "line": line if isinstance(line, int) and not isinstance(line, bool) else None,
+                "line": line,
             }
         )
     return findings
