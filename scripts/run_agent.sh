@@ -116,7 +116,24 @@ cleanup() {
                 echo "[run_agent] Monitor still alive, sending SIGKILL"
                 kill -KILL "${MONITOR_PID}" 2>/dev/null
             fi
-            wait "${MONITOR_PID}" 2>/dev/null
+            # Bounded wait: `wait` без ограничения мог повесить teardown job'а,
+            # если монитор не умирает (например, D-state). Ждём максимум 10с;
+            # зомби (state Z) реапится через wait мгновенно, живой застрявший
+            # процесс оставляем init'у.
+            for _ in {1..10}; do
+                kill -0 "${MONITOR_PID}" 2>/dev/null || break
+                sleep 1
+            done
+            if kill -0 "${MONITOR_PID}" 2>/dev/null; then
+                state="$(awk '{print $3}' "/proc/${MONITOR_PID}/stat" 2>/dev/null || true)"
+                if [[ "${state}" == "Z" ]]; then
+                    wait "${MONITOR_PID}" 2>/dev/null || true
+                else
+                    echo "[run_agent] Monitor ${MONITOR_PID} not gone after 10s (state ${state:-unknown}); not waiting"
+                fi
+            else
+                wait "${MONITOR_PID}" 2>/dev/null || true
+            fi
         fi
     fi
 }
