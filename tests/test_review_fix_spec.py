@@ -434,7 +434,7 @@ def workflow_step(name: str) -> str:
 
 
 class WorkflowStepsTest(unittest.TestCase):
-    """Шаги workflow гоняются в фейковом workspace: work/ + artifact/.
+    """Шаги workflow гоняются как есть в фейковом workspace.
 
     Регрессия: шаги исполняются из GITHUB_WORKSPACE, а fah-work чекаутится в
     work/; импорт scripts.* из heredoc без sys.path.insert падал с
@@ -446,11 +446,11 @@ class WorkflowStepsTest(unittest.TestCase):
         (root / "artifact").mkdir()
 
     def run_step(
-        self, name: str, root: Path, **env: str
+        self, name: str, root: Path, env: dict | None = None
     ) -> subprocess.CompletedProcess:
         merged = dict(os.environ)
         merged.pop("PYTHONPATH", None)
-        merged.update(env)
+        merged.update(env or {})
         return subprocess.run(
             ["bash", "-c", workflow_step(name)],
             cwd=root,
@@ -459,6 +459,22 @@ class WorkflowStepsTest(unittest.TestCase):
             env=merged,
             check=False,
         )
+
+    def resolve_mode(
+        self, root: Path, event: str, mode: str = ""
+    ) -> tuple[subprocess.CompletedProcess, str]:
+        output = root / "mode_output"
+        output.write_text("", encoding="utf-8")
+        result = self.run_step(
+            "Resolve mode",
+            root,
+            {
+                "EVENT_NAME": event,
+                "INPUT_MODE": mode,
+                "GITHUB_OUTPUT": str(output),
+            },
+        )
+        return result, output.read_text(encoding="utf-8")
 
     def test_extract_spec_from_artifact_resolves_work_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -483,9 +499,11 @@ class WorkflowStepsTest(unittest.TestCase):
             result = self.run_step(
                 "Resolve artifact repository",
                 root,
-                ARTIFACT_REPO="free-autonomy-harness/fah-manage-settings",
-                OWNER="free-autonomy-harness",
-                GITHUB_OUTPUT=str(output),
+                {
+                    "ARTIFACT_REPO": "free-autonomy-harness/fah-manage-settings",
+                    "OWNER": "free-autonomy-harness",
+                    "GITHUB_OUTPUT": str(output),
+                },
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             written = output.read_text(encoding="utf-8")
@@ -493,6 +511,162 @@ class WorkflowStepsTest(unittest.TestCase):
                 "repo=free-autonomy-harness/fah-manage-settings", written
             )
             self.assertIn("name=fah-manage-settings", written)
+
+    def test_repository_dispatch_maps_to_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result, written = self.resolve_mode(root, "repository_dispatch")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("mode=run", written)
+            # Защитный дефолт: dispatch без mode не должен молча уходить в run
+            # от имени workflow_dispatch.
+            result, written = self.resolve_mode(root, "workflow_dispatch")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("mode=validate", written)
+            result, written = self.resolve_mode(root, "workflow_dispatch", "run")
+            self.assertIn("mode=run", written)
+            result, _ = self.resolve_mode(root, "workflow_dispatch", "bogus")
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_validate_mode_reaches_success_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            result = self.run_step(
+                "Materialize inline spec",
+                root,
+                {"SPEC_JSON": json.dumps(spec()), "SPEC_OBJECT": "null"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.run_step(
+                "Validate review-fix spec",
+                root,
+                {"EXPECTED_OWNER": "free-autonomy-harness", "BASE_SHA": OTHER},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / "out" / "review-fix-task.json").exists())
+            summary = root / "summary.md"
+            result = self.run_step(
+                "Validate mode summary",
+                root,
+                {
+                    "REPO": REPO,
+                    "PR": "56",
+                    "HEAD_SHA": HEAD,
+                    "HEAD_REF": "feat/review-fix-run",
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(
+                "spec validated; agent run not started (mode=validate)",
+                result.stdout,
+            )
+            self.assertIn("mode=validate", summary.read_text(encoding="utf-8"))
+
+    def test_run_mode_fails_with_blockers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            result = self.run_step(
+                "Issue-less agent run is blocked",
+                root,
+                {
+                    "HEAD_SHA": HEAD,
+                    "REPO": REPO,
+                    "PR": "56",
+                    "HEAD_REF": "feat/review-fix-run",
+                },
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("run_chain.py requires --issue", result.stdout)
+            self.assertIn("run_agent.sh requires ISSUE", result.stdout)
+            self.assertIn(
+                "agent.yml builds the prompt from an issue", result.stdout
+            )
+
+    def test_garbage_spec_fails_in_both_modes(self) -> None:
+        # Валидация общая для режимов: у шага нет mode-условия, поэтому
+        # мусорная спека падает и в validate, и в run.
+        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        validate_step = next(
+            step
+            for step in doc["jobs"]["review-fix"]["steps"]
+            if step.get("name") == "Validate review-fix spec"
+        )
+        self.assertNotIn("if", validate_step)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            result = self.run_step(
+                "Materialize inline spec",
+                root,
+                {"SPEC_JSON": "{not json", "SPEC_OBJECT": "null"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.run_step(
+                "Validate review-fix spec",
+                root,
+                {"EXPECTED_OWNER": "free-autonomy-harness", "BASE_SHA": ""},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not valid JSON", result.stderr)
+
+    def test_exact_head_mismatch_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            subprocess.run(["git", "init", "-q", str(target)], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(target),
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "x",
+                ],
+                check=True,
+            )
+            head = subprocess.run(
+                ["git", "-C", str(target), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            bad = self.run_step("Verify checked-out head", root, {"EXPECTED": OTHER})
+            self.assertNotEqual(bad.returncode, 0)
+            good = self.run_step("Verify checked-out head", root, {"EXPECTED": head})
+            self.assertEqual(good.returncode, 0, good.stderr)
+
+    def test_leaking_spec_fails_without_echo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            result = self.run_step(
+                "Materialize inline spec",
+                root,
+                {
+                    "SPEC_JSON": json.dumps(spec(title=f"leak {SECRET_NVIDIA}")),
+                    "SPEC_OBJECT": "null",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.run_step(
+                "Validate review-fix spec",
+                root,
+                {"EXPECTED_OWNER": "free-autonomy-harness", "BASE_SHA": ""},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("nvidia-key", result.stderr)
+            self.assertNotIn(SECRET_NVIDIA, result.stderr)
 
 
 class CliTest(unittest.TestCase):
