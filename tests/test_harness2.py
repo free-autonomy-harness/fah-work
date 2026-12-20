@@ -101,6 +101,22 @@ def report_view(run_dir: Path) -> tuple[str, str]:
     assembler_dir = run_dir / "assembler"
     decision_path = assembler_dir / "decision.md"
     patch_path = assembler_dir / "patch.diff"
+    meta_path = assembler_dir / "meta.json"
+    if meta_path.exists():
+        # candidate_report rejects a malformed assembler meta.json with exit 2.
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise AssertionError(f"{meta_path}: meta.json must be a JSON object")
+        model = meta.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise AssertionError(f"{meta_path}: 'model' must be a non-empty string")
+        strategy = meta.get("strategy")
+        if strategy is not None and (
+            not isinstance(strategy, str) or not strategy.strip()
+        ):
+            raise AssertionError(
+                f"{meta_path}: 'strategy' must be a non-empty string when present"
+            )
     if not decision_path.is_file() and not patch_path.is_file():
         return fallback, fallback
     text = decision_path.read_text(encoding="utf-8") if decision_path.is_file() else ""
@@ -593,6 +609,48 @@ class RunDirTest(unittest.TestCase):
                 with self.subTest(path=path.name):
                     self.assertNotIn(secret, path.read_text())
                     self.assertIn("***", path.read_text())
+
+    def test_assembler_strategy_meta_is_accepted_by_candidate_report(self) -> None:
+        # candidate_report exits 2 on a present-but-blank assembler strategy, so
+        # harness2 must either fail closed or write a normalized value.
+        for strategy in (None, "assemble", " assemble ", "\tassemble\n"):
+            with self.subTest(strategy=strategy):
+                with tempfile.TemporaryDirectory() as tmp:
+                    run_dir = Path(tmp) / "harness2"
+                    harness2.write_run_dir(
+                        run_dir,
+                        two_candidates(),
+                        harness2.AssemblerResult(
+                            text="DECISION: A",
+                            model="model-assembler",
+                            strategy=strategy,
+                        ),
+                    )
+                    meta = json.loads(
+                        (run_dir / "assembler" / "meta.json").read_text()
+                    )
+                    if strategy is None:
+                        self.assertNotIn("strategy", meta)
+                    else:
+                        self.assertEqual(meta["strategy"], "assemble")
+                    # report_view mirrors candidate_report's meta validation.
+                    self.assertEqual(report_view(run_dir), ("A", "A"))
+
+        for strategy in ("", "   ", "\t\n", 123):
+            with self.subTest(strategy=strategy):
+                with tempfile.TemporaryDirectory() as tmp:
+                    run_dir = Path(tmp) / "harness2"
+                    with self.assertRaises(harness2.Harness2Error):
+                        harness2.write_run_dir(
+                            run_dir,
+                            two_candidates(),
+                            harness2.AssemblerResult(
+                                text="DECISION: A",
+                                model="model-assembler",
+                                strategy=strategy,
+                            ),
+                        )
+                    self.assertFalse(run_dir.exists())
 
     def test_report_patch_source(self) -> None:
         report = {

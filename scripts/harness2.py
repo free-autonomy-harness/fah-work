@@ -412,8 +412,8 @@ def decide(
 
     An assembler patch is only accepted for MERGED/REWRITTEN; for A|B it must
     be absent/empty. Malformed assembler output falls back to the ranking;
-    invalid assembler provenance (a model collision) still fails closed with
-    ``Harness2Error``.
+    invalid assembler provenance (a model collision or a blank model/strategy)
+    still fails closed with ``Harness2Error``.
     """
     ordered = validate_results(results)
     ranking = rank_candidates(ordered)
@@ -428,6 +428,11 @@ def decide(
             if assembler.model.strip() in {result.model for result in ordered}:
                 raise Harness2Error(
                     "assembler model must differ from both candidate models"
+                )
+        if assembler.strategy is not None:
+            if not isinstance(assembler.strategy, str) or not assembler.strategy.strip():
+                raise Harness2Error(
+                    "assembler strategy must be a non-empty string when present"
                 )
         parsed = parse_decision(assembler.text)
         notes.extend(parsed.notes)
@@ -538,8 +543,8 @@ def write_run_dir(
             assembler_dir.mkdir()
             if assembler.model:
                 meta = {"model": redact(assembler.model)}
-                if assembler.strategy:
-                    meta["strategy"] = redact(assembler.strategy)
+                if assembler.strategy is not None:
+                    meta["strategy"] = redact(assembler.strategy.strip())
                 (assembler_dir / META_FILE).write_text(
                     json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8"
                 )
