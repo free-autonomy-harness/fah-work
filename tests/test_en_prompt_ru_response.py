@@ -104,7 +104,9 @@ class SecretFixtureRuleTest(unittest.TestCase):
             with self.subTest(template=name):
                 # Конкретный пример правила: значение собирается из частей.
                 self.assertIn('"0123456789abcdef" * 2', text)
-                self.assertIn('redact(f"x-api-key: {value}")', text)
+                self.assertIn(
+                    'redact(f"x-api-key: {value}", extra_secrets=[value])', text
+                )
                 self.assertIn("gitleaks", text)
                 self.assertIn("diff", text)
         self.assertIn("литералом", ru)

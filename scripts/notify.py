@@ -156,6 +156,21 @@ DIAG_ERROR_CHARS = 160
 # местоположение находки: Match/Secret не публикуем никогда.
 GITLEAKS_REPORT = "gitleaks.json"
 GITLEAKS_DETAIL_LIMIT = 5
+# State живёт в том же комментарии issue, что и detail: без cap подделанный
+# или огромный отчёт раздувает комментарий сверх лимита GitHub (65k).
+GITLEAKS_STATE_LIMIT = 20
+# rule/file приходят из отчёта, который мог быть подделан агентом.
+GITLEAKS_FIELD_CHARS = 200
+
+
+def gitleaks_field(value: Any) -> str:
+    """Строка отчёта: без переводов строк, с redact и ограничением длины.
+
+    File/RuleID тоже могут содержать секрет (env-значение в пути) — они
+    редактируются так же, как detail, а не только Match/Secret.
+    """
+    text = str(value or "").replace("\n", " ").replace("\r", " ").strip()
+    return redact(text)[:GITLEAKS_FIELD_CHARS]
 
 
 def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
@@ -164,7 +179,8 @@ def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
     Отчёт пишет scripts/gitleaks_scan.py: JSON-список находок (--redact) или
     объект {"error": ...} при сбое сканера. Берём только RuleID/File/
     StartLine: поля Match/Secret (даже редактированные) в state не попадают.
-    Отсутствующий/пустой/битый файл — просто []: notify не должен падать.
+    Отсутствующий/пустой/битый файл (в т.ч. не-UTF8) — просто []: notify не
+    должен падать.
     """
     path = Path(artifact_dir) / GITLEAKS_REPORT
     try:
@@ -177,8 +193,8 @@ def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
     for item in data:
         if not isinstance(item, dict):
             continue
-        rule = str(item.get("RuleID") or "").replace("\n", " ").replace("\r", " ").strip()
-        file = str(item.get("File") or "").replace("\n", " ").replace("\r", " ").strip()
+        rule = gitleaks_field(item.get("RuleID"))
+        file = gitleaks_field(item.get("File"))
         line = item.get("StartLine")
         if not rule and not file:
             continue
@@ -652,7 +668,7 @@ def _main() -> int:
         # structured route/exit/duration/usage diagnostics.
         meta_error = diagnostic_error(meta or {}, {})
         gitleaks = gitleaks_findings(artifact_dir)
-        detail = redact(
+        detail = (
             f"work/agent завершился с `{conclusion or 'unknown'}`"
             + (f": {meta_error}" if meta_error else "")
             + (f". Маршруты: {chain_summary}" if chain_summary else "")
@@ -661,6 +677,9 @@ def _main() -> int:
             # Следующий прогон иначе не видит, что именно заблокировал гейт:
             # gitleaks-лог остаётся только в артефакте.
             detail += f". {gitleaks_detail(gitleaks)}"
+        # Один redact на финальный detail: rule/file уже отредактированы при
+        # извлечении, но склейка не должна пронести секрет из отчёта.
+        detail = redact(detail)
         # Действие — изменение комментария: один живой progress-комментарий
         # обновляется на месте. Отдельный failure-комментарий каждый раз
         # создавал дубли и оставлял issue без внятного диагноза.
@@ -687,7 +706,10 @@ def _main() -> int:
                 "finished": False,
                 "summary": detail[:600],
                 "route_diagnostics": diagnostics,
-                **({"gitleaks": gitleaks} if gitleaks else {}),
+                # Ключ пишем ВСЕГДА: update_state делает update поверх
+                # прошлого состояния, и без пустого списка находки прошлого
+                # прогона висели бы вечно («стейл»).
+                "gitleaks": gitleaks[:GITLEAKS_STATE_LIMIT],
                 "subagents": {**subagents, "calls": sub_calls},
                 "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
             },
@@ -728,6 +750,9 @@ def _main() -> int:
                 else (chain_summary or f"success via {route}")
             ),
             "route_diagnostics": diagnostics,
+            # Успех тоже чистит находки прошлого провала: state описывает
+            # текущий прогон, а не историю.
+            "gitleaks": [],
             "subagents": {**subagents, "calls": sub_calls},
         },
         # P2.3: cost-отчёт по usage*.json — в тот же state-комментарий issue,

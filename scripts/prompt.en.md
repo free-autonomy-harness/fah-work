@@ -84,7 +84,8 @@ self-report: if a check fails, the route is rejected:
 - Build secret/token test fixtures at runtime from parts, never as a literal:
   gitleaks scans added diff lines, and a secret-like literal (even a fake one)
   blocks the gate. Example: `value = "0123456789abcdef" * 2`, then
-  `redact(f"x-api-key: {value}")`.
+  `redact(f"x-api-key: {value}", extra_secrets=[value])` (without
+  `extra_secrets` the value is not masked: redact only knows env secrets).
 - Do not leave stubs or "not implemented" where the task requires a working
   action. If an item is not done, say so in `next` and keep `finished: false`.
 - One patch = one task. Do not make unrelated changes.
