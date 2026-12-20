@@ -151,6 +151,60 @@ def load_marked(
 USAGE_FIELDS = ("failure", "api_calls", "completed", "failed", "partial", "turn_exit_reason")
 DIAG_ERROR_CHARS = 160
 
+# Gitleaks-отчёт лежит в artifact рядом с meta.json (out/gitleaks.json
+# уезжает артефактом harness-output). В state переносим только
+# местоположение находки: Match/Secret не публикуем никогда.
+GITLEAKS_REPORT = "gitleaks.json"
+GITLEAKS_DETAIL_LIMIT = 5
+
+
+def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
+    """Находки gitleaks как [{rule,file,line}] или [] без падения.
+
+    Отчёт пишет scripts/gitleaks_scan.py: JSON-список находок (--redact) или
+    объект {"error": ...} при сбое сканера. Берём только RuleID/File/
+    StartLine: поля Match/Secret (даже редактированные) в state не попадают.
+    Отсутствующий/пустой/битый файл — просто []: notify не должен падать.
+    """
+    path = Path(artifact_dir) / GITLEAKS_REPORT
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    findings: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        rule = str(item.get("RuleID") or "").replace("\n", " ").replace("\r", " ").strip()
+        file = str(item.get("File") or "").replace("\n", " ").replace("\r", " ").strip()
+        line = item.get("StartLine")
+        if not rule and not file:
+            continue
+        findings.append(
+            {
+                "rule": rule,
+                "file": file,
+                "line": line if isinstance(line, int) and not isinstance(line, bool) else None,
+            }
+        )
+    return findings
+
+
+def gitleaks_detail(findings: list[dict[str, Any]]) -> str:
+    """Короткая строка для detail: `gitleaks: rule path:line` (без секретов)."""
+    parts: list[str] = []
+    for item in findings[:GITLEAKS_DETAIL_LIMIT]:
+        location = str(item.get("file") or "?")
+        if item.get("line") is not None:
+            location += f":{item['line']}"
+        parts.append(f"{item.get('rule') or 'unknown'} {location}")
+    text = "gitleaks: " + "; ".join(parts)
+    if len(findings) > GITLEAKS_DETAIL_LIMIT:
+        text += f"; +{len(findings) - GITLEAKS_DETAIL_LIMIT} more"
+    return text
+
 
 def load_usage(artifact_dir: Path) -> dict[str, dict[str, Any]]:
     """Прочитать structured Hermes usage-<route>.json, если они есть в artifact."""
@@ -597,11 +651,16 @@ def _main() -> int:
         # который мог содержать значительную часть prompt. Вместо него —
         # structured route/exit/duration/usage diagnostics.
         meta_error = diagnostic_error(meta or {}, {})
+        gitleaks = gitleaks_findings(artifact_dir)
         detail = redact(
             f"work/agent завершился с `{conclusion or 'unknown'}`"
             + (f": {meta_error}" if meta_error else "")
             + (f". Маршруты: {chain_summary}" if chain_summary else "")
         )
+        if gitleaks:
+            # Следующий прогон иначе не видит, что именно заблокировал гейт:
+            # gitleaks-лог остаётся только в артефакте.
+            detail += f". {gitleaks_detail(gitleaks)}"
         # Действие — изменение комментария: один живой progress-комментарий
         # обновляется на месте. Отдельный failure-комментарий каждый раз
         # создавал дубли и оставлял issue без внятного диагноза.
@@ -628,6 +687,7 @@ def _main() -> int:
                 "finished": False,
                 "summary": detail[:600],
                 "route_diagnostics": diagnostics,
+                **({"gitleaks": gitleaks} if gitleaks else {}),
                 "subagents": {**subagents, "calls": sub_calls},
                 "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
             },

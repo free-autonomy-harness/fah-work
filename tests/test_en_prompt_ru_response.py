@@ -94,6 +94,23 @@ class EnTemplateTest(unittest.TestCase):
         self.assertNotIn("**Russian**", ru)
 
 
+class SecretFixtureRuleTest(unittest.TestCase):
+    """Gitleaks сканирует added lines: фикстуры секретов собираются в runtime."""
+
+    def test_both_templates_forbid_secret_literals_in_test_fixtures(self) -> None:
+        ru = RU_TEMPLATE.read_text(encoding="utf-8")
+        en = EN_TEMPLATE.read_text(encoding="utf-8")
+        for name, text in (("ru", ru), ("en", en)):
+            with self.subTest(template=name):
+                # Конкретный пример правила: значение собирается из частей.
+                self.assertIn('"0123456789abcdef" * 2', text)
+                self.assertIn('redact(f"x-api-key: {value}")', text)
+                self.assertIn("gitleaks", text)
+                self.assertIn("diff", text)
+        self.assertIn("литералом", ru)
+        self.assertIn("never as a literal", en)
+
+
 class ResolveTemplateTest(unittest.TestCase):
     """Переключатель шаблона по env-флагу `EN_PROMPT_RU_RESPONSE`."""
 

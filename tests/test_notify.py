@@ -400,5 +400,161 @@ class NotifyTest(unittest.TestCase):
                 self.assertIn(proc.returncode, expected, f"{name}: {proc.stderr[-500:]}")
 
 
+class GitleaksFeedbackTest(unittest.TestCase):
+    """Провал агента: gitleaks-находки видны следующему прогону, без секретов.
+
+    Отчёт out/gitleaks.json уезжает артефактом harness-output; notify читает
+    его из artifact-каталога и кладёт в state только {rule,file,line}.
+    """
+
+    SECRET = "nvapi-SENTINEL-must-never-appear-in-state"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.artifact = self.root / "artifact"
+        self.artifact.mkdir()
+        self.event_path = self.root / "event.json"
+        self.event_path.write_text(
+            json.dumps(
+                {
+                    "workflow_run": {
+                        "id": 345,
+                        "name": "agent sandbox issue-10",
+                        "conclusion": "failure",
+                        "html_url": "https://example.test/run",
+                        "repository": {"full_name": "o/harness-work"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def write_report(self, payload: object) -> None:
+        (self.artifact / "gitleaks.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+    def run_notify(self) -> list[tuple[str, str, dict | None]]:
+        calls: list[tuple[str, str, dict | None]] = []
+        existing = [
+            {
+                "id": 9,
+                "user": {"login": BOT},
+                "body": "text\n\n" + notify.MARKER + "\n```json\n{\"agent\":{}}\n```\n",
+            },
+            {
+                "id": 10,
+                "user": {"login": BOT},
+                "body": (
+                    "text\n\n" + notify.STATE_MARKER
+                    + "\n```json\n{\"iteration\":1,\"finished\":false}\n```\n"
+                ),
+            },
+        ]
+
+        def fake_api(method: str, path: str, token: str, data: dict | None = None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return existing
+            return None
+
+        env = {
+            "GH_TOKEN": "x" * 12,
+            "CORE_REPO": "o/harness-core",
+            "WORK_REPO": "o/harness-work",
+            "ARTIFACT_DIR": str(self.artifact),
+            "GITHUB_EVENT_PATH": str(self.event_path),
+            "HARNESS_BOT_LOGIN": BOT,
+            "INTEGRATIONS_REPO": "",
+        }
+        with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
+            os.environ, env, clear=False
+        ):
+            self.assertEqual(notify.main(), 0)
+        return calls
+
+    @staticmethod
+    def body_of(calls, comment_id: int) -> str:
+        return next(
+            str(d.get("body"))
+            for m, p, d in calls
+            if m == "PATCH" and p.endswith(f"/issues/comments/{comment_id}")
+        )
+
+    def test_finding_lands_in_state_and_detail_without_secret(self) -> None:
+        self.write_report(
+            [
+                {
+                    "RuleID": "generic-api-key",
+                    "File": "tests/unit/test_redaction.py",
+                    "StartLine": 3408,
+                    "EndLine": 3408,
+                    "Match": f"x-api-key: {self.SECRET}",
+                    "Secret": self.SECRET,
+                }
+            ]
+        )
+        calls = self.run_notify()
+
+        state = self.body_of(calls, 10)
+        self.assertIn('"gitleaks"', state)
+        self.assertIn('"rule": "generic-api-key"', state)
+        self.assertIn('"file": "tests/unit/test_redaction.py"', state)
+        self.assertIn('"line": 3408', state)
+        self.assertNotIn("Match", state)
+        self.assertNotIn("Secret", state)
+
+        progress = self.body_of(calls, 9)
+        self.assertIn(
+            "gitleaks: generic-api-key tests/unit/test_redaction.py:3408", progress
+        )
+
+        # Ни в state, ни в progress, ни в прочих вызовах нет значения секрета.
+        serialized = json.dumps(calls, ensure_ascii=False)
+        self.assertNotIn(self.SECRET, serialized)
+
+    def test_report_without_usable_findings_adds_no_field(self) -> None:
+        cases = {
+            "missing": None,
+            "empty": [],
+            "error-object": {"error": "gitleaks binary not runnable"},
+            "null": None,
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                report = self.artifact / "gitleaks.json"
+                if report.exists():
+                    report.unlink()
+                if name != "missing":
+                    self.write_report(payload)
+                calls = self.run_notify()
+                state = self.body_of(calls, 10)
+                self.assertNotIn('"gitleaks"', state)
+                self.assertNotIn("gitleaks:", self.body_of(calls, 9))
+
+    def test_broken_report_does_not_crash_notify(self) -> None:
+        (self.artifact / "gitleaks.json").write_text("{not json", encoding="utf-8")
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertNotIn('"gitleaks"', state)
+        # Штатный failure-путь отработал: run_id записан.
+        self.assertIn('"run_id": "345"', state)
+
+    def test_non_dict_entries_are_ignored(self) -> None:
+        self.write_report(
+            [
+                "junk",
+                {"RuleID": "", "File": "", "StartLine": 1},
+                {"RuleID": "generic-api-key", "File": "a.py", "StartLine": "7"},
+            ]
+        )
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertIn('"rule": "generic-api-key"', state)
+        self.assertIn('"line": null', state)
+
+
 if __name__ == "__main__":
     unittest.main()
