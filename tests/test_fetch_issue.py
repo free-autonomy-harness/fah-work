@@ -21,7 +21,7 @@ class FetchIssueTest(unittest.TestCase):
     def test_known_models_uses_exact_chain_ids(self) -> None:
         text = fetch_issue.known_models()
         self.assertIn("moonshotai/kimi-k3.1-pro", text)
-        self.assertIn("mistralai/mistral-large-4-1t-a52b", text)
+        self.assertIn("thinkingmachines/inkling-2-small", text)
         self.assertIn("z-ai/glm-5.3-flash", text)
         self.assertIn("minimaxai/minimax-m3.1-flash", text)
         self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)

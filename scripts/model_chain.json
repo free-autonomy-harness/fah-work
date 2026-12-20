@@ -63,21 +63,6 @@
     }
   },
   {
-    "name": "mistral-large-4-nvidia",
-    "provider": "nvidia",
-    "model": "mistralai/mistral-large-4-1t-a52b",
-    "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3300,
-    "preflight_params": {
-      "max_tokens": 4096,
-      "temperature": 0.5,
-      "top_p": 1,
-      "frequency_penalty": 0,
-      "presence_penalty": 0,
-      "reasoning_effort": "high"
-    }
-  },
-  {
     "name": "nemotron-super-vl-nvidia",
     "provider": "nvidia",
     "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",

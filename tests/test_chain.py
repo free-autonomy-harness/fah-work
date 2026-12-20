@@ -35,18 +35,19 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        # Решение владельца 2026-12-18: прямой SubQ первым маршрутом,
-        # NVIDIA-список после него не изменён.
-        self.assertEqual(len(chain), 7)
+        # Решение владельца 2026-12-18: прямой SubQ первым маршрутом.
+        # Mistral Large 4 снят (410 Gone) → NVIDIA-маршрутов 5.
+        self.assertEqual(len(chain), 6)
         self.assertEqual(chain[0]["name"], "subq-savant-1.4-direct")
         self.assertEqual(chain[0]["provider"], "subq")
         self.assertEqual(chain[0]["key_env"], "SUBQ_API_KEY")
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
-        self.assertEqual(len(nvidia_routes), 6)
+        self.assertEqual(len(nvidia_routes), 5)
         self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY", "SUBQ_API_KEY"})
         # Порядок прогона и user-selected timeouts. Chain v2 (решение
         # владельца 2026-12-07): по убыванию способностей в кодинге,
-        # Inkling 2 Small между MiniMax и Mistral.
+        # Inkling 2 Small между MiniMax и Nemotron. Mistral Large 4 снят:
+        # NVIDIA отдаёт 410 Gone (EOL 2026-12-15).
         self.assertEqual(
             [r["model"] for r in chain],
             [
@@ -55,24 +56,24 @@ class ChainTest(unittest.TestCase):
                 run_chain.NVIDIA_GLM53_FLASH,
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
                 run_chain.NVIDIA_INKLING_2_SMALL,
-                run_chain.NVIDIA_MISTRAL_LARGE_4,
                 run_chain.NVIDIA_SUPER_VL,
             ],
         )
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
             # SubQ первым получает остаток общего бюджета цепочки:
-            # 340 мин (лимит job 360 - 20 запас) - 6 x 55 мин NVIDIA = 10 мин.
-            [600] + [3300] * 6,
+            # 340 мин (лимит job 360 - 20 запас) - 5 x 55 мин NVIDIA = 65 мин;
+            # в model_chain.json у SubQ фактически 10 мин.
+            [600] + [3300] * 5,
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
         """Сумма бюджетов маршрутов должна влезать в лимит job'а.
 
         Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
-        выполняется, и вся работа пропадает без артефакта. 7 маршрутов
-        (SubQ 10 мин + 6 NVIDIA по 55 мин = 340 мин) влезают в 360-мин job и
-        ровно покрываются бюджетом цепочки (лимит минус 20 мин запаса):
+        выполняется, и вся работа пропадает без артефакта. 6 маршрутов
+        (SubQ 10 мин + 5 NVIDIA по 55 мин = 285 мин) влезают в 360-мин job и
+        в бюджет цепочки (лимит минус 20 мин запаса):
         последний fallback не теряется даже в худшем случае.
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
@@ -447,13 +448,15 @@ class ChainTest(unittest.TestCase):
     def test_nvidia_allowed_models(self) -> None:
         allowed = run_chain.ALLOWED_NVIDIA_MODELS
         self.assertIn(run_chain.NVIDIA_KIMI_K31_PRO, allowed)
-        self.assertIn(run_chain.NVIDIA_MISTRAL_LARGE_4, allowed)
         self.assertIn(run_chain.NVIDIA_GLM53_FLASH, allowed)
         self.assertIn(run_chain.NVIDIA_MINIMAX_M31_FLASH, allowed)
         self.assertIn(run_chain.NVIDIA_INKLING_2_SMALL, allowed)
         self.assertIn(run_chain.NVIDIA_SUPER_VL, allowed)
         self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b", allowed)
-        self.assertEqual(len(allowed), 6)
+        # Mistral Large 4 снят провайдером (410 Gone): маршрут не должен
+        # вернуться в allowlist незаметно.
+        self.assertNotIn("mistralai/mistral-large-4-1t-a52b", allowed)
+        self.assertEqual(len(allowed), 5)
 
     def test_nvidia_disallowed_model_rejected(self) -> None:
         chain = [

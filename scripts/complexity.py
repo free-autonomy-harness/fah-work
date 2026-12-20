@@ -34,7 +34,6 @@ MAX_LEVEL = 6
 MODEL_CAPABILITY_LEVELS: dict[str, int] = {
     "nvidia/nemotron-3.5-super-vl-120b-a12b": 1,
     "thinkingmachines/inkling-2-small": 2,
-    "mistralai/mistral-large-4-1t-a52b": 3,
     "minimaxai/minimax-m3.1-flash": 4,
     "z-ai/glm-5.3-flash": 5,
     "moonshotai/kimi-k3.1-pro": 6,
@@ -191,10 +190,13 @@ def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]
         if capability is None:
             raise ValueError(f"route {route.get('name')}: model has no capability level: {model}")
         by_level.setdefault(capability, route)
-    missing = [cap for cap in range(MIN_LEVEL, MAX_LEVEL + 1) if cap not in by_level]
-    if missing:
-        raise ValueError(f"chain is missing capability levels: {missing}")
-    graded = [by_level[cap] for cap in range(level, MAX_LEVEL + 1)]
+    # Пропуск в лестнице (модель уровня снята из цепочки) просто пропускается:
+    # остальные уровни сохраняют смысл лейблов `complexity:N`, перенумерация
+    # же меняла бы решение владельца о способностях моделей.
+    levels = sorted(cap for cap in by_level if cap >= level)
+    if not levels:
+        raise ValueError(f"chain has no routes at capability levels {level}..{MAX_LEVEL}")
+    graded = [by_level[cap] for cap in levels]
     # SubQ на один шаг впереди остальной лестницы. Уровни 1 и 6 не трогаем:
     # стартовая модель уровня остаётся первой, а на 6 маршрут один.
     if subq is not None and len(graded) > 1:
