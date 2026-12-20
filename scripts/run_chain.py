@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts import harness2  # noqa: E402
 from scripts.complexity import MODEL_CAPABILITY_LEVELS, graded_chain  # noqa: E402
 from scripts.key_slots import apply_key_slot  # noqa: E402
 from scripts.redact import redact  # noqa: E402
@@ -1822,15 +1823,20 @@ HARNESS2_ASSEMBLER_ROUTE_ENV = "HARNESS2_ASSEMBLER_ROUTE"
 HARNESS2_REPORT_ENV = "HARNESS2_CANDIDATE_REPORT"
 HARNESS2_RUN_DIR = "harness2"
 HARNESS2_DECISION_FILE = "harness2-decision.md"
-HARNESS2_CANDIDATE_NAMES = ("A", "B")
-HARNESS2_DECISIONS = ("A", "B", "MERGED", "REWRITTEN")
+# Общие примитивы Harness² живут в scripts/harness2.py (merged #68):
+# DECISION-regex, допустимые значения и fallback-ранг обязаны совпадать с
+# candidate_report.py/write_run_dir, поэтому здесь только алиасы.
+HARNESS2_CANDIDATE_NAMES = harness2.CANDIDATE_NAMES
+HARNESS2_DECISIONS = harness2.DECISIONS
 HARNESS2_DEFAULT_STRATEGIES = ("direct", "tests-first")
 HARNESS2_PATCH_CONTEXT_CHARS = 20000
 HARNESS2_DECISION_MAX_CHARS = 20000
-HARNESS2_DECISION_RE = re.compile(r"^[ \t]*DECISION[ \t]*:[ \t]*(\S+)")
+HARNESS2_DECISION_RE = harness2.DECISION_RE
 
 # Стратегия кандидата = добавочная инструкция к общему prompt (не другой
 # prompt: задача и ограничения одинаковые). Пустая строка = без добавки.
+# Таксономия work-стороны ("tests-first") отличается от harness2.STRATEGY_PROMPTS
+# ("self-review"/"plan-then-code"), поэтому словарь пока локальный.
 HARNESS2_STRATEGY_INSTRUCTIONS: dict[str, str] = {
     "direct": "",
     "tests-first": (
@@ -1842,8 +1848,7 @@ HARNESS2_STRATEGY_INSTRUCTIONS: dict[str, str] = {
 }
 
 
-class Harness2Error(Exception):
-    """Fail-closed Harness² ошибка входа/конфигурации (exit 2)."""
+Harness2Error = harness2.Harness2Error
 
 
 def harness2_enabled() -> bool:
@@ -2169,30 +2174,13 @@ def run_harness2_assembler(
 
 
 def parse_harness2_decision(text: str) -> dict[str, Any]:
-    """DECISION-строка как данные: только известные токены, без исполнения."""
-    lines = text.splitlines()
-    matches = [
-        (index, line, match.group(1))
-        for index, line in enumerate(lines)
-        if (match := HARNESS2_DECISION_RE.match(line))
-    ]
-    tokens = {token for _, _, token in matches}
-    notes: list[str] = []
-    decision = next(iter(tokens)) if len(tokens) == 1 else None
-    if len(tokens) > 1:
-        notes.append("conflicting DECISION lines")
-    elif not matches and text.strip():
-        notes.append("no DECISION line")
-    if decision is not None and decision not in HARNESS2_DECISIONS:
-        notes.append(f"unsupported DECISION value: {decision}")
-        decision = None
-    matched = {index for index, _, _ in matches}
-    rationale = "\n".join(line for index, line in enumerate(lines) if index not in matched).strip()
+    """DECISION-строка как данные: общий разбор harness2.py, без исполнения."""
+    parsed = harness2.parse_decision(text)
     return {
-        "decision": decision,
-        "decision_raw": matches[0][1] if matches else None,
-        "rationale": rationale or None,
-        "notes": notes,
+        "decision": parsed.decision,
+        "decision_raw": parsed.raw,
+        "rationale": parsed.rationale or None,
+        "notes": list(parsed.notes),
     }
 
 
@@ -2218,6 +2206,7 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
         )
 
     candidates: list[dict[str, Any]] = []
+    results: list[harness2.CandidateResult] = []
     for name in HARNESS2_CANDIDATE_NAMES:
         meta_path = run_dir / name / "meta.json"
         try:
@@ -2235,13 +2224,7 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
                 raise Harness2Error(f"{meta_path}: '{key}' must be a non-empty string")
             values[key] = value.strip()
         verify = meta.get("verify")
-        if (
-            not isinstance(verify, dict)
-            or verify.get("verdict") not in ("pass", "fail")
-            or isinstance(verify.get("attempts"), bool)
-            or not isinstance(verify.get("attempts"), int)
-            or verify["attempts"] < 0
-        ):
+        if not isinstance(verify, dict):
             raise Harness2Error(
                 f"{meta_path}: 'verify' must be {{verdict: pass|fail, attempts: int >= 0}}"
             )
@@ -2252,21 +2235,33 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
             raise Harness2Error(f"missing: {patch_path}") from exc
         except OSError as exc:
             raise Harness2Error(f"unreadable {patch_path}: {exc}") from exc
-        if not raw_patch.strip():
-            raise Harness2Error(f"empty patch: {patch_path}")
-        candidates.append(
-            {
-                "name": name,
-                "model": values["model"],
-                "strategy": values["strategy"],
-                "verify": {"verdict": verify["verdict"], "attempts": verify["attempts"]},
-                "patch_bytes": len(raw_patch),
-            }
+        # Семантические инварианты (verdict/attempts, непустой патч, разные
+        # model+strategy) проверяет общий harness2.validate_results: одно
+        # определение для run_chain и candidate_report.
+        results.append(
+            harness2.CandidateResult(
+                name=name,
+                model=values["model"],
+                strategy=values["strategy"],
+                patch=raw_patch,
+                verify_verdict=str(verify.get("verdict")),
+                attempts=verify.get("attempts"),  # type: ignore[arg-type]
+            )
         )
-    if candidates[0]["model"] == candidates[1]["model"]:
-        raise Harness2Error("candidates must use different models")
-    if candidates[0]["strategy"] == candidates[1]["strategy"]:
-        raise Harness2Error("candidates must use different strategies")
+    try:
+        ordered = harness2.validate_results(results)
+    except Harness2Error as exc:
+        raise Harness2Error(f"{run_dir}: {exc}") from exc
+    candidates = [
+        {
+            "name": result.name,
+            "model": result.model,
+            "strategy": result.strategy,
+            "verify": {"verdict": result.verify_verdict, "attempts": result.attempts},
+            "patch_bytes": len(result.patch),
+        }
+        for result in ordered
+    ]
 
     assembler_meta_path = run_dir / "assembler" / "meta.json"
     if assembler_meta_path.exists():
@@ -2286,67 +2281,66 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
     return {"candidates": candidates}
 
 
-def rank_harness2_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Детерминированный fallback: verify pass > fail, attempts, размер, имя."""
+def _harness2_results(
+    candidates: list[dict[str, Any]],
+) -> list[harness2.CandidateResult]:
+    """Адаптер run-dir кандидатов к примитивам harness2.py (без I/O).
 
-    def sort_key(candidate: dict[str, Any]) -> tuple:
-        return (
-            0 if candidate["verify"]["verdict"] == "pass" else 1,
-            candidate["verify"]["attempts"],
-            candidate["patch_bytes"],
-            candidate["name"],
+    Ранг не использует model/strategy; для прямых unit-вызовов со словарями
+    без этих полей подставляются уникальные заглушки, чтобы общий
+    validate_results принял результаты. Реальный поток всегда передаёт
+    настоящие model/strategy из meta.json.
+    """
+    results: list[harness2.CandidateResult] = []
+    for candidate in candidates:
+        name = str(candidate["name"])
+        verify = candidate["verify"]
+        results.append(
+            harness2.CandidateResult(
+                name=name,
+                model=str(candidate.get("model") or f"candidate-{name}"),
+                strategy=str(candidate.get("strategy") or f"strategy-{name}"),
+                patch=b"x" * int(candidate["patch_bytes"]),
+                verify_verdict=str(verify["verdict"]),
+                attempts=int(verify["attempts"]),
+            )
         )
+    return results
 
-    return [
-        {
-            "rank": rank,
-            "name": candidate["name"],
-            "verify": candidate["verify"]["verdict"],
-            "attempts": candidate["verify"]["attempts"],
-            "patch_bytes": candidate["patch_bytes"],
-        }
-        for rank, candidate in enumerate(sorted(candidates, key=sort_key), start=1)
-    ]
+
+def rank_harness2_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Детерминированный fallback: общий ранг harness2.py (pass > fail, ...)."""
+    return harness2.rank_candidates(_harness2_results(candidates))
 
 
 def select_harness2_final(
     candidates: list[dict[str, Any]],
     assembler: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """DECISION assembler'а как данные; невалидный → fallback-ранг."""
-    ranking = rank_harness2_candidates(candidates)
-    fallback = ranking[0]["name"]
-    decision_text = assembler["decision_text"] if assembler else ""
-    assembler_patch = assembler["patch"] if assembler else None
-    parsed = parse_harness2_decision(decision_text)
-    notes = list(parsed["notes"])
-    decision = parsed["decision"]
-    final_source: str | None = None
-    if decision in ("A", "B"):
-        if assembler_patch is not None:
-            notes.append("assembler patch must be empty for DECISION A|B")
-        else:
-            final_source = decision
-    elif decision in ("MERGED", "REWRITTEN"):
-        if assembler_patch is None:
-            notes.append(f"DECISION {decision} requires a non-empty assembler patch")
-        else:
-            final_source = "assembler"
-    if final_source is None:
-        decision = fallback
-        decision_source = "fallback"
-        final_source = fallback
-    else:
-        decision_source = "assembler"
+    """DECISION assembler'а как данные; решение принимает harness2.decide."""
+    results = _harness2_results(candidates)
+    decision_text = str(assembler.get("decision_text") or "") if assembler else ""
+    assembler_result: harness2.AssemblerResult | None = None
+    if assembler is not None:
+        meta = assembler.get("meta") or {}
+        patch = assembler.get("patch")
+        assembler_result = harness2.AssemblerResult(
+            text=decision_text,
+            model=str(meta["model"]) if meta.get("model") else None,
+            strategy=str(meta["strategy"]) if meta.get("strategy") else None,
+            patch=Path(patch).read_bytes() if patch is not None else b"",
+        )
+    decided = harness2.decide(results, assembler_result)
+    parsed = harness2.parse_decision(decision_text)
     return {
-        "decision": decision,
-        "decision_source": decision_source,
-        "fallback_decision": fallback if decision_source == "fallback" else None,
-        "final_patch_source": final_source,
-        "decision_raw": parsed["decision_raw"],
-        "rationale": parsed["rationale"],
-        "notes": notes,
-        "ranking": ranking,
+        "decision": decided.decision,
+        "decision_source": decided.source,
+        "fallback_decision": decided.fallback_decision,
+        "final_patch_source": decided.final_patch_source,
+        "decision_raw": parsed.raw,
+        "rationale": parsed.rationale or None,
+        "notes": list(decided.notes),
+        "ranking": harness2.rank_candidates(results),
     }
 
 

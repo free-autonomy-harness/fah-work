@@ -567,6 +567,86 @@ class Harness2Test(unittest.TestCase):
             ["A", "B"],
         )
 
+    def test_primitives_are_shared_with_harness2_module(self) -> None:
+        """#68 harness2.py - единственный источник DECISION/ранга/типа ошибки."""
+        from scripts import harness2
+
+        self.assertIs(run_chain.HARNESS2_DECISION_RE, harness2.DECISION_RE)
+        self.assertIs(run_chain.Harness2Error, harness2.Harness2Error)
+        sample = "DECISION: MERGED\r\nrationale line\r\n"
+        local = run_chain.parse_harness2_decision(sample)
+        shared = harness2.parse_decision(sample)
+        self.assertEqual(local["decision"], shared.decision)
+        self.assertEqual(local["decision_raw"], shared.raw)
+        self.assertEqual(local["rationale"], shared.rationale)
+        self.assertEqual(local["notes"], list(shared.notes))
+
+    def test_selection_matches_harness2_decide(self) -> None:
+        from scripts import harness2
+
+        candidates = [
+            {
+                "name": "A",
+                "model": "m-A",
+                "strategy": "direct",
+                "verify": {"verdict": "fail", "attempts": 2},
+                "patch_bytes": 10,
+            },
+            {
+                "name": "B",
+                "model": "m-B",
+                "strategy": "tests-first",
+                "verify": {"verdict": "pass", "attempts": 1},
+                "patch_bytes": 20,
+            },
+        ]
+        results = [
+            harness2.CandidateResult(
+                name=row["name"],
+                model=row["model"],
+                strategy=row["strategy"],
+                patch=b"x" * row["patch_bytes"],
+                verify_verdict=row["verify"]["verdict"],
+                attempts=row["verify"]["attempts"],
+            )
+            for row in candidates
+        ]
+        patch_file = self.root / "assembler.patch"
+        patch_file.write_text("diff\n", encoding="utf-8")
+        for assembler, assembler_result in (
+            (None, None),
+            (
+                {
+                    "decision_text": "DECISION: A",
+                    "patch": None,
+                    "meta": {"model": "m-asm", "strategy": "assemble"},
+                },
+                harness2.AssemblerResult(text="DECISION: A", model="m-asm"),
+            ),
+            (
+                {
+                    "decision_text": "DECISION: MERGED\nmerged",
+                    "patch": patch_file,
+                    "meta": {"model": "m-asm", "strategy": "assemble"},
+                },
+                harness2.AssemblerResult(
+                    text="DECISION: MERGED\nmerged", model="m-asm", patch=b"diff\n"
+                ),
+            ),
+        ):
+            with self.subTest(assembler=assembler):
+                expected = harness2.decide(results, assembler_result)
+                selection = run_chain.select_harness2_final(candidates, assembler)
+                self.assertEqual(selection["decision"], expected.decision)
+                self.assertEqual(selection["decision_source"], expected.source)
+                self.assertEqual(
+                    selection["fallback_decision"], expected.fallback_decision
+                )
+                self.assertEqual(
+                    selection["final_patch_source"], expected.final_patch_source
+                )
+                self.assertEqual(selection["notes"], list(expected.notes))
+
     def test_verify_failed_winner_is_not_published(self) -> None:
         def fake_verify(base, workspace, checks, target="", patch=None):
             return [{"name": "tests", "ok": False, "error": "red"}]
