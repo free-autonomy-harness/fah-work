@@ -400,5 +400,304 @@ class NotifyTest(unittest.TestCase):
                 self.assertIn(proc.returncode, expected, f"{name}: {proc.stderr[-500:]}")
 
 
+class GitleaksFeedbackTest(unittest.TestCase):
+    """Провал агента: gitleaks-находки видны следующему прогону, без секретов.
+
+    Отчёт out/gitleaks.json уезжает артефактом harness-output; notify читает
+    его из artifact-каталога и кладёт в state только {rule,file,line}.
+    """
+
+    # Sentinel собирается в runtime из частей: этот же PR запрещает
+    # секрет-подобные литералы в фикстурах (gitleaks сканирует added lines),
+    # поэтому полной строки в исходнике нет.
+    SECRET = "-".join(["nvapi", "SENTINEL", "must", "never", "appear", "in", "state"])
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.artifact = self.root / "artifact"
+        self.artifact.mkdir()
+        self.event_path = self.root / "event.json"
+        self.event_path.write_text(
+            json.dumps(
+                {
+                    "workflow_run": {
+                        "id": 345,
+                        "name": "agent sandbox issue-10",
+                        "conclusion": "failure",
+                        "html_url": "https://example.test/run",
+                        "repository": {"full_name": "o/harness-work"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def write_report(self, payload: object) -> None:
+        (self.artifact / "gitleaks.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+    def run_notify(
+        self, state_comment: str | None = None
+    ) -> list[tuple[str, str, dict | None]]:
+        """Прогон notify; state_comment — прошлый state-комментарий (update поверх)."""
+        calls: list[tuple[str, str, dict | None]] = []
+        existing = [
+            {
+                "id": 9,
+                "user": {"login": BOT},
+                "body": "text\n\n" + notify.MARKER + "\n```json\n{\"agent\":{}}\n```\n",
+            },
+            {
+                "id": 10,
+                "user": {"login": BOT},
+                "body": state_comment
+                if state_comment is not None
+                else (
+                    "text\n\n" + notify.STATE_MARKER
+                    + "\n```json\n{\"iteration\":1,\"finished\":false}\n```\n"
+                ),
+            },
+        ]
+
+        def fake_api(method: str, path: str, token: str, data: dict | None = None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return existing
+            return None
+
+        env = {
+            "GH_TOKEN": "x" * 12,
+            "CORE_REPO": "o/harness-core",
+            "WORK_REPO": "o/harness-work",
+            "ARTIFACT_DIR": str(self.artifact),
+            "GITHUB_EVENT_PATH": str(self.event_path),
+            "HARNESS_BOT_LOGIN": BOT,
+            "INTEGRATIONS_REPO": "",
+        }
+        with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
+            os.environ, env, clear=False
+        ):
+            self.assertEqual(notify.main(), 0)
+        return calls
+
+    @staticmethod
+    def body_of(calls, comment_id: int) -> str:
+        return next(
+            str(d.get("body"))
+            for m, p, d in calls
+            if m == "PATCH" and p.endswith(f"/issues/comments/{comment_id}")
+        )
+
+    def test_finding_lands_in_state_and_detail_without_secret(self) -> None:
+        self.write_report(
+            [
+                {
+                    "RuleID": "generic-api-key",
+                    "File": "tests/unit/test_redaction.py",
+                    "StartLine": 3408,
+                    "EndLine": 3408,
+                    "Match": f"x-api-key: {self.SECRET}",
+                    "Secret": self.SECRET,
+                }
+            ]
+        )
+        calls = self.run_notify()
+
+        state = self.body_of(calls, 10)
+        self.assertIn('"gitleaks"', state)
+        self.assertIn('"rule": "generic-api-key"', state)
+        self.assertIn('"file": "tests/unit/test_redaction.py"', state)
+        self.assertIn('"line": 3408', state)
+        self.assertNotIn("Match", state)
+        self.assertNotIn("Secret", state)
+
+        progress = self.body_of(calls, 9)
+        self.assertIn(
+            "gitleaks: generic-api-key tests/unit/test_redaction.py:3408", progress
+        )
+
+        # Ни в state, ни в progress, ни в прочих вызовах нет значения секрета.
+        serialized = json.dumps(calls, ensure_ascii=False)
+        self.assertNotIn(self.SECRET, serialized)
+
+    def test_report_without_usable_findings_writes_empty_field(self) -> None:
+        """Пустой список пишется всегда: иначе старые находки не очищаются."""
+        cases = {
+            "missing": None,
+            "empty": [],
+            "error-object": {"error": "gitleaks binary not runnable"},
+            "null": None,
+        }
+        for name, payload in cases.items():
+            with self.subTest(case=name):
+                report = self.artifact / "gitleaks.json"
+                if report.exists():
+                    report.unlink()
+                if name != "missing":
+                    self.write_report(payload)
+                calls = self.run_notify()
+                state = self.body_of(calls, 10)
+                self.assertIn('"gitleaks": []', state)
+                self.assertNotIn("gitleaks:", self.body_of(calls, 9))
+
+    def test_broken_report_does_not_crash_notify(self) -> None:
+        (self.artifact / "gitleaks.json").write_text("{not json", encoding="utf-8")
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertIn('"gitleaks": []', state)
+        # Штатный failure-путь отработал: run_id записан.
+        self.assertIn('"run_id": "345"', state)
+
+    def test_non_utf8_report_is_ignored(self) -> None:
+        (self.artifact / "gitleaks.json").write_bytes(b"\xff\xfe\x00garbage")
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertIn('"gitleaks": []', state)
+        self.assertIn('"run_id": "345"', state)
+
+    def test_findings_then_clean_run_clears_stale_state(self) -> None:
+        """Провал с находками -> следующий прогон без находок: state очищен.
+
+        update_state делает update поверх прошлого состояния, поэтому
+        отсутствие ключа (старое поведение) оставляло находки навсегда.
+        """
+        self.write_report(
+            [{"RuleID": "generic-api-key", "File": "a.py", "StartLine": 7}]
+        )
+        first = self.run_notify()
+        previous = self.body_of(first, 10)
+        self.assertIn('"file": "a.py"', previous)
+
+        (self.artifact / "gitleaks.json").unlink()
+        # Второй прогон видит state, записанный первым.
+        second = self.run_notify(state_comment=previous)
+        state = self.body_of(second, 10)
+        self.assertIn('"gitleaks": []', state)
+        self.assertNotIn("generic-api-key", state)
+
+    def test_success_run_clears_findings(self) -> None:
+        """Успешный прогон тоже чистит находки прошлого провала."""
+        event = json.loads(self.event_path.read_text(encoding="utf-8"))
+        event["workflow_run"]["conclusion"] = "success"
+        self.event_path.write_text(json.dumps(event), encoding="utf-8")
+        previous = (
+            "text\n\n" + notify.STATE_MARKER + "\n```json\n"
+            + json.dumps(
+                {
+                    "iteration": 1,
+                    "finished": False,
+                    "gitleaks": [{"rule": "generic-api-key", "file": "a.py", "line": 7}],
+                }
+            )
+            + "\n```\n"
+        )
+        state = self.body_of(self.run_notify(state_comment=previous), 10)
+        self.assertIn('"gitleaks": []', state)
+        self.assertNotIn("generic-api-key", state)
+
+    def test_state_list_is_capped(self) -> None:
+        """Список в state ограничен: огромный отчёт не раздувает комментарий."""
+        total = notify.GITLEAKS_STATE_LIMIT + 5
+        self.write_report(
+            [
+                {"RuleID": "generic-api-key", "File": f"f{i}.py", "StartLine": i}
+                for i in range(total)
+            ]
+        )
+        state = self.body_of(self.run_notify(), 10)
+        last = notify.GITLEAKS_STATE_LIMIT - 1
+        self.assertIn(f'"file": "f{last}.py"', state)
+        self.assertNotIn(f'"file": "f{last + 1}.py"', state)
+
+    def test_detail_caps_list_and_counts_rest(self) -> None:
+        total = notify.GITLEAKS_DETAIL_LIMIT + 2
+        self.write_report(
+            [
+                {"RuleID": f"r{i}", "File": f"f{i}.py", "StartLine": i}
+                for i in range(total)
+            ]
+        )
+        progress = self.body_of(self.run_notify(), 9)
+        self.assertIn("+2 more", progress)
+        self.assertNotIn(f"r{notify.GITLEAKS_DETAIL_LIMIT} ", progress)
+
+    def test_env_secret_in_file_is_redacted(self) -> None:
+        """File из отчёта проходит redact: секрет в пути не утекает в state."""
+        # Собирается в runtime: секрет-подобные литералы в фикстурах запрещены.
+        env_secret = "-".join(["sentinel", "env", "secret", "0123456789"])
+        self.write_report(
+            [
+                {
+                    "RuleID": "generic-api-key",
+                    "File": f"tests/{env_secret}.py",
+                    "StartLine": 3,
+                }
+            ]
+        )
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": env_secret}):
+            calls = self.run_notify()
+        serialized = json.dumps(calls, ensure_ascii=False)
+        self.assertNotIn(env_secret, serialized)
+        self.assertIn('"file": "tests/***.py"', self.body_of(calls, 10))
+        self.assertIn("tests/***.py:3", self.body_of(calls, 9))
+
+    def test_bool_start_line_is_not_int(self) -> None:
+        self.write_report(
+            [{"RuleID": "generic-api-key", "File": "a.py", "StartLine": True}]
+        )
+        state = self.body_of(self.run_notify(), 10)
+        self.assertIn('"line": null', state)
+
+    def test_huge_start_line_is_capped(self) -> None:
+        """Огромный int в StartLine не раздувает state выше лимита GitHub 65k."""
+        huge = 10**4000
+        self.write_report(
+            [
+                {"RuleID": "generic-api-key", "File": "a.py", "StartLine": huge},
+                {"RuleID": "generic-api-key", "File": "b.py", "StartLine": -5},
+                {
+                    "RuleID": "generic-api-key",
+                    "File": "c.py",
+                    "StartLine": notify.GITLEAKS_LINE_MAX,
+                },
+            ]
+        )
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertEqual(state.count('"line": null'), 2)
+        self.assertIn(f'"line": {notify.GITLEAKS_LINE_MAX}', state)
+        self.assertNotIn("1" + "0" * 99, state)
+        self.assertLess(len(state), 65000)
+
+    def test_overlong_int_report_does_not_crash(self) -> None:
+        """Число длиннее лимита парсера int: отчёт игнорируется, notify жив."""
+        raw = (
+            '[{"RuleID": "generic-api-key", "File": "a.py", "StartLine": '
+            + "9" * 5000
+            + "}]"
+        )
+        (self.artifact / "gitleaks.json").write_text(raw, encoding="utf-8")
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertIn('"gitleaks": []', state)
+        self.assertIn('"run_id": "345"', state)
+
+    def test_non_dict_entries_are_ignored(self) -> None:
+        self.write_report(
+            [
+                "junk",
+                {"RuleID": "", "File": "", "StartLine": 1},
+                {"RuleID": "generic-api-key", "File": "a.py", "StartLine": "7"},
+            ]
+        )
+        calls = self.run_notify()
+        state = self.body_of(calls, 10)
+        self.assertIn('"rule": "generic-api-key"', state)
+        self.assertIn('"line": null', state)
+
+
 if __name__ == "__main__":
     unittest.main()

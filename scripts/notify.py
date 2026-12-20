@@ -151,6 +151,96 @@ def load_marked(
 USAGE_FIELDS = ("failure", "api_calls", "completed", "failed", "partial", "turn_exit_reason")
 DIAG_ERROR_CHARS = 160
 
+# Gitleaks-отчёт лежит в artifact рядом с meta.json (out/gitleaks.json
+# уезжает артефактом harness-output). В state переносим только
+# местоположение находки: Match/Secret не публикуем никогда.
+GITLEAKS_REPORT = "gitleaks.json"
+GITLEAKS_DETAIL_LIMIT = 5
+# State живёт в том же комментарии issue, что и detail: без cap подделанный
+# или огромный отчёт раздувает комментарий сверх лимита GitHub (65k).
+GITLEAKS_STATE_LIMIT = 20
+# rule/file приходят из отчёта, который мог быть подделан агентом.
+GITLEAKS_FIELD_CHARS = 200
+# StartLine оттуда же: огромный int (тысячи цифр) раздул бы state/detail
+# выше лимита комментария GitHub 65k. Реальные номера строк на много
+# порядков меньше.
+GITLEAKS_LINE_MAX = 1_000_000_000
+
+
+def gitleaks_field(value: Any) -> str:
+    """Строка отчёта: без переводов строк, с redact и ограничением длины.
+
+    File/RuleID тоже могут содержать секрет (env-значение в пути) — они
+    редактируются так же, как detail, а не только Match/Secret.
+    """
+    text = str(value or "").replace("\n", " ").replace("\r", " ").strip()
+    return redact(text)[:GITLEAKS_FIELD_CHARS]
+
+
+def gitleaks_line(value: Any) -> int | None:
+    """StartLine: только не-bool int в разумных границах.
+
+    Огромный int из подделанного отчёта раздувает state/detail выше лимита
+    комментария GitHub (65k), поэтому значение ограничено GITLEAKS_LINE_MAX;
+    отрицательные и выходящие за границы номера строк бессмысленны.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    if not 0 <= value <= GITLEAKS_LINE_MAX:
+        return None
+    return value
+
+
+def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
+    """Находки gitleaks как [{rule,file,line}] или [] без падения.
+
+    Отчёт пишет scripts/gitleaks_scan.py: JSON-список находок (--redact) или
+    объект {"error": ...} при сбое сканера. Берём только RuleID/File/
+    StartLine: поля Match/Secret (даже редактированные) в state не попадают.
+    Отсутствующий/пустой/битый файл (в т.ч. не-UTF8) — просто []: notify не
+    должен падать.
+    """
+    path = Path(artifact_dir) / GITLEAKS_REPORT
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
+        # длины int: число в отчёте может быть длиннее лимита парсера.
+        return []
+    if not isinstance(data, list):
+        return []
+    findings: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        rule = gitleaks_field(item.get("RuleID"))
+        file = gitleaks_field(item.get("File"))
+        line = gitleaks_line(item.get("StartLine"))
+        if not rule and not file:
+            continue
+        findings.append(
+            {
+                "rule": rule,
+                "file": file,
+                "line": line,
+            }
+        )
+    return findings
+
+
+def gitleaks_detail(findings: list[dict[str, Any]]) -> str:
+    """Короткая строка для detail: `gitleaks: rule path:line` (без секретов)."""
+    parts: list[str] = []
+    for item in findings[:GITLEAKS_DETAIL_LIMIT]:
+        location = str(item.get("file") or "?")
+        if item.get("line") is not None:
+            location += f":{item['line']}"
+        parts.append(f"{item.get('rule') or 'unknown'} {location}")
+    text = "gitleaks: " + "; ".join(parts)
+    if len(findings) > GITLEAKS_DETAIL_LIMIT:
+        text += f"; +{len(findings) - GITLEAKS_DETAIL_LIMIT} more"
+    return text
+
 
 def load_usage(artifact_dir: Path) -> dict[str, dict[str, Any]]:
     """Прочитать structured Hermes usage-<route>.json, если они есть в artifact."""
@@ -597,11 +687,19 @@ def _main() -> int:
         # который мог содержать значительную часть prompt. Вместо него —
         # structured route/exit/duration/usage diagnostics.
         meta_error = diagnostic_error(meta or {}, {})
-        detail = redact(
+        gitleaks = gitleaks_findings(artifact_dir)
+        detail = (
             f"work/agent завершился с `{conclusion or 'unknown'}`"
             + (f": {meta_error}" if meta_error else "")
             + (f". Маршруты: {chain_summary}" if chain_summary else "")
         )
+        if gitleaks:
+            # Следующий прогон иначе не видит, что именно заблокировал гейт:
+            # gitleaks-лог остаётся только в артефакте.
+            detail += f". {gitleaks_detail(gitleaks)}"
+        # Один redact на финальный detail: rule/file уже отредактированы при
+        # извлечении, но склейка не должна пронести секрет из отчёта.
+        detail = redact(detail)
         # Действие — изменение комментария: один живой progress-комментарий
         # обновляется на месте. Отдельный failure-комментарий каждый раз
         # создавал дубли и оставлял issue без внятного диагноза.
@@ -628,6 +726,10 @@ def _main() -> int:
                 "finished": False,
                 "summary": detail[:600],
                 "route_diagnostics": diagnostics,
+                # Ключ пишем ВСЕГДА: update_state делает update поверх
+                # прошлого состояния, и без пустого списка находки прошлого
+                # прогона висели бы вечно («стейл»).
+                "gitleaks": gitleaks[:GITLEAKS_STATE_LIMIT],
                 "subagents": {**subagents, "calls": sub_calls},
                 "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
             },
@@ -668,6 +770,9 @@ def _main() -> int:
                 else (chain_summary or f"success via {route}")
             ),
             "route_diagnostics": diagnostics,
+            # Успех тоже чистит находки прошлого провала: state описывает
+            # текущий прогон, а не историю.
+            "gitleaks": [],
             "subagents": {**subagents, "calls": sub_calls},
         },
         # P2.3: cost-отчёт по usage*.json — в тот же state-комментарий issue,
