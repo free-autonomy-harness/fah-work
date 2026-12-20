@@ -1,5 +1,15 @@
 [
   {
+    "name": "subq-savant-1.4-direct",
+    "provider": "subq",
+    "model": "subq-savant-1.4",
+    "key_env": "SUBQ_API_KEY",
+    "timeout_seconds": 600,
+    "preflight_params": {
+      "reasoning_effort": "max"
+    }
+  },
+  {
     "name": "kimi-k31-pro-nvidia",
     "provider": "nvidia",
     "model": "moonshotai/kimi-k3.1-pro",

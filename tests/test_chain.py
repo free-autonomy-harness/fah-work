@@ -35,16 +35,22 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        self.assertEqual(len(chain), 6)
+        # Решение владельца 2026-12-18: прямой SubQ первым маршрутом,
+        # NVIDIA-список после него не изменён.
+        self.assertEqual(len(chain), 7)
+        self.assertEqual(chain[0]["name"], "subq-savant-1.4-direct")
+        self.assertEqual(chain[0]["provider"], "subq")
+        self.assertEqual(chain[0]["key_env"], "SUBQ_API_KEY")
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
         self.assertEqual(len(nvidia_routes), 6)
-        self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY"})
+        self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY", "SUBQ_API_KEY"})
         # Порядок прогона и user-selected timeouts. Chain v2 (решение
         # владельца 2026-12-07): по убыванию способностей в кодинге,
         # Inkling 2 Small между MiniMax и Mistral.
         self.assertEqual(
             [r["model"] for r in chain],
             [
+                "subq-savant-1.4",
                 run_chain.NVIDIA_KIMI_K31_PRO,
                 run_chain.NVIDIA_GLM53_FLASH,
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
@@ -55,14 +61,19 @@ class ChainTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            [3300, 3300, 3300, 3300, 3300, 3300],
+            # SubQ первым получает остаток общего бюджета цепочки:
+            # 340 мин (лимит job 360 - 20 запас) - 6 x 55 мин NVIDIA = 10 мин.
+            [600] + [3300] * 6,
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
         """Сумма бюджетов маршрутов должна влезать в лимит job'а.
 
         Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
-        выполняется, и вся работа пропадает без артефакта.
+        выполняется, и вся работа пропадает без артефакта. 7 маршрутов
+        (SubQ 10 мин + 6 NVIDIA по 55 мин = 340 мин) влезают в 360-мин job и
+        ровно покрываются бюджетом цепочки (лимит минус 20 мин запаса):
+        последний fallback не теряется даже в худшем случае.
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
@@ -86,7 +97,8 @@ class ChainTest(unittest.TestCase):
         )
         self.assertIsNotNone(default, "agent.yml: не найден дефолт лимита job'а в минутах")
         job_minutes = int(default.group(1))
-        total = sum(int(r["timeout_seconds"]) for r in chain)
+        route_timeouts = [int(r["timeout_seconds"]) for r in chain]
+        total = sum(route_timeouts)
         self.assertLess(
             total / 60,
             job_minutes,
