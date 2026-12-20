@@ -125,7 +125,7 @@ def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, Any]]:
 class SubagentMonitor:
     def __init__(
         self,
-        workspace: Path,
+        workspace: Path | list[Path],
         api_key: str,
         model: str | None = None,
         models: list[str] | None = None,
@@ -144,7 +144,15 @@ class SubagentMonitor:
         allowed_models: list[str] | None = None,
         base_url: str = "",
     ):
-        self.workspace = workspace.resolve()
+        # Harness² (T122): кандидаты и assembler работают в отдельных
+        # workspace. Один монитор обслуживает их все; первый путь остаётся
+        # self.workspace для обратной совместимости (coding-роль без явного
+        # workspace).
+        raw_workspaces = workspace if isinstance(workspace, (list, tuple)) else [workspace]
+        self.workspaces = [Path(item).resolve() for item in raw_workspaces]
+        if not self.workspaces:
+            raise ValueError("at least one workspace is required")
+        self.workspace = self.workspaces[0]
         self.api_key = api_key
         # Пусто = прямой NVIDIA endpoint (прежнее поведение). Задан =
         # OpenAI-compatible роутер (FreeLLMAPI): subagent_once ходит на
@@ -371,9 +379,12 @@ class SubagentMonitor:
             allowed=self.allowed_models,
         )
 
-    def _execute_subagent(self, request: SubagentRequest) -> SubagentResponse:
+    def _execute_subagent(
+        self, request: SubagentRequest, workspace: Path | None = None
+    ) -> SubagentResponse:
+        workspace = Path(workspace) if workspace is not None else self.workspace
         if request.type == "coding":
-            return self._execute_coding(request)
+            return self._execute_coding(request, workspace)
         system_prompts = {
             "explore": "You are a read-only code exploration agent. Use supplied repository evidence; do not invent files. Return concise actionable findings.",
             "general": "You are a coding analysis agent. Return concrete recommendations, not claims of edits you did not perform.",
@@ -430,7 +441,9 @@ class SubagentMonitor:
             error="all subagent routes failed: " + "; ".join(errors),
         )
 
-    def _execute_coding(self, request: SubagentRequest) -> SubagentResponse:
+    def _execute_coding(
+        self, request: SubagentRequest, workspace: Path | None = None
+    ) -> SubagentResponse:
         """Роль coding: изолированный worktree + patch artifact.
 
         Оптимистично включена по роли: без явного `coding` в запросе
@@ -483,7 +496,7 @@ class SubagentMonitor:
                     out_dir=self.artifact_dir,
                     request=request,
                     run_agent=runner,
-                    workspace=self.workspace,
+                    workspace=workspace or self.workspace,
                     model=model,
                     timeout=timeout,
                 )
@@ -527,45 +540,54 @@ class SubagentMonitor:
             })
         self._write_stats()
 
-    def _process_claimed(self, request: SubagentRequest) -> None:
+    def _process_claimed(self, request: SubagentRequest, workspace: Path | None = None) -> None:
+        workspace = Path(workspace) if workspace is not None else self.workspace
         started = time.monotonic()
-        response = self._execute_subagent(request)
-        write_response(self.workspace, response)
+        response = self._execute_subagent(request, workspace)
+        write_response(workspace, response)
         self._record(request, response, started)
         print(f"[subagent-monitor] Request {request.id} ({request.type}) {response.status}")
 
-    def _reject_invalid(self) -> None:
+    def _reject_invalid(self, workspace: Path) -> None:
         """Fail-closed на невалидные запросы (например, неизвестный тег роли).
 
         Запрос не должен молча пропадать: агент ждёт response до route
         deadline. Поэтому пишем явный failed-ответ с причиной.
         """
-        for request_id, route_id, error in invalid_requests(self.workspace):
+        for request_id, route_id, error in invalid_requests(workspace):
             write_response(
-                self.workspace,
+                workspace,
                 SubagentResponse(
                     id=request_id, status="failed", route_id=route_id,
                     error=f"invalid subagent request: {error}",
                 ),
             )
-            clear_request(self.workspace, request_id)
+            clear_request(workspace, request_id)
             print(
                 f"[subagent-monitor] Rejected invalid request {request_id}: {error}",
                 file=sys.stderr,
             )
 
     def run_once(self) -> bool:
-        self._reject_invalid()
-        request = read_request(self.workspace)
-        if not request:
-            return False
-        clear_request(self.workspace, request.id)
-        self._process_claimed(request)
-        return True
+        for workspace in self.workspaces:
+            if not workspace.exists():
+                continue
+            self._reject_invalid(workspace)
+            request = read_request(workspace)
+            if not request:
+                continue
+            clear_request(workspace, request.id)
+            self._process_claimed(request, workspace)
+            return True
+        return False
 
     def run(self) -> None:
         self.running = True
-        print(f"[subagent-monitor] Started, watching {self.workspace} (parallel={self.max_parallel})")
+        print(
+            "[subagent-monitor] Started, watching "
+            + ", ".join(str(workspace) for workspace in self.workspaces)
+            + f" (parallel={self.max_parallel})"
+        )
 
         def handle_signal(signum, frame):
             print(f"[subagent-monitor] Received signal {signum}, shutting down")
@@ -580,12 +602,15 @@ class SubagentMonitor:
                 for future in done:
                     active.pop(future)
                     future.result()
-                self._reject_invalid()
-                for request in pending_requests(self.workspace):
-                    if len(active) >= self.max_parallel:
-                        break
-                    clear_request(self.workspace, request.id)
-                    active[pool.submit(self._process_claimed, request)] = request.id
+                for workspace in self.workspaces:
+                    if not workspace.exists():
+                        continue
+                    self._reject_invalid(workspace)
+                    for request in pending_requests(workspace):
+                        if len(active) >= self.max_parallel:
+                            break
+                        clear_request(workspace, request.id)
+                        active[pool.submit(self._process_claimed, request, workspace)] = request.id
                 time.sleep(self.poll_interval)
             for future in concurrent.futures.as_completed(active):
                 future.result()
@@ -594,7 +619,15 @@ class SubagentMonitor:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Harness subagent monitor (NVIDIA API or OpenAI-compatible router)")
-    parser.add_argument("--workspace", required=True)
+    parser.add_argument(
+        "--workspace",
+        required=True,
+        action="append",
+        help=(
+            "workspace to serve; repeatable (Harness² candidates and assembler "
+            "live in separate workspaces)"
+        ),
+    )
     parser.add_argument("--api-key", required=True)
     parser.add_argument("--base-url", default=os.environ.get("HERMES_BASE_URL", ""),
                         help="OpenAI-compatible router base URL (default: HERMES_BASE_URL)")
@@ -610,9 +643,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--artifact-dir", default="", help="куда класть patch-артефакт coding-субагента")
     parser.add_argument("--coding-image", default=DEFAULT_IMAGE, help="образ coding-контейнера")
     args = parser.parse_args(argv)
-    workspace = Path(args.workspace).resolve()
-    if not workspace.exists():
-        print(f"Error: workspace {workspace} does not exist", file=sys.stderr)
+    workspaces = [Path(item).resolve() for item in args.workspace]
+    missing = [workspace for workspace in workspaces if not workspace.exists()]
+    for workspace in missing:
+        # Harness² workspace'ы создаёт run_chain уже после старта монитора:
+        # это не ошибка, poll-цикл подхватит их, когда они появятся.
+        print(
+            f"[subagent-monitor] workspace not created yet: {workspace}",
+            file=sys.stderr,
+        )
+    if len(missing) == len(workspaces):
+        print("Error: no workspace exists", file=sys.stderr)
         return 1
     try:
         chain_path = Path(args.chain).resolve()
@@ -631,7 +672,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         chain_models = [args.model]
     monitor = SubagentMonitor(
-        workspace=workspace,
+        workspace=workspaces,
         api_key=args.api_key,
         models=chain_models,
         allowed_models=allowed_models,
