@@ -672,21 +672,69 @@ class WorkflowContractTest(unittest.TestCase):
         condition = step["if"]
         self.assertNotIn("always()", condition)
         self.assertIn("chain_noissue.outcome == 'success'", condition)
+        # Явно, а не только неявным success(): непросканированный патч не пушится.
+        self.assertIn("steps.gitleaks.outcome == 'success'", condition)
 
     def test_concurrency_is_run_scoped_and_never_cancels(self) -> None:
         concurrency = self.doc["concurrency"]
         self.assertIn("github.run_id", concurrency["group"])
         self.assertFalse(concurrency["cancel-in-progress"])
 
-    def test_upload_is_always_and_uses_no_raw_input(self) -> None:
-        step = next(
-            s for s in self.doc["jobs"]["task"]["steps"]
-            if s.get("name") == "Upload task output"
-        )
-        self.assertEqual(step["if"], "always()")
+    def test_full_upload_only_after_clean_gitleaks(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        uploads = [
+            s for s in steps
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        full = [
+            s for s in uploads
+            if str(s["with"].get("path", "")).rstrip("/") == "out"
+        ]
+        self.assertEqual(len(full), 1, "exactly one full out/ upload")
+        step = full[0]
+        # always() остаётся (артефакт нужен и при частичном успехе), но
+        # только при чистом gitleaks.
+        self.assertIn("always()", step["if"])
+        self.assertIn("steps.gitleaks.outcome == 'success'", step["if"])
         name = step["with"]["name"]
         self.assertIn("github.run_id", name)
         self.assertNotIn("inputs.", str(step.get("with")))
+
+    def test_gitleaks_failure_uploads_only_redacted_report(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        gitleaks = next(
+            s for s in steps if s.get("name") == "Gitleaks scan agent patch"
+        )
+        self.assertEqual(gitleaks.get("id"), "gitleaks")
+        uploads = [
+            s for s in steps
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        diagnostics = [
+            s
+            for s in uploads
+            if str(s["with"].get("path", "")) == "out/gitleaks.json"
+        ]
+        self.assertEqual(len(diagnostics), 1, "one redacted-report upload")
+        self.assertIn("steps.gitleaks.outcome != 'success'", diagnostics[0]["if"])
+        # Ни один upload не заливает патч/полный out при провале скана.
+        for step in uploads:
+            path = str(step["with"].get("path", ""))
+            if path == "out/gitleaks.json":
+                continue
+            with self.subTest(step=step.get("name")):
+                self.assertIn("steps.gitleaks.outcome == 'success'", step["if"])
+
+    def test_gitleaks_scan_precedes_uploads(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        gitleaks_index = next(
+            i
+            for i, s in enumerate(steps)
+            if s.get("name") == "Gitleaks scan agent patch"
+        )
+        for index, step in enumerate(steps):
+            if str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                self.assertLess(gitleaks_index, index)
 
     def test_actions_are_sha_pinned(self) -> None:
         for job in (self.doc.get("jobs") or {}).values():

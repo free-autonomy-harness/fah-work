@@ -360,6 +360,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Gitleaks scan agent patch
+        id: gitleaks
         if: always() && (steps.chain_issue.outcome == 'success' || steps.chain_noissue.outcome == 'success')
         run: |
           set -euo pipefail
@@ -373,8 +374,9 @@ jobs:
       # assert_new_head.
       - name: Push new head (PR kinds)
         # Без always(): push не должен выполняться, если gitleaks нашёл секрет
-        # в патче или предыдущий шаг упал.
-        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write' && steps.chain_noissue.outcome == 'success'
+        # в патче или предыдущий шаг упал. Условие на gitleaks явное, а не
+        # только неявное success(): непросканированный патч не пушится.
+        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write' && steps.chain_noissue.outcome == 'success' && steps.gitleaks.outcome == 'success'
         env:
           TASK_TOKEN: ${{ secrets.TASK_TOKEN }}
           REPO: ${{ steps.validate.outputs.repo }}
@@ -412,13 +414,30 @@ jobs:
       # Artifact-имя run-scoped: внутри одного run уникален и github.job
       # (кандидаты -- разные job'ы вызова). Параллельные кандидаты одного
       # job'а не запускаются.
+      #
+      # Полный out/ (patch.diff, логи маршрутов, meta) заливается ТОЛЬКО после
+      # чистого gitleaks: при провале скана пойманный секрет иначе уехал бы
+      # артефактом читателям репозитория. Провал/пропуск скана -- отдельная
+      # диагностика ниже, без патча и логов агента.
       - name: Upload task output
-        if: always()
+        if: always() && steps.gitleaks.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: task-runner-output-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           path: out/
           if-no-files-found: warn
+          retention-days: 7
+
+      # Безопасная диагностика при провале gitleaks (или когда скан не
+      # состоялся): только отчёт сканера, он пишется с --redact. patch.diff,
+      # ответы и логи маршрутов сюда не попадают.
+      - name: Upload gitleaks diagnostics
+        if: always() && steps.gitleaks.outcome != 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: task-runner-gitleaks-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: out/gitleaks.json
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Job summary
