@@ -7,6 +7,7 @@ preflight явно патчится.
 from __future__ import annotations
 
 import io
+import http.client
 import os
 import sys
 import unittest
@@ -33,6 +34,25 @@ def _http_error(
         headers or {},
         fp,
     )
+
+
+class _FakeResponse:
+    """Ответ urlopen как контекст-менеджер: read() отдаёт payload или exc."""
+
+    def __init__(self, payload: bytes = b"", exc: BaseException | None = None) -> None:
+        self.payload = payload
+        self.exc = exc
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+    def read(self) -> bytes:
+        if self.exc is not None:
+            raise self.exc
+        return self.payload
 
 
 class FakeClock:
@@ -131,13 +151,14 @@ class _ReviewChainTestBase(unittest.TestCase):
         models: tuple[str, ...] = ("m",),
         budget: float | None = None,
         cost=None,
+        is_valid=None,
     ):
         transport = FakeTransport(self.clock, outcomes, cost)
         with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
             with self.assertRaises(RuntimeError) as ctx:
                 tu.review_with_fallback(
                     "key", prompt="p", issue_text="i", screenshots=[], html=b"",
-                    models=list(models), budget_seconds=budget,
+                    models=list(models), is_valid=is_valid, budget_seconds=budget,
                 )
         return transport, ctx.exception
 
@@ -335,6 +356,25 @@ class ReviewRetryTest(_ReviewChainTestBase):
                     )
                 call.assert_not_called()
 
+    # 16
+    def test_preflight_fail_open_on_broken_models_response(self) -> None:
+        # Битый (не-UTF8) и недокачанный ответ /v1/models не должны ронять
+        # review: UnicodeDecodeError и HTTPException ловятся, цепочка идёт.
+        cases = {
+            "unicode": _FakeResponse(payload=b"\xff\xfe"),
+            "incomplete": _FakeResponse(exc=http.client.IncompleteRead(b"partial")),
+        }
+        for name, response in cases.items():
+            stderr = io.StringIO()
+            with self.subTest(case=name), mock.patch.object(
+                tu.urllib.request, "urlopen", return_value=response,
+            ), mock.patch.object(sys, "stderr", stderr):
+                transport, (content, used, errors) = self.run_chain(
+                    ["ok"], preflight=True,
+                )
+            self.assertEqual((content, used), ("ok", "m"))
+            self.assertIn("continuing (fail-open)", stderr.getvalue())
+
 
 class ReviewCircuitBreakerTest(_ReviewChainTestBase):
     """Fast-fail: 2 подряд идущих provider-сбоя (5xx/timeout) обрывают цепочку."""
@@ -512,6 +552,59 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
             )
         self.assertEqual([call["model"] for call in transport.calls], ["a", "b"])
         self.assertIn("not tried (circuit breaker open): c", str(exc))
+
+    # 14
+    def test_url_error_with_timeout_reason_trips_breaker(self) -> None:
+        # Connect-timeout приходит как URLError(reason=timeout), а не
+        # TimeoutError: breaker обязан засчитать его как недоступность.
+        for reason in (TimeoutError("timed out"), "timed out"):
+            with self.subTest(reason=reason):
+                transport, exc = self.run_chain_failing(
+                    [urllib.error.URLError(reason)] * 2 + ["ok"],
+                    models=("a", "b"),
+                )
+                self.assertEqual(
+                    [call["model"] for call in transport.calls], ["a", "a"],
+                )
+                self.assertIn("circuit breaker", str(exc))
+
+    # 15
+    def test_breaker_failures_reset_with_streak(self) -> None:
+        # Несоседние сбои до сброса streak не должны попадать в
+        # "consecutive failures" открывшегося breaker'а.
+        scenarios = {
+            "429": {
+                "outcomes": [
+                    _http_error(503), _http_error(429),
+                    _http_error(503), _http_error(503),
+                ],
+            },
+            "empty content": {
+                "outcomes": [
+                    _http_error(503), "",
+                    _http_error(503), _http_error(503),
+                ],
+            },
+            "unparseable verdict": {
+                "outcomes": [
+                    _http_error(503), "garbage",
+                    _http_error(503), _http_error(503),
+                ],
+                "is_valid": lambda text: False,
+            },
+        }
+        for name, kwargs in scenarios.items():
+            with self.subTest(case=name):
+                _, exc = self.run_chain_failing(models=("a", "b"), **kwargs)
+                message = str(exc)
+                self.assertIn("circuit breaker", message)
+                failures_line = next(
+                    line.strip() for line in message.splitlines()
+                    if "consecutive failures:" in line
+                )
+                self.assertEqual(
+                    failures_line, "consecutive failures: b: HTTP 503 ×2",
+                )
 
 
 if __name__ == "__main__":

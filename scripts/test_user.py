@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import http.client
 import json
 import os
 import re
@@ -1048,15 +1049,34 @@ def _summarize_attempts(notes: list[str]) -> str:
     return "; ".join(f"{note} ×{count}" if count > 1 else note for note, count in collapsed)
 
 
-def _is_provider_failure(kind: str, status: int | None, detail: str) -> bool:
+def _is_timeout_reason(reason: object) -> bool:
+    """reason у URLError про timeout: socket.timeout/TimeoutError или текст."""
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return True
+    text = str(reason).lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _is_provider_failure(
+    kind: str,
+    status: int | None,
+    detail: str,
+    exc: BaseException | None = None,
+) -> bool:
     """Breaker считает только недоступность провайдера: HTTP 5xx и timeout.
 
     429/410/404/400/401 и пустой content сюда не входят: endpoint ответил,
-    значит он жив, и остаётся прежняя логика retry/skip.
+    значит он жив, и остаётся прежняя логика retry/skip. Connect-timeout
+    приходит как URLError(reason=timeout), а не TimeoutError, поэтому reason
+    проверяется отдельно.
     """
     if status is not None:
         return status >= 500
-    return kind == "retryable" and detail == "timeout"
+    if kind != "retryable":
+        return False
+    if detail == "timeout":
+        return True
+    return isinstance(exc, urllib.error.URLError) and _is_timeout_reason(exc.reason)
 
 
 def _render_breaker_error(
@@ -1119,7 +1139,8 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
     """Дешёвый GET /v1/models: множество advertised id или None (fail-open).
 
     Best-effort: 401/403 — fail-closed RuntimeError (вердикт всё равно
-    невозможен); сеть/429/5xx/timeout — одна строка в лог и идём в цепочку.
+    невозможен); сеть/429/5xx/timeout/битый или недокачанный ответ
+    (UnicodeDecodeError/HTTPException) — одна строка в лог и идём в цепочку.
     """
     req = urllib.request.Request(
         NVIDIA_MODELS_URL,
@@ -1144,7 +1165,14 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
             file=sys.stderr,
         )
         return None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        json.JSONDecodeError,
+        OSError,
+        UnicodeDecodeError,
+        http.client.HTTPException,
+    ) as exc:
         print(
             f"[test-user] preflight: /v1/models failed: {type(exc).__name__}; "
             "continuing (fail-open)",
@@ -1249,11 +1277,12 @@ def review_with_fallback(
                     retired.add(model)  # модель снята/не существует: больше не зовём
                 note = _attempt_note(kind, status, detail, timeout)
                 notes.append(note)
-                if _is_provider_failure(kind, status, detail):
+                if _is_provider_failure(kind, status, detail, exc):
                     breaker_streak += 1
                     breaker_failures.append(f"{model}: {note}")
                 else:
                     breaker_streak = 0
+                    breaker_failures.clear()
                 if REVIEW_BREAKER_THRESHOLD and breaker_streak >= REVIEW_BREAKER_THRESHOLD:
                     # Не жжём оставшиеся попытки/модели: провайдер, похоже, лежит.
                     errors.append(f"{model}: {_summarize_attempts(notes)}")
@@ -1296,10 +1325,12 @@ def review_with_fallback(
             if not content.strip():
                 notes.append("empty content")
                 breaker_streak = 0  # endpoint ответил: это не недоступность
+                breaker_failures.clear()
                 break
             if is_valid is not None and not is_valid(content):
                 notes.append(f"unparseable verdict: {content[:150]!r}")
                 breaker_streak = 0
+                breaker_failures.clear()
                 break
             return content, model, errors
         errors.append(f"{model}: {_summarize_attempts(notes) or 'failed'}")
