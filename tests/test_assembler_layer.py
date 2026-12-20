@@ -1,0 +1,765 @@
+"""Tests for T129: assembler/bench layer above the task-runner template."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from scripts.assembler_layer import (
+    REPORT_SCHEMA,
+    AssemblerDecision,
+    AssemblerLayerError,
+    AssemblerOutput,
+    CandidateOutcome,
+    CandidatePlan,
+    build_candidate_plan,
+    build_candidate_report,
+    decide,
+    load_harness2_contract,
+    parse_decision,
+    rank_candidates,
+    run_candidates,
+    select_final_patch,
+    validate_candidates,
+    validate_outcomes,
+)
+
+
+def task_spec(**overrides) -> dict:
+    spec = {
+        "kind": "issue",
+        "repo": "free-autonomy-harness/fah-work",
+        "issue": 129,
+        "pr": None,
+        "base_sha": "a" * 40,
+        "head_sha": None,
+        "head_ref": None,
+        "spec": {
+            "title": "T129 assembler layer",
+            "summary": "bench two candidates",
+            "points": ["run candidates in parallel"],
+            "instruction": "implement the layer",
+            "capped": False,
+            "review_run_id": None,
+            "details_url": None,
+        },
+        "constraints": {"no_repeat_sha": True, "max_attempts": 2},
+        "token_scope": {
+            "contents": "read",
+            "pull_requests": "read",
+            "actions": "read",
+        },
+    }
+    spec.update(overrides)
+    return spec
+
+
+def plan(
+    name: str,
+    *,
+    memory_mode: str | None = None,
+    model: str | None = None,
+    strategy: str | None = None,
+    spec: dict | None = None,
+    lessons: tuple[str, ...] = (),
+    playbook: str = "",
+) -> CandidatePlan:
+    if memory_mode is None:
+        memory_mode = "retrieved" if name == "A" else "baseline"
+    return CandidatePlan(
+        name=name,
+        memory_mode=memory_mode,
+        task_spec=spec if spec is not None else task_spec(),
+        model=model if model is not None else f"model-{name.lower()}",
+        strategy=strategy if strategy is not None else f"strategy-{name.lower()}",
+        lessons=lessons,
+        playbook=playbook,
+    )
+
+
+def plans() -> tuple[CandidatePlan, CandidatePlan]:
+    return plan("A"), plan("B")
+
+
+def outcome(
+    name: str,
+    *,
+    verdict: str = "pass",
+    attempts: int = 1,
+    patch: bytes | None = None,
+    model: str | None = None,
+    strategy: str | None = None,
+) -> CandidateOutcome:
+    if patch is None:
+        patch = f"diff --git a/{name} b/{name}\n+{name}\n".encode()
+    return CandidateOutcome(
+        name=name,
+        model=model if model is not None else f"model-{name.lower()}",
+        strategy=strategy if strategy is not None else f"strategy-{name.lower()}",
+        verify_verdict=verdict,
+        attempts=attempts,
+        patch=patch,
+    )
+
+
+class CandidatePlanTest(unittest.TestCase):
+    def test_build_returns_validated_ab_plan(self):
+        a, b = build_candidate_plan(
+            task_spec(),
+            model_a="m-a",
+            model_b="m-b",
+            strategy_a="s-a",
+            strategy_b="s-b",
+            lessons_a=["lesson-1"],
+        )
+        self.assertEqual((a.name, b.name), ("A", "B"))
+        self.assertEqual(a.memory_mode, "retrieved")
+        self.assertEqual(b.memory_mode, "baseline")
+        self.assertEqual(a.runner_input()["task_spec"], task_spec())
+        self.assertEqual(b.runner_input()["task_spec"], task_spec())
+        self.assertNotEqual(a.runner_input()["memory"], b.runner_input()["memory"])
+
+    def test_runner_input_is_a_copy(self):
+        a, _ = plans()
+        payload = a.runner_input()
+        payload["task_spec"]["issue"] = 999
+        self.assertEqual(a.task_spec["issue"], 129)
+
+    def test_b_with_lessons_is_rejected(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "must not carry memory"):
+            validate_candidates((plan("A"), plan("B", lessons=("leak",))))
+
+    def test_b_with_playbook_is_rejected(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "must not carry memory"):
+            validate_candidates((plan("A"), plan("B", playbook="do this")))
+
+    def test_a_without_memory_mode_is_rejected(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "candidate A memory_mode"):
+            validate_candidates((plan("A", memory_mode="baseline"), plan("B")))
+
+    def test_b_with_memory_mode_is_rejected(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "candidate B memory_mode"):
+            validate_candidates((plan("A"), plan("B", memory_mode="retrieved")))
+
+    def test_meta_review_kind_is_rejected(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "kind"):
+            build_candidate_plan(
+                task_spec(kind="meta-review"),
+                model_a="m-a",
+                model_b="m-b",
+                strategy_a="s-a",
+                strategy_b="s-b",
+            )
+
+    def test_non_json_task_spec_is_rejected(self):
+        spec = task_spec()
+        spec["bad"] = object()
+        with self.assertRaisesRegex(AssemblerLayerError, "JSON-serializable"):
+            validate_candidates((plan("A", spec=spec), plan("B", spec=spec)))
+
+
+class ValidateCandidatesTest(unittest.TestCase):
+    def test_zero_candidates(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "exactly 2"):
+            validate_candidates(())
+
+    def test_one_candidate(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "exactly 2"):
+            validate_candidates((plan("A"),))
+
+    def test_three_candidates(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "exactly 2"):
+            validate_candidates((plan("A"), plan("B"), plan("A")))
+
+    def test_duplicate_names(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "duplicate candidate"):
+            validate_candidates((plan("A"), plan("A")))
+
+    def test_unknown_name(self):
+        unknown = CandidatePlan(
+            name="C",
+            memory_mode="baseline",
+            task_spec=task_spec(),
+            model="model-c",
+            strategy="strategy-c",
+        )
+        with self.assertRaisesRegex(AssemblerLayerError, "candidate name"):
+            validate_candidates((plan("A"), unknown))
+
+    def test_same_model(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "different models"):
+            validate_candidates((plan("A", model="same"), plan("B", model="same")))
+
+    def test_same_strategy(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "different strategies"):
+            validate_candidates(
+                (plan("A", strategy="same"), plan("B", strategy="same"))
+            )
+
+    def test_different_task_inputs(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "identical except for memory"):
+            validate_candidates(
+                (
+                    plan("A", spec=task_spec(issue=129)),
+                    plan("B", spec=task_spec(issue=130)),
+                )
+            )
+
+    def test_memory_only_difference_is_allowed(self):
+        spec_a = task_spec()
+        spec_a["memory"] = {"lessons": ["lesson-1"]}
+        spec_b = task_spec()
+        spec_b["memory"] = {"lessons": []}
+        a, b = validate_candidates(
+            (
+                plan("B", spec=spec_b),
+                plan("A", spec=spec_a, lessons=("lesson-1",)),
+            )
+        )
+        self.assertEqual((a.name, b.name), ("A", "B"))
+
+    def test_blank_model(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "model must be a non-empty"):
+            validate_candidates((plan("A", model="  "), plan("B")))
+
+    def test_blank_strategy(self):
+        with self.assertRaisesRegex(
+            AssemblerLayerError, "strategy must be a non-empty"
+        ):
+            validate_candidates((plan("A"), plan("B", strategy=" ")))
+
+    def test_non_candidate_object(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "CandidatePlan"):
+            validate_candidates((plan("A"), {"name": "B"}))
+
+    def test_ordered_ab_even_for_reversed_input(self):
+        a, b = validate_candidates((plan("B"), plan("A")))
+        self.assertEqual((a.name, b.name), ("A", "B"))
+
+
+class ValidateOutcomesTest(unittest.TestCase):
+    def test_zero(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "exactly 2"):
+            validate_outcomes(())
+
+    def test_one(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "exactly 2"):
+            validate_outcomes((outcome("A"),))
+
+    def test_three(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "exactly 2"):
+            validate_outcomes((outcome("A"), outcome("B"), outcome("A")))
+
+    def test_duplicate(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "duplicate"):
+            validate_outcomes((outcome("A"), outcome("A")))
+
+    def test_same_model(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "different models"):
+            validate_outcomes(
+                (outcome("A", model="same"), outcome("B", model="same"))
+            )
+
+    def test_same_strategy(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "different strategies"):
+            validate_outcomes(
+                (outcome("A", strategy="same"), outcome("B", strategy="same"))
+            )
+
+    def test_empty_patch(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "patch is empty"):
+            validate_outcomes((outcome("A", patch=b"  \n"), outcome("B")))
+
+    def test_invalid_verdict(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "verify verdict"):
+            validate_outcomes((outcome("A", verdict="maybe"), outcome("B")))
+
+    def test_negative_attempts(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "attempts"):
+            validate_outcomes((outcome("A", attempts=-1), outcome("B")))
+
+    def test_bool_attempts(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "attempts"):
+            validate_outcomes((outcome("A", attempts=True), outcome("B")))
+
+    def test_non_bytes_patch(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "patch must be bytes"):
+            validate_outcomes((outcome("A", patch="diff"), outcome("B")))
+
+    def test_ordered_ab(self):
+        a, b = validate_outcomes((outcome("B"), outcome("A")))
+        self.assertEqual((a.name, b.name), ("A", "B"))
+
+
+class RunCandidatesTest(unittest.TestCase):
+    def test_candidates_start_before_either_finishes(self):
+        barrier = threading.Barrier(2, timeout=5)
+        started: list[str] = []
+        lock = threading.Lock()
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            with lock:
+                started.append(candidate.name)
+            barrier.wait()
+            return outcome(
+                candidate.name, model=candidate.model, strategy=candidate.strategy
+            )
+
+        results = run_candidates(plans(), executor)
+        self.assertEqual([result.name for result in results], ["A", "B"])
+        self.assertEqual(sorted(started), ["A", "B"])
+
+    def test_results_are_ab_ordered_regardless_of_completion(self):
+        b_done = threading.Event()
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "B":
+                b_done.set()
+            else:
+                self.assertTrue(b_done.wait(timeout=5), "B did not run concurrently")
+            return outcome(
+                candidate.name, model=candidate.model, strategy=candidate.strategy
+            )
+
+        results = run_candidates(plans(), executor)
+        self.assertEqual([result.name for result in results], ["A", "B"])
+
+    def test_executor_error_is_surfaced(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "A":
+                raise RuntimeError("boom")
+            return outcome("B")
+
+        with self.assertRaisesRegex(AssemblerLayerError, "candidate A executor failed"):
+            run_candidates(plans(), executor)
+
+    def test_executor_must_be_callable(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "must be callable"):
+            run_candidates(plans(), None)  # type: ignore[arg-type]
+
+    def test_invalid_executor_result_fails_closed(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            return outcome("A")  # both calls claim to be A
+
+        with self.assertRaises(AssemblerLayerError):
+            run_candidates(plans(), executor)
+
+    def test_candidates_are_validated_before_running(self):
+        started: list[str] = []
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            started.append(candidate.name)
+            return outcome(candidate.name)
+
+        with self.assertRaises(AssemblerLayerError):
+            run_candidates((plan("A"),), executor)
+        self.assertEqual(started, [])
+
+
+class ParseDecisionTest(unittest.TestCase):
+    def test_simple_decision(self):
+        parsed = parse_decision("DECISION: A\nbecause A is smaller")
+        self.assertEqual(parsed.decision, "A")
+        self.assertEqual(parsed.raw, "DECISION: A")
+        self.assertEqual(parsed.rationale, "because A is smaller")
+        self.assertEqual(parsed.notes, ())
+
+    def test_conflicting_decisions(self):
+        parsed = parse_decision("DECISION: A\nDECISION: B")
+        self.assertIsNone(parsed.decision)
+        self.assertIn("conflicting DECISION lines", parsed.notes)
+
+    def test_unsupported_decision(self):
+        parsed = parse_decision("DECISION: NOPE")
+        self.assertIsNone(parsed.decision)
+        self.assertIn("unsupported DECISION value: NOPE", parsed.notes)
+
+    def test_missing_decision(self):
+        parsed = parse_decision("just rationale")
+        self.assertIsNone(parsed.decision)
+        self.assertIn("no DECISION line", parsed.notes)
+
+    def test_only_first_token_is_the_decision(self):
+        parsed = parse_decision("DECISION: A because smaller")
+        self.assertEqual(parsed.decision, "A")
+
+    def test_marker_must_start_the_line(self):
+        parsed = parse_decision("text DECISION: A")
+        self.assertIsNone(parsed.decision)
+
+    def test_empty_text_has_no_notes(self):
+        parsed = parse_decision("")
+        self.assertIsNone(parsed.decision)
+        self.assertEqual(parsed.notes, ())
+
+    def test_non_string_text(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "must be a string"):
+            parse_decision(None)  # type: ignore[arg-type]
+
+
+class RankCandidatesTest(unittest.TestCase):
+    def test_verify_pass_beats_fail(self):
+        ranking = rank_candidates((outcome("A", verdict="fail"), outcome("B")))
+        self.assertEqual([entry["name"] for entry in ranking], ["B", "A"])
+
+    def test_attempts_ascending(self):
+        ranking = rank_candidates(
+            (outcome("A", attempts=2), outcome("B", attempts=1))
+        )
+        self.assertEqual([entry["name"] for entry in ranking], ["B", "A"])
+
+    def test_patch_size_ascending(self):
+        ranking = rank_candidates(
+            (outcome("A", patch=b"123456"), outcome("B", patch=b"123"))
+        )
+        self.assertEqual([entry["name"] for entry in ranking], ["B", "A"])
+
+    def test_name_tiebreak(self):
+        ranking = rank_candidates(
+            (outcome("B", patch=b"1234"), outcome("A", patch=b"abcd"))
+        )
+        self.assertEqual([entry["name"] for entry in ranking], ["A", "B"])
+
+    def test_ranking_shape(self):
+        ranking = rank_candidates((outcome("A"), outcome("B", verdict="fail")))
+        self.assertEqual(
+            set(ranking[0]),
+            {"rank", "name", "verify", "attempts", "patch_bytes"},
+        )
+        self.assertEqual([entry["rank"] for entry in ranking], [1, 2])
+
+
+class DecideTest(unittest.TestCase):
+    def test_fallback_without_assembler(self):
+        decision = decide((outcome("A"), outcome("B", verdict="fail")), contract=None)
+        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.source, "fallback")
+        self.assertEqual(decision.final_patch_source, "A")
+        self.assertEqual(decision.fallback_decision, "A")
+        self.assertIn("fallback", decision.rationale)
+
+    def test_assembler_a_wins_over_ranking(self):
+        decision = decide(
+            (outcome("A", verdict="fail"), outcome("B")),
+            AssemblerOutput(text="DECISION: A\nreason"),
+            contract=None,
+        )
+        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.source, "assembler")
+        self.assertIsNone(decision.fallback_decision)
+        self.assertEqual(decision.rationale, "reason")
+
+    def test_assembler_b(self):
+        decision = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: B"),
+            contract=None,
+        )
+        self.assertEqual(decision.decision, "B")
+        self.assertEqual(decision.final_patch_source, "B")
+
+    def test_merged_requires_patch(self):
+        fallback = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: MERGED"),
+            contract=None,
+        )
+        self.assertEqual(fallback.source, "fallback")
+        merged = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: MERGED", patch=b"diff --git a/x b/x\n+1\n"),
+            contract=None,
+        )
+        self.assertEqual(merged.decision, "MERGED")
+        self.assertEqual(merged.source, "assembler")
+        self.assertEqual(merged.final_patch_source, "assembler")
+
+    def test_rewritten_with_patch(self):
+        decision = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(
+                text="DECISION: REWRITTEN", patch=b"diff --git a/x b/x\n+2\n"
+            ),
+            contract=None,
+        )
+        self.assertEqual(decision.decision, "REWRITTEN")
+
+    def test_a_with_patch_falls_back(self):
+        decision = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: A", patch=b"diff --git a/x b/x\n+1\n"),
+            contract=None,
+        )
+        self.assertEqual(decision.source, "fallback")
+        self.assertIn("patch must be empty", " ".join(decision.notes))
+
+    def test_invalid_decisions_fall_back(self):
+        for text in (
+            "DECISION: NOPE",
+            "DECISION: A\nDECISION: B",
+            "DECISION: A;",
+            "no decision here",
+        ):
+            with self.subTest(text=text):
+                decision = decide(
+                    (outcome("A"), outcome("B", verdict="fail")),
+                    AssemblerOutput(text=text),
+                    contract=None,
+                )
+                self.assertEqual(decision.source, "fallback")
+                self.assertEqual(decision.decision, "A")
+
+    def test_decision_is_data_not_a_command(self):
+        decision = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: A\nrm -rf /\nimport os"),
+            contract=None,
+        )
+        self.assertEqual(decision.decision, "A")
+        self.assertIn("rm -rf /", decision.rationale)
+        self.assertIn("import os", decision.rationale)
+
+    def test_assembler_model_collision_fails_closed(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "must differ"):
+            decide(
+                (outcome("A"), outcome("B")),
+                AssemblerOutput(text="DECISION: A", model="model-a"),
+                contract=None,
+            )
+
+    def test_blank_assembler_model_fails_closed(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "non-empty"):
+            decide(
+                (outcome("A"), outcome("B")),
+                AssemblerOutput(text="DECISION: A", model="  "),
+                contract=None,
+            )
+
+    def test_non_assembler_output_fails_closed(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "AssemblerOutput"):
+            decide(
+                (outcome("A"), outcome("B")),
+                "DECISION: A",  # type: ignore[arg-type]
+                contract=None,
+            )
+
+    def test_non_bytes_assembler_patch_fails_closed(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "patch must be bytes"):
+            decide(
+                (outcome("A"), outcome("B")),
+                AssemblerOutput(
+                    text="DECISION: A",
+                    patch="diff",  # type: ignore[arg-type]
+                ),
+                contract=None,
+            )
+
+
+class _FakeContract:
+    class CandidateResult:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class AssemblerResult:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    def __init__(
+        self,
+        *,
+        decision: str = "A",
+        source: str = "assembler",
+        final: str = "A",
+        fallback: str | None = None,
+        notes: tuple[str, ...] = (),
+        exc: BaseException | None = None,
+        invalid: bool = False,
+    ):
+        self.decision = decision
+        self.source = source
+        self.final = final
+        self.fallback = fallback
+        self.notes = notes
+        self.exc = exc
+        self.invalid = invalid
+        self.calls: list[tuple[list, object]] = []
+
+    def decide(self, results, assembler=None):
+        self.calls.append((list(results), assembler))
+        if self.exc is not None:
+            raise self.exc
+        if self.invalid:
+            return SimpleNamespace(
+                decision="NOPE",
+                source="assembler",
+                final_patch_source="A",
+                fallback_decision=None,
+            )
+        return SimpleNamespace(
+            decision=self.decision,
+            source=self.source,
+            final_patch_source=self.final,
+            fallback_decision=self.fallback,
+            notes=self.notes,
+        )
+
+
+class ContractTest(unittest.TestCase):
+    def test_contract_is_called_when_provided(self):
+        contract = _FakeContract(decision="B", final="B")
+        decision = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: B\nbecause"),
+            contract=contract,
+        )
+        self.assertEqual(decision.decision, "B")
+        self.assertEqual(decision.final_patch_source, "B")
+        self.assertEqual(len(contract.calls), 1)
+        results, assembler = contract.calls[0]
+        self.assertEqual([result.name for result in results], ["A", "B"])
+        self.assertEqual(assembler.text, "DECISION: B\nbecause")
+
+    def test_contract_is_optional(self):
+        contract = _FakeContract()
+        decide((outcome("A"), outcome("B")), contract=contract)
+        results, assembler = contract.calls[0]
+        self.assertIsNone(assembler)
+        self.assertEqual(len(results), 2)
+
+    def test_contract_error_fails_closed(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "contract rejected"):
+            decide(
+                (outcome("A"), outcome("B")),
+                contract=_FakeContract(exc=RuntimeError("bad input")),
+            )
+
+    def test_invalid_contract_decision_fails_closed(self):
+        with self.assertRaisesRegex(AssemblerLayerError, "invalid decision"):
+            decide(
+                (outcome("A"), outcome("B")),
+                contract=_FakeContract(invalid=True),
+            )
+
+    def test_loader_is_none_or_a_contract(self):
+        contract = load_harness2_contract()
+        self.assertTrue(contract is None or hasattr(contract, "decide"))
+
+
+class SelectFinalPatchTest(unittest.TestCase):
+    def test_assembler_source_requires_patch(self):
+        decision = AssemblerDecision(
+            decision="MERGED",
+            source="assembler",
+            final_patch_source="assembler",
+            fallback_decision=None,
+            rationale="",
+        )
+        with self.assertRaisesRegex(AssemblerLayerError, "no assembler patch"):
+            select_final_patch(
+                (outcome("A"), outcome("B")),
+                AssemblerOutput(text="DECISION: MERGED"),
+                decision,
+            )
+
+    def test_candidate_source(self):
+        decision = AssemblerDecision(
+            decision="B",
+            source="assembler",
+            final_patch_source="B",
+            fallback_decision=None,
+            rationale="",
+        )
+        source, patch = select_final_patch(
+            (outcome("A"), outcome("B", patch=b"diff --git a/y b/y\n+2\n")),
+            AssemblerOutput(text="DECISION: B"),
+            decision,
+        )
+        self.assertEqual(source, "B")
+        self.assertEqual(patch, b"diff --git a/y b/y\n+2\n")
+
+
+class ReportTest(unittest.TestCase):
+    def _args(self):
+        outcomes = (outcome("A"), outcome("B", verdict="fail"))
+        return outcomes, decide(outcomes, contract=None)
+
+    def test_report_shape(self):
+        outcomes, decision = self._args()
+        report = build_candidate_report(outcomes, decision=decision)
+        self.assertEqual(report["schema"], REPORT_SCHEMA)
+        self.assertEqual(
+            set(report),
+            {
+                "schema",
+                "run_dir",
+                "candidates",
+                "assembler",
+                "decision",
+                "decision_source",
+                "fallback_decision",
+                "ranking",
+                "final_patch",
+            },
+        )
+        self.assertEqual([entry["name"] for entry in report["candidates"]], ["A", "B"])
+        for candidate in report["candidates"]:
+            self.assertEqual(
+                set(candidate),
+                {"name", "model", "strategy", "verify", "patch"},
+            )
+            self.assertEqual(set(candidate["patch"]), {"bytes", "lines", "sha256"})
+        self.assertIsNone(report["assembler"])
+        self.assertEqual(report["decision"], "A")
+        self.assertEqual(report["decision_source"], "fallback")
+        self.assertEqual(report["fallback_decision"], "A")
+        self.assertEqual(report["final_patch"]["source"], "A")
+
+    def test_report_assembly_merged(self):
+        assembler = AssemblerOutput(
+            text="DECISION: MERGED\ncombine both",
+            patch=b"diff --git a/x b/x\n+merged\n",
+        )
+        outcomes = (outcome("A"), outcome("B"))
+        decision = decide(outcomes, assembler, contract=None)
+        report = build_candidate_report(outcomes, assembler, decision=decision)
+        self.assertTrue(report["assembler"]["valid"])
+        self.assertEqual(report["decision"], "MERGED")
+        self.assertEqual(report["final_patch"]["source"], "assembler")
+        self.assertEqual(report["assembler"]["decision"], "MERGED")
+        self.assertIn("combine both", report["assembler"]["rationale"])
+
+    def test_report_ranking_matches_fallback(self):
+        outcomes, decision = self._args()
+        report = build_candidate_report(outcomes, decision=decision)
+        self.assertEqual(report["ranking"][0]["name"], "A")
+        self.assertEqual(report["ranking"][0]["rank"], 1)
+
+    def test_report_does_not_leak_secrets(self):
+        secret = "unit-test-secret-value-123"
+        patch = f"diff --git a/x b/x\n+token={secret}\n".encode()
+        outcomes = (outcome("A", patch=patch), outcome("B"))
+        assembler = AssemblerOutput(
+            text=f"DECISION: A\nrationale mentions {secret}"
+        )
+        with mock.patch.dict(os.environ, {"UNIT_TEST_API_KEY": secret}):
+            decision = decide(outcomes, assembler, contract=None)
+            report = build_candidate_report(outcomes, assembler, decision=decision)
+        blob = json.dumps(report)
+        self.assertNotIn(secret, blob)
+        self.assertNotIn("diff --git", blob)
+        self.assertIn("***", blob)
+
+    def test_report_is_deterministic(self):
+        outcomes, decision = self._args()
+        first = build_candidate_report(outcomes, decision=decision)
+        second = build_candidate_report(outcomes, decision=decision)
+        self.assertEqual(first, second)
+        self.assertEqual(decision, decide(outcomes, contract=None))
+
+
+if __name__ == "__main__":
+    unittest.main()
