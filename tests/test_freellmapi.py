@@ -700,6 +700,29 @@ class AgentRouterWorkflowTest(unittest.TestCase):
     def test_stop_step_timeout(self) -> None:
         self.assertEqual(self._step("Stop FreeLLMAPI router").get("timeout-minutes"), 5)
 
+    def test_health_loop_uses_honest_deadline(self) -> None:
+        script = self._step("Start FreeLLMAPI router")["run"]
+        # N8: дедлайн 180 с вместо 90 итераций (90 × (curl ≤5 c + sleep 2)
+        # могло доходить до ~630 с, а сообщение обещало 180 с).
+        self.assertIn("deadline=$((SECONDS+180))", script)
+        self.assertIn('while [ "$SECONDS" -lt "$deadline" ]', script)
+        self.assertNotIn("seq 1 90", script)
+        self.assertIn("within 180s", script)
+
+    def test_stop_env_exposes_unified_key_for_redaction(self) -> None:
+        stop = self._step("Stop FreeLLMAPI router")
+        # N9: unified key не матчится regex'ом *_API_KEY, а без env Stop его
+        # значение неоткуда взять для редакции артефакта.
+        self.assertEqual(stop.get("env"), {"UNIFIED_KEY": "${{ steps.router.outputs.unified_key }}"})
+        self.assertIn('"FREELLMAPI_KEY", "UNIFIED_KEY"', stop["run"])
+
+    def test_post_scan_runs_after_artifact_and_before_cleanup(self) -> None:
+        stop = self._step("Stop FreeLLMAPI router")["run"]
+        marker = 'python3 - "$DIR" "$ENV_FILE" out/freellmapi.log'
+        self.assertLess(stop.index("tail -c 204800"), stop.index(marker))
+        self.assertLess(stop.index(marker), stop.index('docker rm -f "$CONTAINER"'))
+        self.assertLess(stop.index('rm -f "$ENV_FILE"'), stop.index('exit "$scan_status"'))
+
     def test_run_scoped_container_and_volume_names(self) -> None:
         for name in ("Start FreeLLMAPI router", "Stop FreeLLMAPI router"):
             script = self._step(name)["run"]
@@ -780,6 +803,60 @@ class AgentRouterWorkflowTest(unittest.TestCase):
         # Longest-first: хвост длинного ключа не должен остаться от короткой замены.
         self.assertNotIn("6789abcdef", proc.stdout)
         self.assertEqual(proc.stdout.count("[REDACTED]"), 5)
+
+    def _scan_code(self) -> str:
+        stop = self._step("Stop FreeLLMAPI router")["run"]
+        match = re.search(r'python3 - "\$DIR" "\$ENV_FILE" out/freellmapi\.log <<\'PY\'[^\n]*\n(.*?)\nPY', stop, re.S)
+        self.assertIsNotNone(match)
+        return match.group(1)
+
+    def _run_scan(self, artifact: str, extra_env: dict[str, str]):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "freellmapi"
+            base.mkdir()
+            (base / "config.json").write_text(json.dumps({
+                "admin": {"email": "ci@freellmapi.local", "password": "admin-pass-abcdef"},
+                "keys": [{"platform": "nvidia", "key": "sk-live-0123456789abcdef", "label": "ci"}],
+            }), encoding="utf-8")
+            env_file = Path(tmp) / "freellmapi.env"
+            env_file.write_text("ENCRYPTION_KEY=enc-key-0123456789\n", encoding="utf-8")
+            artifact_path = Path(tmp) / "freellmapi.log"
+            artifact_path.write_text(artifact, encoding="utf-8")
+            (Path(tmp) / "out").mkdir()
+            env = dict(os.environ)
+            for env_name in self.PROVIDER_ENV:
+                env[env_name] = ""
+            env.update({"UNIFIED_KEY": "", "FREELLMAPI_KEY": ""})
+            env.update(extra_env)
+            proc = subprocess.run(
+                [sys.executable, "-c", self._scan_code(), str(base), str(env_file), str(artifact_path)],
+                env=env, cwd=tmp, capture_output=True, text=True, check=False,
+            )
+            scan_path = Path(tmp) / "out" / "freellmapi-scan.json"
+            scan = json.loads(scan_path.read_text(encoding="utf-8")) if scan_path.exists() else None
+            return proc, scan, artifact_path.read_text(encoding="utf-8")
+
+    def test_post_scan_redacts_residual_secrets_and_fails_closed(self) -> None:
+        unified = "freellmapi-" + "a" * 48
+        provider = "sk-live-0123456789abcdef"
+        artifact = f"unified {unified} provider {provider} admin admin-pass-abcdef enc enc-key-0123456789\n"
+        proc, scan, cleaned = self._run_scan(artifact, {"UNIFIED_KEY": unified, "NVIDIA_API_KEY_1": provider})
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("leaked secrets", proc.stdout)
+        self.assertNotIn(unified, proc.stdout)
+        for secret in (unified, provider, "admin-pass-abcdef", "enc-key-0123456789"):
+            self.assertNotIn(secret, cleaned)
+        self.assertEqual(cleaned.count("[REDACTED]"), 4)
+        self.assertIsNotNone(scan)
+        for source in ("UNIFIED_KEY", "unified_key_pattern", "NVIDIA_API_KEY_1",
+                       "admin_password", "config_key_0", "env_encryption_key"):
+            self.assertIn(source, scan["hits"])
+
+    def test_post_scan_passes_clean_artifact(self) -> None:
+        proc, scan, cleaned = self._run_scan("nothing secret here\n", {})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(scan["hits"], [])
+        self.assertEqual(cleaned, "nothing secret here\n")
 
     def _parser_code(self, script: str, marker: str) -> str:
         snippets = re.findall(r"python3 -c '\n(.*?)\n'", script, re.S)
