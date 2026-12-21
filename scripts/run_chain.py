@@ -446,9 +446,16 @@ def signal_hint(returncode: int | None) -> str:
 
 
 def _join_readers(readers: list[threading.Thread], timeout: float) -> list[str]:
-    """Ограниченный join pump-потоков; возвращает имена застрявших."""
+    """Ограниченный join pump-потоков; возвращает имена застрявших.
+
+    Один общий дедлайн на все потоки, а не timeout на каждый: иначе суммарное
+    ожидание было бы N×timeout (60s при двух ридерах и лимите 30s) и обещание
+    READER_JOIN_TIMEOUT_SECONDS не выполнялось. Дедлайн не трогает потоки и
+    уже прочитанные ими данные: join только ждёт завершения.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
     for reader in readers:
-        reader.join(timeout=timeout)
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
     return [reader.name for reader in readers if reader.is_alive()]
 
 
@@ -1826,6 +1833,10 @@ HARNESS2_ENABLED_ENV = "HARNESS2_ENABLED"
 HARNESS2_STRATEGIES_ENV = "HARNESS2_STRATEGIES"
 HARNESS2_ASSEMBLER_ROUTE_ENV = "HARNESS2_ASSEMBLER_ROUTE"
 HARNESS2_REPORT_ENV = "HARNESS2_CANDIDATE_REPORT"
+# candidate_report.py (fah-shell) — локальный host-side скрипт: тот же предел,
+# что у git/rsync в run_host. Без таймаута зависший отчёт держал бы весь
+# Harness²-контур вечно, обнуляя бюджет и дедлайны маршрутов.
+HARNESS2_REPORT_TIMEOUT_SECONDS = HOST_CMD_TIMEOUT_SECONDS
 HARNESS2_RUN_DIR = "harness2"
 HARNESS2_DECISION_FILE = "harness2-decision.md"
 # Общие примитивы Harness² живут в scripts/harness2.py (merged #68):
@@ -2350,15 +2361,28 @@ def select_harness2_final(
 
 
 def run_harness2_report(run_dir: Path, out_dir: Path) -> dict[str, Any]:
-    """Отчёт через fah-shell candidate_report.py, если путь задан env."""
+    """Отчёт через fah-shell candidate_report.py, если путь задан env.
+
+    Host-side скрипт ограничен по времени HARNESS2_REPORT_TIMEOUT_SECONDS:
+    зависший отчёт не должен держать Harness²-контур вечно. По timeout
+    subprocess.run убивает ребёнка, а наружу уходит Harness2Error с причиной
+    (контракт run_harness2: fail-closed, а не вечное ожидание).
+    """
     script = os.environ.get(HARNESS2_REPORT_ENV, "").strip()
     if not script:
         return {"script": None, "exit": None, "skipped": "not configured"}
-    proc = subprocess.run(
-        [sys.executable, script, "--run-dir", str(run_dir), "--out", str(out_dir)],
-        text=True,
-        capture_output=True,
-    )
+    timeout = HARNESS2_REPORT_TIMEOUT_SECONDS
+    try:
+        proc = subprocess.run(
+            [sys.executable, script, "--run-dir", str(run_dir), "--out", str(out_dir)],
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise Harness2Error(
+            f"candidate_report timed out after {timeout}s (child killed): {script}"
+        ) from None
     for stream in (proc.stdout, proc.stderr):
         if stream.strip():
             log(stream.strip())
