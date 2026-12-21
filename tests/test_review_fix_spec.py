@@ -650,26 +650,13 @@ class WorkflowStepsTest(unittest.TestCase):
             )
             self.assertIn("mode=validate", summary.read_text(encoding="utf-8"))
 
-    def test_run_mode_fails_with_blockers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.fake_workspace(root)
-            result = self.run_step(
-                "Issue-less agent run is blocked",
-                root,
-                {
-                    "HEAD_SHA": HEAD,
-                    "REPO": REPO,
-                    "PR": "56",
-                    "HEAD_REF": "feat/review-fix-run",
-                },
-            )
-            self.assertNotEqual(result.returncode, 0)
-            # Run-режим не имитирует успех: цепочка теперь есть в agent.yml
-            # (task_spec), а этот workflow -- validate-only.
-            self.assertIn("validate-only", result.stdout)
-            self.assertIn("agent.yml input task_spec", result.stdout)
-            self.assertIn("no new head was produced", result.stdout)
+    def test_run_mode_is_delegated_to_task_runner(self) -> None:
+        doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        names = [step.get("name") for step in doc["jobs"]["review-fix"]["steps"]]
+        self.assertNotIn("Issue-less agent run is blocked", names)
+        agent_run = doc["jobs"]["agent-run"]
+        self.assertEqual(agent_run["uses"], "./.github/workflows/task-runner.yml")
+        self.assertIn("mode == 'run'", agent_run["if"])
 
     def test_garbage_spec_fails_in_both_modes(self) -> None:
         # Валидация общая для режимов: у шага нет mode-условия, поэтому

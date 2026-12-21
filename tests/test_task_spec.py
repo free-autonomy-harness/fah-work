@@ -237,7 +237,258 @@ class ReviewFixCompatTest(unittest.TestCase):
         self.assertEqual(task_spec.normalize_task_spec(payload)["kind"], "pr-fix")
 
 
-class GarbageTest(unittest.TestCase):
+class FromReviewFixTest(unittest.TestCase):
+    """W1: review-fix payload -> канонический pr-fix task-spec."""
+
+    CANONICAL_FIELDS = {
+        "kind",
+        "repo",
+        "issue",
+        "pr",
+        "base_sha",
+        "head_sha",
+        "head_ref",
+        "spec",
+        "constraints",
+        "token_scope",
+    }
+
+    def assert_canonical(self, spec: dict) -> None:
+        self.assertEqual(set(spec), self.CANONICAL_FIELDS)
+        self.assertEqual(spec["kind"], "pr-fix")
+        self.assertEqual(spec["repo"], REPO)
+        self.assertIsNone(spec["issue"])
+        self.assertEqual(spec["pr"], 7)
+        self.assertEqual(spec["base_sha"], BASE_SHA)
+        self.assertEqual(spec["head_sha"], HEAD_SHA)
+        self.assertEqual(spec["head_ref"], "fix/retry")
+        self.assertEqual(
+            spec["token_scope"],
+            {"contents": "write", "pull_requests": "read", "actions": "read"},
+        )
+        self.assertEqual(
+            spec["constraints"], {"no_repeat_sha": True, "max_attempts": 1}
+        )
+        inner = spec["spec"]
+        self.assertEqual(inner["title"], "Fix the retry loop")
+        self.assertEqual(
+            inner["summary"], "Meta-review rejected the PR: the retry loop is wrong."
+        )
+        self.assertEqual(
+            inner["points"], ["handle 429", "add a regression test"]
+        )
+        self.assertEqual(inner["instruction"], "Do not repeat the same SHA.")
+        self.assertEqual(inner["review_run_id"], 12345)
+        self.assertEqual(
+            inner["details_url"],
+            "https://github.com/free-autonomy-harness/fah-work/actions/runs/12345",
+        )
+
+    def test_flat_merger_spec(self) -> None:
+        self.assert_canonical(
+            task_spec.from_review_fix(flat_review_fix(), base_sha=BASE_SHA)
+        )
+
+    def test_canonical_core_payload(self) -> None:
+        payload = {
+            "repo": REPO,
+            "pr": 7,
+            "head_sha": HEAD_SHA,
+            "head_ref": "fix/retry",
+            "base_sha": BASE_SHA,
+            "spec": review_spec(),
+        }
+        self.assert_canonical(task_spec.from_review_fix(payload))
+
+    def test_already_normalized_spec(self) -> None:
+        import review_fix_spec
+
+        normalized = review_fix_spec.validate_spec(flat_review_fix())
+        self.assert_canonical(
+            task_spec.from_review_fix(normalized, base_sha=BASE_SHA)
+        )
+
+    def test_idempotent(self) -> None:
+        first = task_spec.from_review_fix(flat_review_fix(), base_sha=BASE_SHA)
+        self.assertEqual(task_spec.from_review_fix(first), first)
+
+    def test_base_from_payload_wins_when_no_argument(self) -> None:
+        payload = pr_payload()
+        self.assertEqual(task_spec.from_review_fix(payload)["base_sha"], BASE_SHA)
+
+    def test_base_argument_is_used_when_payload_has_none(self) -> None:
+        spec = task_spec.from_review_fix(flat_review_fix(), base_sha=OTHER_SHA)
+        self.assertEqual(spec["base_sha"], OTHER_SHA)
+
+    def test_base_conflict_rejected_without_values(self) -> None:
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            task_spec.from_review_fix(pr_payload(), base_sha=OTHER_SHA)
+        message = str(ctx.exception)
+        self.assertIn("base_sha", message)
+        self.assertNotIn(BASE_SHA, message)
+        self.assertNotIn(OTHER_SHA, message)
+
+    def test_base_required(self) -> None:
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            task_spec.from_review_fix(flat_review_fix())
+        self.assertIn("base_sha is required", str(ctx.exception))
+
+    def test_bad_base_argument_rejected_without_echo(self) -> None:
+        bad = "z" * 40
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            task_spec.from_review_fix(flat_review_fix(), base_sha=bad)
+        self.assertIn("base_sha", str(ctx.exception))
+        self.assertNotIn(bad, str(ctx.exception))
+
+    def test_non_pr_fix_kind_rejected(self) -> None:
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            task_spec.from_review_fix(
+                {"kind": "issue", "repo": REPO, "issue": 4, "base_sha": BASE_SHA}
+            )
+        self.assertIn("pr-fix", str(ctx.exception))
+
+    def test_capped_and_cap_reached_rejected(self) -> None:
+        for payload in (
+            flat_review_fix(capped=True),
+            flat_review_fix(action="cap-reached"),
+            flat_review_fix(emitted=False),
+        ):
+            with self.subTest(payload=payload.get("action")):
+                with self.assertRaises(task_spec.TaskSpecError):
+                    task_spec.from_review_fix(payload, base_sha=BASE_SHA)
+
+    def test_token_scope_overrides(self) -> None:
+        spec = task_spec.from_review_fix(
+            flat_review_fix(),
+            base_sha=BASE_SHA,
+            token_scope={"contents": "read", "pull_requests": "write"},
+        )
+        self.assertEqual(
+            spec["token_scope"],
+            {"contents": "read", "pull_requests": "write", "actions": "read"},
+        )
+
+    def test_token_scope_garbage_rejected_without_echo(self) -> None:
+        for bad in ({"contents": "admin"}, {"actions": "write"}, {"bogus": "x"}):
+            with self.subTest(bad=sorted(bad)):
+                with self.assertRaises(task_spec.TaskSpecError) as ctx:
+                    task_spec.from_review_fix(
+                        flat_review_fix(), base_sha=BASE_SHA, token_scope=bad
+                    )
+                self.assertNotIn("admin", str(ctx.exception))
+
+    def test_secret_form_in_text_rejected_without_echo(self) -> None:
+        token = "ghp_" + "A" * 36
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            task_spec.from_review_fix(
+                flat_review_fix(summary=f"leak {token}"),
+                base_sha=BASE_SHA,
+            )
+        self.assertIn("github-token", str(ctx.exception))
+        self.assertNotIn(token, str(ctx.exception))
+
+    def test_foreign_owner_is_rejected_via_cli_only(self) -> None:
+        # from_review_fix не принимает owner: CLI валидирует входную форму.
+        with self.assertRaises(task_spec.TaskSpecError):
+            task_spec.normalize_task_spec(flat_review_fix(), expected_owner="evil")
+
+
+class FromReviewFixCliTest(unittest.TestCase):
+    def run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = task_spec.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def write_spec(self, directory: Path, payload: object) -> Path:
+        path = directory / "spec.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def test_writes_task_spec_and_validate_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_path = self.write_spec(root, flat_review_fix())
+            rc, stdout, _ = self.run_cli(
+                [
+                    "from-review-fix",
+                    "--spec",
+                    str(spec_path),
+                    "--out-dir",
+                    str(root / "out"),
+                    "--base-sha",
+                    BASE_SHA,
+                    "--expected-owner",
+                    OWNER,
+                    "--contents",
+                    "write",
+                    "--pull-requests",
+                    "read",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            written = json.loads(
+                (root / "out" / "task-spec.json").read_text(encoding="utf-8")
+            )
+            # Те же key=value, что у validate на этой же спеке.
+            validate_out = io.StringIO()
+            with contextlib.redirect_stdout(validate_out):
+                task_spec._print_task_outputs(written)
+            self.assertEqual(stdout, validate_out.getvalue())
+            for key in (
+                "kind=pr-fix",
+                "repo_name=fah-work",
+                "pr=7",
+                f"base_sha={BASE_SHA}",
+                f"head_sha={HEAD_SHA}",
+                "contents=write",
+                "pull_requests=read",
+                "checkout_ref=fix/retry",
+            ):
+                self.assertIn(key, stdout)
+
+    def test_capped_failure_creates_no_task_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_path = self.write_spec(root, flat_review_fix(capped=True))
+            rc, stdout, stderr = self.run_cli(
+                [
+                    "from-review-fix",
+                    "--spec",
+                    str(spec_path),
+                    "--out-dir",
+                    str(root / "out"),
+                    "--base-sha",
+                    BASE_SHA,
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertFalse((root / "out" / "task-spec.json").exists())
+            self.assertIn("task_spec:", stderr)
+
+    def test_foreign_owner_fails_without_task_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_path = self.write_spec(root, flat_review_fix())
+            rc, _, stderr = self.run_cli(
+                [
+                    "from-review-fix",
+                    "--spec",
+                    str(spec_path),
+                    "--out-dir",
+                    str(root / "out"),
+                    "--base-sha",
+                    BASE_SHA,
+                    "--expected-owner",
+                    "evil",
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertFalse((root / "out" / "task-spec.json").exists())
+            self.assertNotIn("evil", stderr)
+
+
+
     def assert_rejected(self, payload: object, *, contains: str = "") -> str:
         with self.assertRaises(task_spec.TaskSpecError) as ctx:
             task_spec.normalize_task_spec(payload, expected_owner=OWNER)
@@ -458,6 +709,9 @@ class PushRefTest(unittest.TestCase):
             "pr_head_ref": "fix/retry",
             "checkout_ref": "fix/retry",
             "default_branch": "main",
+            "pr_state": "open",
+            "pr_head_sha": HEAD_SHA,
+            "expected_head": HEAD_SHA,
         }
         values.update(overrides)
         return task_spec.assert_push_ref(head_ref, **values)
@@ -501,6 +755,35 @@ class PushRefTest(unittest.TestCase):
 
     def test_rejects_missing_pr_head_ref(self) -> None:
         self.assert_push_rejected(pr_head_ref=None)
+
+    def test_rejects_closed_or_merged_pr(self) -> None:
+        for state in ("closed", None, "OPEN"):
+            with self.subTest(state=state):
+                message = self.assert_push_rejected(
+                    "not open", pr_state=state
+                )
+                self.assertNotIn(HEAD_SHA, message)
+
+    def test_rejects_moved_pr_head(self) -> None:
+        message = self.assert_push_rejected(
+            "moved", pr_head_sha=OTHER_SHA
+        )
+        self.assertNotIn(OTHER_SHA, message)
+        self.assertNotIn(HEAD_SHA, message)
+
+    def test_expected_head_is_optional(self) -> None:
+        # Обратная совместимость CLI/старых вызовов: без expected-head
+        # проверка сдвига не выполняется, но PR обязан быть open.
+        self.assertEqual(
+            task_spec.assert_push_ref(
+                "fix/retry",
+                pr_head_ref="fix/retry",
+                checkout_ref="fix/retry",
+                default_branch="main",
+                pr_state="open",
+            ),
+            "fix/retry",
+        )
 
 
 class DeterminismTest(unittest.TestCase):
@@ -651,7 +934,13 @@ class CliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "pr.json").write_text(
-                json.dumps({"head": {"ref": "fix/retry"}}), encoding="utf-8"
+                json.dumps(
+                    {
+                        "state": "open",
+                        "head": {"ref": "fix/retry", "sha": HEAD_SHA},
+                    }
+                ),
+                encoding="utf-8",
             )
             (root / "repo.json").write_text(
                 json.dumps({"default_branch": "main"}), encoding="utf-8"
@@ -665,12 +954,53 @@ class CliTest(unittest.TestCase):
                 "--repo-json",
                 str(root / "repo.json"),
             ]
-            rc, stdout, _ = self.run_cli(common + ["--head-ref", "fix/retry"])
+            rc, stdout, _ = self.run_cli(
+                common
+                + ["--head-ref", "fix/retry", "--expected-head", HEAD_SHA]
+            )
             self.assertEqual(rc, 0)
             self.assertIn("push ref verified", stdout)
             rc, _, stderr = self.run_cli(common + ["--head-ref", "main"])
             self.assertEqual(rc, 2)
             self.assertIn("protected", stderr)
+            rc, _, stderr = self.run_cli(
+                common + ["--head-ref", "fix/retry", "--expected-head", OTHER_SHA]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("moved", stderr)
+            self.assertNotIn(OTHER_SHA, stderr)
+            self.assertNotIn(HEAD_SHA, stderr)
+
+    def test_push_ref_cli_rejects_closed_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pr.json").write_text(
+                json.dumps(
+                    {
+                        "state": "closed",
+                        "head": {"ref": "fix/retry", "sha": HEAD_SHA},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "repo.json").write_text(
+                json.dumps({"default_branch": "main"}), encoding="utf-8"
+            )
+            rc, _, stderr = self.run_cli(
+                [
+                    "push-ref",
+                    "--head-ref",
+                    "fix/retry",
+                    "--checkout-ref",
+                    "fix/retry",
+                    "--pr-json",
+                    str(root / "pr.json"),
+                    "--repo-json",
+                    str(root / "repo.json"),
+                ]
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("not open", stderr)
 
 
 class WorkflowContractTest(unittest.TestCase):
@@ -736,6 +1066,109 @@ class WorkflowContractTest(unittest.TestCase):
         for name, block in secrets.items():
             with self.subTest(secret=name):
                 self.assertFalse(block.get("required", False))
+
+    def test_app_secrets_declared_optional(self) -> None:
+        secrets = self.call.get("secrets") or {}
+        for name in ("APP_ID", "APP_PRIVATE_KEY"):
+            with self.subTest(secret=name):
+                self.assertIn(name, secrets)
+                self.assertFalse(secrets[name].get("required", False))
+
+    def test_token_source_runs_after_validation_and_before_checkout(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        validate = names.index("Validate task spec")
+        source = names.index("Resolve task token source")
+        checkout = next(
+            i for i, n in enumerate(names) if n.startswith("Checkout target")
+        )
+        self.assertLess(validate, source)
+        self.assertLess(source, checkout)
+
+    def test_repo_scope_precedes_app_token(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        scope = steps[names.index("Check task repo scope")]
+        app = steps[names.index("Task token (App)")]
+        self.assertLess(
+            names.index("Check task repo scope"), names.index("Task token (App)")
+        )
+        self.assertEqual(scope.get("if"), "steps.token_source.outputs.source == 'app'")
+        self.assertIn("repo_scope.py", scope["run"])
+        self.assertEqual(app.get("if"), "steps.token_source.outputs.source == 'app'")
+
+    def test_app_token_is_scoped_to_the_validated_spec(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        app = next(s for s in steps if s.get("name") == "Task token (App)")
+        with_block = app["with"]
+        self.assertEqual(with_block["app-id"], "${{ secrets.APP_ID }}")
+        self.assertEqual(with_block["private-key"], "${{ secrets.APP_PRIVATE_KEY }}")
+        self.assertEqual(with_block["owner"], "${{ github.repository_owner }}")
+        self.assertEqual(
+            with_block["repositories"], "${{ steps.validate.outputs.repo_name }}"
+        )
+        self.assertEqual(
+            with_block["permission-contents"],
+            "${{ steps.validate.outputs.contents }}",
+        )
+        self.assertEqual(
+            with_block["permission-pull-requests"],
+            "${{ steps.validate.outputs.pull_requests }}",
+        )
+
+    def test_effective_token_formula_replaces_every_task_token(self) -> None:
+        formula = (
+            "${{ secrets.TASK_TOKEN || steps.app-token.outputs.token || github.token }}"
+        )
+        steps = self.doc["jobs"]["task"]["steps"]
+        by_name = {s.get("name"): s for s in steps}
+        for name in (
+            "Check token scope",
+            "Verify push target ref",
+            "Push new head (PR kinds)",
+        ):
+            with self.subTest(step=name):
+                self.assertEqual((by_name[name].get("env") or {}).get("TASK_TOKEN"), formula)
+        with self.subTest(step="Build prompt from issue (existing path)"):
+            self.assertEqual(
+                (by_name["Build prompt from issue (existing path)"].get("env") or {}).get(
+                    "GH_TOKEN"
+                ),
+                formula,
+            )
+        for name in (
+            "Checkout target at base SHA (issue)",
+            "Checkout target PR head (pr-fix/meta-review)",
+        ):
+            with self.subTest(step=name):
+                self.assertEqual((by_name[name].get("with") or {}).get("token"), formula)
+
+    def test_check_token_scope_rejects_github_source_for_write(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        by_name = {s.get("name"): s for s in steps}
+        step = by_name["Check token scope"]
+        self.assertEqual(
+            step["env"]["TOKEN_SOURCE"],
+            "${{ steps.token_source.outputs.source }}",
+        )
+        self.assertIn('"$TOKEN_SOURCE" = "github"', step["run"])
+
+    def test_chain_never_sees_the_push_token(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        by_name = {s.get("name"): s for s in steps}
+        for name in ("Run agent chain (issue)", "Run agent chain (issue-less)"):
+            with self.subTest(step=name):
+                self.assertNotIn("TASK_TOKEN", by_name[name].get("env") or {})
+                self.assertNotIn("TASK_TOKEN", by_name[name].get("run") or "")
+
+    def test_push_ref_checks_open_pr_and_expected_head(self) -> None:
+        steps = self.doc["jobs"]["task"]["steps"]
+        by_name = {s.get("name"): s for s in steps}
+        verify = by_name["Verify push target ref"]
+        self.assertEqual(
+            verify["env"]["OLD_HEAD"], "${{ steps.validate.outputs.head_sha }}"
+        )
+        self.assertIn('--expected-head "$OLD_HEAD"', verify["run"])
 
     def test_no_input_or_secret_interpolation_in_run_blocks(self) -> None:
         for step in self.doc["jobs"]["task"]["steps"]:

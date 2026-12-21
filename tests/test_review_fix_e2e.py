@@ -445,6 +445,8 @@ class WorkflowFakeGithubE2E(unittest.TestCase):
             gh_env, log = self.install_fake_github(
                 root, pr_payload(head_sha=head_sha, base_sha=base_sha)
             )
+            pr_output = root / "pr.out"
+            pr_output.write_text("", encoding="utf-8")
             result = run_step(
                 "Resolve live PR head (read-only)",
                 root,
@@ -455,10 +457,14 @@ class WorkflowFakeGithubE2E(unittest.TestCase):
                     "HEAD_SHA": head_sha,
                     "HEAD_REF": HEAD_REF,
                     "BASE_SHA": base_sha,
+                    "GITHUB_OUTPUT": str(pr_output),
                 },
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("is open at", result.stdout)
+            # Фактический base живого PR отдан как output (не напечатан).
+            self.assertIn(f"base_sha={base_sha}", pr_output.read_text(encoding="utf-8"))
+            self.assertNotIn(f"base_sha={base_sha}", result.stdout)
             self.assert_read_only_pr_requests(log)
             self.assertNotIn(FAKE_GH_TOKEN, result.stdout + result.stderr)
 
@@ -505,6 +511,207 @@ class WorkflowFakeGithubE2E(unittest.TestCase):
             self.assertIn("PR head SHA differs from spec head_sha", output)
             self.assertIn("stale spec", output)
             self.assert_read_only_pr_requests(log)
+            # До task-runner дело не дошло: канонический task-spec не собран.
+            self.assertFalse((root / "out" / "task-spec.json").exists())
+
+    def run_validate_sequence(
+        self,
+        root: Path,
+        spec: dict,
+        *,
+        base_sha: str = "",
+        live_pr: dict | None = None,
+    ) -> tuple[subprocess.CompletedProcess, Path]:
+        """Materialize -> Validate -> live PR -> exact head -> task-spec.
+
+        ``live_pr`` -- ответ фейкового GitHub для шага Resolve live PR head;
+        без него шаг пропускается (BASE_SHA обязателен).
+        """
+        result = run_step(
+            "Materialize inline spec",
+            root,
+            {"SPEC_JSON": json.dumps(spec), "SPEC_OBJECT": "null"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = run_step(
+            "Validate review-fix spec",
+            root,
+            {
+                "EXPECTED_OWNER": "free-autonomy-harness",
+                "BASE_SHA": base_sha,
+            },
+        )
+        task_output = root / "task.out"
+        task_output.write_text("", encoding="utf-8")
+        if result.returncode != 0:
+            return result, task_output
+        live_base = ""
+        if live_pr is not None:
+            gh_env, _ = self.install_fake_github(root, live_pr)
+            pr_output = root / "pr.out"
+            pr_output.write_text("", encoding="utf-8")
+            result = run_step(
+                "Resolve live PR head (read-only)",
+                root,
+                {
+                    **gh_env,
+                    "REPO": REPO,
+                    "PR": str(PR),
+                    "HEAD_SHA": spec["head_sha"],
+                    "HEAD_REF": HEAD_REF,
+                    "BASE_SHA": base_sha,
+                    "GITHUB_OUTPUT": str(pr_output),
+                },
+            )
+            if result.returncode != 0:
+                return result, task_output
+            for line in pr_output.read_text(encoding="utf-8").splitlines():
+                if line.startswith("base_sha="):
+                    live_base = line.split("=", 1)[1]
+            result = run_step(
+                "Verify checked-out head",
+                root,
+                {"EXPECTED": spec["head_sha"]},
+            )
+            if result.returncode != 0:
+                return result, task_output
+        result = run_step(
+            "Build canonical task spec",
+            root,
+            {
+                "BASE_SHA": base_sha,
+                "LIVE_BASE_SHA": live_base,
+                "HEAD_SHA": spec["head_sha"],
+                "OWNER": "free-autonomy-harness",
+                "GITHUB_OUTPUT": str(task_output),
+                **ENV_SECRETS,
+            },
+        )
+        return result, task_output
+
+    def test_run_mode_builds_canonical_task_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            _, base_sha, head_sha = make_target_repo(root)
+            spec = merger_spec(head_sha=head_sha)
+            result, task_output = self.run_validate_sequence(
+                root,
+                spec,
+                live_pr=pr_payload(head_sha=head_sha, base_sha=base_sha),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            spec = json.loads(
+                (root / "out" / "task-spec.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(spec["kind"], "pr-fix")
+            self.assertEqual(spec["repo"], REPO)
+            self.assertEqual(spec["pr"], PR)
+            self.assertEqual(spec["head_sha"], head_sha)
+            self.assertEqual(spec["head_ref"], HEAD_REF)
+            self.assertEqual(spec["base_sha"], base_sha)
+            self.assertEqual(
+                spec["token_scope"],
+                {"contents": "write", "pull_requests": "read", "actions": "read"},
+            )
+            self.assertEqual(
+                spec["constraints"], {"no_repeat_sha": True, "max_attempts": 1}
+            )
+
+            # GITHUB_OUTPUT: heredoc json<<DELIM с тем же JSON.
+            lines = task_output.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(lines[0].startswith("json<<TASK_SPEC_"))
+            delimiter = lines[0][len("json<<"):]
+            self.assertEqual(lines[-1], delimiter)
+            self.assertEqual(json.loads("\n".join(lines[1:-1])), spec)
+            # Секреты окружения в task-spec не попадают.
+            for name, value in ENV_SECRETS.items():
+                self.assertNotIn(value, json.dumps(spec), f"{name} leaked")
+                self.assertNotIn(value, task_output.read_text(encoding="utf-8"))
+
+    def test_capped_reject_never_builds_task_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            result, _ = self.run_validate_sequence(
+                root, merger_spec(capped=True, action="cap-reached")
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cap is reached", result.stderr)
+            self.assertFalse((root / "out" / "task-spec.json").exists())
+
+    def test_secret_in_summary_fails_without_echo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            sentinel = ENV_SECRETS["GH_TOKEN"]
+            result, _ = self.run_validate_sequence(
+                root, merger_spec(summary=f"Verdict: reject {sentinel}")
+            )
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertIn("github-token", output)
+            self.assertNotIn(sentinel, output)
+            self.assertFalse((root / "out" / "task-spec.json").exists())
+
+
+class ReviewFixWiringTest(unittest.TestCase):
+    """W2: run-режим делегирует в task-runner, push остаётся один."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = WORKFLOW.read_text(encoding="utf-8")
+        cls.doc = yaml.safe_load(cls.text)
+
+    def test_agent_run_calls_task_runner(self) -> None:
+        job = self.doc["jobs"]["agent-run"]
+        self.assertEqual(job["uses"], "./.github/workflows/task-runner.yml")
+        self.assertIn("review-fix", job["needs"])
+        self.assertIn("mode == 'run'", job["if"])
+        self.assertNotIn("always()", job["if"])
+        self.assertEqual(
+            job["with"]["task_spec_json"],
+            "${{ needs['review-fix'].outputs.task_spec_json }}",
+        )
+        self.assertEqual(
+            set(job["secrets"]),
+            {"APP_ID", "APP_PRIVATE_KEY", "NVIDIA_API_KEY", "SUBQ_API_KEY"},
+        )
+        self.assertEqual(
+            job["permissions"], {"contents": "read", "actions": "read"}
+        )
+
+    def test_agent_run_never_passes_token_or_raw_secrets(self) -> None:
+        job = self.doc["jobs"]["agent-run"]
+        self.assertNotIn("TASK_TOKEN", job.get("secrets") or {})
+        for name, value in (job.get("with") or {}).items():
+            with self.subTest(input=name):
+                self.assertNotIn("${{ secrets.", str(value))
+
+    def test_review_fix_job_has_no_push(self) -> None:
+        self.assertNotIn("git push", self.text)
+        job = self.doc["jobs"]["review-fix"]
+        for step in job["steps"]:
+            self.assertNotIn("git push", step.get("run") or "")
+
+    def test_blocker_step_removed_and_run_mode_is_wired(self) -> None:
+        names = [s.get("name") for s in self.doc["jobs"]["review-fix"]["steps"]]
+        self.assertNotIn("Issue-less agent run is blocked", names)
+        task_spec = next(
+            s for s in self.doc["jobs"]["review-fix"]["steps"]
+            if s.get("name") == "Build canonical task spec"
+        )
+        self.assertEqual(task_spec["if"], "steps.mode.outputs.mode == 'run'")
+        # Шаг идёт после exact-head проверки: сначала checkout сверен.
+        self.assertLess(names.index("Verify checked-out head"), names.index("Build canonical task spec"))
+
+    def test_job_outputs_feed_agent_run(self) -> None:
+        outputs = self.doc["jobs"]["review-fix"]["outputs"]
+        self.assertEqual(
+            outputs["task_spec_json"], "${{ steps.task-spec.outputs.json }}"
+        )
+        self.assertEqual(outputs["base_sha"], "${{ steps.pr.outputs.base_sha }}")
 
 
 if __name__ == "__main__":
