@@ -227,6 +227,36 @@ class ConfigTest(unittest.TestCase):
                 with self.assertRaises(harness2.Harness2Error):
                     harness2.read_config(value)
 
+    def test_read_config_rejects_huge_integer_fail_closed(self) -> None:
+        # json.loads raises a plain ValueError (not JSONDecodeError) for an
+        # integer literal above sys.get_int_max_str_digits(); the config
+        # reader must still fail closed with Harness2Error, not a traceback.
+        huge = '{"schema": ' + "1" * 5000 + "}"
+        with self.assertRaises(harness2.Harness2Error):
+            harness2.read_config(huge)
+
+    def test_read_config_rejects_non_utf8_file(self) -> None:
+        # A config file that is not valid UTF-8 must fail closed as
+        # Harness2Error, not leak UnicodeDecodeError from read_text().
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "harness2.json"
+            path.write_bytes(b"\xff\xfe")
+            for value in (path, str(path)):
+                with self.subTest(value=value):
+                    with self.assertRaises(harness2.Harness2Error) as raised:
+                        harness2.read_config(value)
+                    self.assertIn("not valid UTF-8", str(raised.exception))
+            # Valid multibyte UTF-8 still reads fine.
+            document = config_document()
+            document["comment"] = "конфиг ✓"
+            path.write_text(
+                json.dumps(document, ensure_ascii=False), encoding="utf-8"
+            )
+            self.assertEqual(harness2.read_config(path).assembler.route, "route-asm")
+            self.assertEqual(
+                harness2.read_config(str(path)).assembler.route, "route-asm"
+            )
+
     def test_resolve_models(self) -> None:
         config = harness2.resolve_models(
             harness2.parse_config(config_document()), chain()

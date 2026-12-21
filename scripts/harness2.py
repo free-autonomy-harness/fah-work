@@ -173,6 +173,18 @@ def parse_config(document: Any) -> Harness2Config:
     return Harness2Config(candidates=tuple(specs), assembler=assembler)
 
 
+def _read_config_text(path: Path) -> str:
+    """Read a config file as UTF-8; every read failure is a Harness2Error."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise Harness2Error(
+            f"cannot read harness2 config {path}: config is not valid UTF-8 ({exc})"
+        ) from exc
+    except OSError as exc:
+        raise Harness2Error(f"cannot read harness2 config {path}: {exc}") from exc
+
+
 def read_config(value: str | Path) -> Harness2Config:
     """Read a config from a path, or parse inline JSON.
 
@@ -181,10 +193,7 @@ def read_config(value: str | Path) -> Harness2Config:
     validation.
     """
     if isinstance(value, Path):
-        try:
-            text = value.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise Harness2Error(f"cannot read harness2 config {value}: {exc}") from exc
+        text = _read_config_text(value)
     else:
         raw = str(value).strip()
         if not raw:
@@ -197,13 +206,13 @@ def read_config(value: str | Path) -> Harness2Config:
                 raise Harness2Error(
                     f"harness2 config is neither inline JSON nor an existing file: {raw!r}"
                 )
-            try:
-                text = path.read_text(encoding="utf-8")
-            except OSError as exc:
-                raise Harness2Error(f"cannot read harness2 config {path}: {exc}") from exc
+            text = _read_config_text(path)
     try:
         document = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
+        # JSONDecodeError is a ValueError, but not the only one json.loads can
+        # raise: an integer literal above sys.get_int_max_str_digits() raises a
+        # plain ValueError. Both mean the config is invalid -> fail closed.
         raise Harness2Error(f"invalid harness2 config JSON: {exc}") from exc
     return parse_config(document)
 
