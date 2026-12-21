@@ -28,20 +28,38 @@ def resolve_endpoint() -> tuple[str, list[str]]:
     return f"{base}/chat/completions", ["FREELLMAPI_KEY", "NVIDIA_API_KEY"]
 
 
+def _check_token(token: str) -> None:
+    """Ключ уходит в HTTP-заголовок: непечатаемые или не-latin-1 символы
+    заставляют urllib цитировать значение заголовка вместе с ключом."""
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise RuntimeError("API key contains control characters")
+    try:
+        token.encode("latin-1")
+    except UnicodeEncodeError:
+        raise RuntimeError("API key contains characters not allowed in an HTTP header") from None
+
+
+def _error_text(exc: Exception, token: str) -> str:
+    """Текст ошибки без ключа: сообщения urllib могут цитировать заголовок."""
+    text = f"{type(exc).__name__}: {exc}"
+    return text.replace(token, "***") if token else text
+
+
 def main() -> int:
     label = "NVIDIA API"
+    token = ""
     try:
         payload = json.loads(sys.stdin.read())
         api_url, key_envs = resolve_endpoint()
         if os.environ.get("HERMES_BASE_URL", "").strip():
             label = "OpenAI-compatible API"
-        token = ""
         for env_name in key_envs:
             token = os.environ.get(env_name, "").strip()
             if token:
                 break
         if not token:
             raise RuntimeError(f"missing API key: expected one of {', '.join(key_envs)}")
+        _check_token(token)
         timeout = int(os.environ.get("NVIDIA_SUBAGENT_HTTP_TIMEOUT", "110"))
         req = urllib.request.Request(
             api_url,
@@ -70,10 +88,12 @@ def main() -> int:
         return 0
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:1000]
+        if token:
+            body = body.replace(token, "***")
         print(json.dumps({"ok": False, "error": f"{label} {exc.code}: {body}"}))
         return 1
     except Exception as exc:  # noqa: BLE001
-        print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+        print(json.dumps({"ok": False, "error": _error_text(exc, token)}))
         return 1
 
 
