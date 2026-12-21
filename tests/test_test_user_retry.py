@@ -134,11 +134,12 @@ class _ReviewChainTestBase(unittest.TestCase):
         cost=None,
         is_valid=None,
         preflight: bool = False,
+        api_key: str = "key",
     ):
         transport = FakeTransport(self.clock, outcomes, cost)
         with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
             result = tu.review_with_fallback(
-                "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                api_key, prompt="p", issue_text="i", screenshots=[], html=b"",
                 models=list(models), is_valid=is_valid,
                 budget_seconds=budget, preflight=preflight,
             )
@@ -152,12 +153,13 @@ class _ReviewChainTestBase(unittest.TestCase):
         budget: float | None = None,
         cost=None,
         is_valid=None,
+        api_key: str = "key",
     ):
         transport = FakeTransport(self.clock, outcomes, cost)
         with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
             with self.assertRaises(RuntimeError) as ctx:
                 tu.review_with_fallback(
-                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    api_key, prompt="p", issue_text="i", screenshots=[], html=b"",
                     models=list(models), is_valid=is_valid, budget_seconds=budget,
                 )
         return transport, ctx.exception
@@ -617,6 +619,78 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
                 self.assertEqual(
                     failures_line, "consecutive failures: b: HTTP 503 ×2",
                 )
+
+
+class ReviewErrorDetailRedactionTest(_ReviewChainTestBase):
+    """detail ЛЮБОЙ ошибки, не только HTTPError, не содержит секретов.
+
+    Раньше redact() применялся только к телу HTTPError: reason у URLError и
+    текст произвольного исключения уходили в лог и в итоговую ошибку как есть.
+    """
+
+    def _run_and_capture(self, outcomes, **kwargs):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            _, exc = self.run_chain_failing(outcomes, **kwargs)
+        return exc, stderr.getvalue()
+
+    def test_url_error_reason_redacts_env_secret(self) -> None:
+        secret = "sk-live-urlerror-secret-0123456789"
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}):
+            exc, log = self._run_and_capture(
+                [urllib.error.URLError(f"proxy auth failed: {secret}")],
+            )
+        self.assertIn("network:", str(exc))
+        self.assertNotIn(secret, str(exc))
+        self.assertNotIn(secret, log)
+
+    def test_generic_exception_redacts_api_key_argument(self) -> None:
+        # Ключ мог прийти из secret slot, а не из env: он передаётся в redact
+        # явно (extra_secrets), поэтому маскируется без env.
+        secret = "sk-live-generic-secret-0123456789"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            exc, log = self._run_and_capture(
+                [ValueError(f"bad value {secret}")], api_key=secret,
+            )
+        self.assertIn("ValueError", str(exc))
+        self.assertNotIn(secret, str(exc))
+        self.assertNotIn(secret, log)
+
+    def test_memory_error_and_multiline_secret_not_leaked(self) -> None:
+        secret = "line-one\nMULTILINE-SECRET-42\nline-three"
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}):
+            exc, log = self._run_and_capture([MemoryError(f"oom {secret}")])
+        self.assertIn("MemoryError", str(exc))
+        self.assertNotIn("MULTILINE-SECRET-42", str(exc))
+        self.assertNotIn("MULTILINE-SECRET-42", log)
+
+
+class PreflightFailOpenTest(_ReviewChainTestBase):
+    """preflight /v1/models никогда не роняет review: любой сбой -> fail-open."""
+
+    def test_malformed_models_payload_fails_open(self) -> None:
+        for payload in (b"[]", b'"str"', b"null", b"123", b'{"data": 5}', b'{"data": "abc"}'):
+            with self.subTest(payload=payload), mock.patch.object(
+                tu.urllib.request, "urlopen", return_value=_FakeResponse(payload=payload),
+            ):
+                self.assertIsNone(tu.preflight_models("key"))
+
+    def test_hostile_read_errors_fail_open(self) -> None:
+        for exc in (MemoryError("oom"), RecursionError("deep"), ValueError("closed")):
+            stderr = io.StringIO()
+            with self.subTest(exc=type(exc).__name__), mock.patch.object(
+                tu.urllib.request, "urlopen", return_value=_FakeResponse(exc=exc),
+            ), mock.patch.object(sys, "stderr", stderr):
+                self.assertIsNone(tu.preflight_models("key"))
+            self.assertIn("continuing (fail-open)", stderr.getvalue())
+
+    def test_chain_continues_after_malformed_models_payload(self) -> None:
+        with mock.patch.object(
+            tu.urllib.request, "urlopen", return_value=_FakeResponse(payload=b'{"data": 5}'),
+        ):
+            transport, (content, used, errors) = self.run_chain(["ok"], preflight=True)
+        self.assertEqual((content, used), ("ok", "m"))
+        self.assertEqual(len(transport.calls), 1)
 
 
 if __name__ == "__main__":
