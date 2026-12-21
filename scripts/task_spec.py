@@ -50,10 +50,13 @@ CLI::
 
   task_spec.py validate --spec spec.json --out-dir out \\
       [--expected-owner free-autonomy-harness]
+  task_spec.py from-review-fix --spec review-fix-spec.json --out-dir out \\
+      [--base-sha SHA] [--expected-owner OWNER] \\
+      [--contents read|write] [--pull-requests read|write]
   task_spec.py context --spec out/task-spec.json --out-dir out
   task_spec.py new-head --old SHA --new SHA
   task_spec.py push-ref --head-ref BR --checkout-ref BR \\
-      --pr-json pr.json --repo-json repo.json
+      --pr-json pr.json --repo-json repo.json [--expected-head SHA]
   task_spec.py artifact-locator --locator '{"run_id": 1, "name": "x"}'
 """
 from __future__ import annotations
@@ -152,6 +155,15 @@ WRITE_ALLOWED = {
     "issue": frozenset(),
     "pr-fix": frozenset({("contents", "write"), ("pull_requests", "write")}),
     "meta-review": frozenset({("pull_requests", "write")}),
+}
+
+# Review-fix прогон правит ветку PR (push нового head) и читает PR/actions:
+# минимальный scope для контура. CLI (--contents/--pull-requests) может его
+# сузить; потолок по kind по-прежнему проверяет _normalize_token_scope.
+DEFAULT_REVIEW_FIX_TOKEN_SCOPE = {
+    "contents": "write",
+    "pull_requests": "read",
+    "actions": "read",
 }
 
 NO_REPEAT_RULE = (
@@ -646,6 +658,98 @@ def normalize_task_spec(
     }
 
 
+def from_review_fix(
+    payload: object,
+    *,
+    base_sha: str | None = None,
+    token_scope: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Нормализовать review-fix payload/спеку в канонический pr-fix task-spec.
+
+    Merger/core шлют masked review-fix спеку без ``base_sha`` (merger) или с
+    ним (core). ``base_sha`` аргумента и спеки обязаны совпадать, если заданы
+    оба; молча выбирать одну из двух величин нельзя. Одна попытка на
+    dispatch (``max_attempts: 1``): cap и ретраи считает core/merger, work не
+    ретраит.
+    """
+    spec = normalize_task_spec(payload)
+    _require(
+        spec["kind"] == "pr-fix",
+        f"review-fix envelope must be kind=pr-fix (got {spec['kind']})",
+    )
+    argument_base = _sha(base_sha, "base_sha") if base_sha is not None else None
+    spec_base = spec["base_sha"]
+    if argument_base is not None and spec_base is not None:
+        _require(
+            argument_base == spec_base,
+            "base_sha from the argument does not match the spec base_sha",
+        )
+    resolved_base = argument_base if argument_base is not None else spec_base
+    _require(
+        resolved_base is not None,
+        "base_sha is required for the run: pass --base-sha or include it in the spec",
+    )
+
+    scope = dict(DEFAULT_REVIEW_FIX_TOKEN_SCOPE)
+    if token_scope is not None:
+        _require(
+            isinstance(token_scope, dict),
+            f"token_scope must be a JSON object (got {_describe(token_scope)})",
+        )
+        scope.update(token_scope)
+
+    result = {
+        "kind": "pr-fix",
+        "repo": spec["repo"],
+        "issue": spec["issue"],
+        "pr": spec["pr"],
+        "base_sha": resolved_base,
+        "head_sha": spec["head_sha"],
+        "head_ref": spec["head_ref"],
+        "spec": spec["spec"],
+        "constraints": {"no_repeat_sha": True, "max_attempts": 1},
+        "token_scope": _normalize_token_scope(scope, "pr-fix"),
+    }
+    # Self-check: результат обязан пройти ту же нормализацию, что и вход.
+    return normalize_task_spec(result)
+
+
+def task_outputs(spec: dict[str, Any]) -> dict[str, Any]:
+    """key=value outputs для validate/from-review-fix -- одна форма для обоих."""
+    if spec["kind"] == "issue":
+        checkout_ref = spec["base_sha"]
+    else:
+        checkout_ref = spec["head_ref"] or f"refs/pull/{spec['pr']}/head"
+    return {
+        "kind": spec["kind"],
+        "repo": spec["repo"],
+        "repo_name": spec["repo"].split("/", 1)[1],
+        "issue": spec["issue"] if spec["issue"] is not None else "",
+        "pr": spec["pr"] if spec["pr"] is not None else "",
+        "base_sha": spec["base_sha"] or "",
+        "head_sha": spec["head_sha"] or "",
+        "head_ref": spec["head_ref"] or "",
+        "has_spec": "true" if spec["spec"] is not None else "false",
+        "contents": spec["token_scope"]["contents"],
+        "pull_requests": spec["token_scope"]["pull_requests"],
+        "actions": spec["token_scope"]["actions"],
+        "checkout_ref": checkout_ref,
+        "checkout_sha": spec["head_sha"] or spec["base_sha"] or "",
+    }
+
+
+def _write_task_spec(out_dir: Path, spec: dict[str, Any]) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "task-spec.json").write_text(
+        json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
+def _print_task_outputs(spec: dict[str, Any]) -> None:
+    for key, value in task_outputs(spec).items():
+        print(f"{key}={value}")
+
+
 def assert_new_head(old: object, new: object) -> str:
     """Новый head обязан отличаться от исходного; возвращает новый SHA."""
     old_sha = _sha(old, "old head")
@@ -663,6 +767,9 @@ def assert_push_ref(
     pr_head_ref: object,
     checkout_ref: object,
     default_branch: object,
+    pr_state: object = None,
+    pr_head_sha: object = None,
+    expected_head: object = None,
 ) -> str:
     """Push разрешён только в живую head-ветку PR, не в protected/default.
 
@@ -670,11 +777,25 @@ def assert_push_ref(
     ``GET /pulls/<pr>``, ``checkout_ref`` -- ветка текущего checkout'а target,
     ``default_branch`` -- ``default_branch`` репозитория. Любое расхождение
     или защищённое имя -- отказ: спека не может переопределить allowlist.
+
+    ``pr_state`` -- ``state`` живого PR: push в closed/merged PR запрещён.
+    ``pr_head_sha``/``expected_head`` -- ``head.sha`` PR и исходный head из
+    task-spec: если ветка уехала после checkout'а, push запрещён. Значения
+    SHA в ошибку не попадают.
     """
     head = _ref(head_ref, "head_ref")
     pr_head = _ref(pr_head_ref, "PR head ref")
     default = _ref(default_branch, "repository default branch")
     checkout = str(checkout_ref or "").strip()
+    _require(
+        pr_state == "open",
+        "PR is not open: refusing to push to a closed or merged PR",
+    )
+    if expected_head is not None:
+        _require(
+            pr_head_sha == expected_head,
+            "PR head moved since the task spec: refusing to push",
+        )
     # refs/heads/<name> -- та же ветка; protected-сравнение по короткому имени.
     short = head[len("refs/heads/"):] if head.startswith("refs/heads/") else head
     _require(
@@ -832,33 +953,30 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     spec = normalize_task_spec(
         load_spec_file(args.spec), expected_owner=args.expected_owner or None
     )
-    out_dir: Path = args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "task-spec.json").write_text(
-        json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    _write_task_spec(args.out_dir, spec)
+    _print_task_outputs(spec)
+    return 0
+
+
+def _cmd_from_review_fix(args: argparse.Namespace) -> int:
+    payload = load_spec_file(args.spec)
+    owner = args.expected_owner or None
+    if owner:
+        # Owner проверяется на входной форме: from_review_fix не меняет
+        # подпись ради опционального CLI-фильтра.
+        normalize_task_spec(payload, expected_owner=owner)
+    scope: dict[str, str] = {}
+    if args.contents is not None:
+        scope["contents"] = args.contents
+    if args.pull_requests is not None:
+        scope["pull_requests"] = args.pull_requests
+    spec = from_review_fix(
+        payload,
+        base_sha=args.base_sha or None,
+        token_scope=scope or None,
     )
-    if spec["kind"] == "issue":
-        checkout_ref = spec["base_sha"]
-    else:
-        checkout_ref = spec["head_ref"] or f"refs/pull/{spec['pr']}/head"
-    outputs = {
-        "kind": spec["kind"],
-        "repo": spec["repo"],
-        "repo_name": spec["repo"].split("/", 1)[1],
-        "issue": spec["issue"] if spec["issue"] is not None else "",
-        "pr": spec["pr"] if spec["pr"] is not None else "",
-        "base_sha": spec["base_sha"] or "",
-        "head_sha": spec["head_sha"] or "",
-        "head_ref": spec["head_ref"] or "",
-        "has_spec": "true" if spec["spec"] is not None else "false",
-        "contents": spec["token_scope"]["contents"],
-        "pull_requests": spec["token_scope"]["pull_requests"],
-        "actions": spec["token_scope"]["actions"],
-        "checkout_ref": checkout_ref,
-        "checkout_sha": spec["head_sha"] or spec["base_sha"] or "",
-    }
-    for key, value in outputs.items():
-        print(f"{key}={value}")
+    _write_task_spec(args.out_dir, spec)
+    _print_task_outputs(spec)
     return 0
 
 
@@ -899,11 +1017,15 @@ def _cmd_push_ref(args: argparse.Namespace) -> int:
     repo = _load_json_object(args.repo_json, "repository payload")
     head = pr.get("head")
     pr_head_ref = head.get("ref") if isinstance(head, dict) else None
+    pr_head_sha = head.get("sha") if isinstance(head, dict) else None
     ref = assert_push_ref(
         args.head_ref,
         pr_head_ref=pr_head_ref,
         checkout_ref=args.checkout_ref,
         default_branch=repo.get("default_branch"),
+        pr_state=pr.get("state"),
+        pr_head_sha=pr_head_sha,
+        expected_head=args.expected_head or None,
     )
     print(f"push ref verified: {_safe_ref(ref)}")
     return 0
@@ -926,6 +1048,18 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--expected-owner", default="")
     validate.set_defaults(func=_cmd_validate)
 
+    from_review = sub.add_parser(
+        "from-review-fix",
+        help="review-fix payload -> канонический pr-fix task-spec для task-runner",
+    )
+    from_review.add_argument("--spec", required=True, type=Path)
+    from_review.add_argument("--out-dir", required=True, type=Path)
+    from_review.add_argument("--base-sha", default="")
+    from_review.add_argument("--expected-owner", default="")
+    from_review.add_argument("--contents", default=None)
+    from_review.add_argument("--pull-requests", default=None)
+    from_review.set_defaults(func=_cmd_from_review_fix)
+
     context = sub.add_parser("context", help="собрать prompt из task-spec")
     context.add_argument("--spec", required=True, type=Path)
     context.add_argument("--out-dir", required=True, type=Path)
@@ -943,6 +1077,7 @@ def main(argv: list[str] | None = None) -> int:
     push_ref.add_argument("--checkout-ref", required=True)
     push_ref.add_argument("--pr-json", required=True, type=Path)
     push_ref.add_argument("--repo-json", required=True, type=Path)
+    push_ref.add_argument("--expected-head", default="")
     push_ref.set_defaults(func=_cmd_push_ref)
 
     artifact = sub.add_parser("artifact-locator", help="разобрать spec_artifact")

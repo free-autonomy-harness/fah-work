@@ -12,11 +12,9 @@ run-name: review-fix ${{ inputs.base_sha || github.event.client_payload.base_sha
 #     живой PR и exact head, чекаутить ветку PR по head_ref через App-токен
 #     (read-only contents+pull_requests), собрать task-контекст и загрузить
 #     артефакт; агент не запускается, и это честно сказано в summary.
-#   run (default для repository_dispatch review-fix) -- то же плюс попытка
-#     агентского прогона; этот workflow остаётся validate-only (нет модельных
-#     ключей и push-шага): issue-less цепочка живёт в agent.yml (input
-#     task_spec) и task-runner.yml, поэтому run-режим честно падает с
-#     указанием на рабочий вход, а не имитирует успех.
+#   run (default для repository_dispatch review-fix) -- то же плюс сборка
+#     канонического task-spec и делегирование прогона в task-runner.yml
+#     (job agent-run): единственный push нового head живёт там.
 on:
   workflow_dispatch:
     inputs:
@@ -72,6 +70,15 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      repo: ${{ steps.validate.outputs.repo }}
+      repo_name: ${{ steps.validate.outputs.repo_name }}
+      pr: ${{ steps.validate.outputs.pr }}
+      head_sha: ${{ steps.validate.outputs.head_sha }}
+      head_ref: ${{ steps.validate.outputs.head_ref }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      task_spec_json: ${{ steps.task-spec.outputs.json }}
     env:
       SPEC_JSON: ${{ inputs.spec_json || github.event.client_payload.spec_json || '' }}
       # Весь client_payload: core шлёт {repo, pr, head_sha, head_ref, base_sha,
@@ -351,6 +358,12 @@ jobs:
               print(f"::error::review-fix PR check: {problem}")
           if problems:
               sys.exit(1)
+          # Фактический base живого PR -- fallback для task-spec, когда ни
+          # payload, ни input не несут base_sha. Значение не печатается.
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              with open(output, "a", encoding="utf-8") as handle:
+                  handle.write(f"base_sha={base.get('sha') or ''}\n")
           print(f"PR {repo}#{pr} is open at {head_sha} ({head_ref})")
           PY
 
@@ -375,23 +388,42 @@ jobs:
           fi
           echo "checked out $actual"
 
-      # Issue-less цепочка теперь есть: agent.yml принимает task_spec и
-      # прогоняет run_agent.sh -> run_chain.py --task-spec (или
-      # review_fix_run.py для review-fix-task). Этот workflow остаётся
-      # validate-only: у него нет модельных ключей и шага push нового head,
-      # поэтому run-режим не имитирует успех, а указывает на рабочий вход.
-      - name: Issue-less agent run is blocked
+      # run-режим: из валидированной review-fix спеки собирается канонический
+      # pr-fix task-spec для task-runner.yml (job agent-run ниже). base_sha:
+      # payload/input, иначе фактический base живого PR; конфликт величин не
+      # разрешается молча. Значения не печатаются.
+      - name: Build canonical task spec
+        id: task-spec
         if: steps.mode.outputs.mode == 'run'
         env:
+          BASE_SHA: ${{ inputs.base_sha || github.event.client_payload.base_sha || '' }}
+          LIVE_BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
-          REPO: ${{ steps.validate.outputs.repo }}
-          PR: ${{ steps.validate.outputs.pr }}
-          HEAD_REF: ${{ steps.validate.outputs.head_ref }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          echo "::error::review-fix run mode is not wired in this workflow (validate-only): no model keys and no push step here"
-          echo "::error::the issue-less agent chain is available via agent.yml input task_spec (or task-runner.yml) for ${HEAD_SHA} (${REPO}#${PR}, ${HEAD_REF}); no agent was run here and no new head was produced"
-          exit 1
+          base="${BASE_SHA:-}"
+          if [ -z "$base" ]; then base="$LIVE_BASE_SHA"; fi
+          if [ -z "$base" ]; then
+            echo "::error::review-fix run has no base_sha (payload/input empty and live PR base unavailable)" >&2
+            exit 1
+          fi
+          if [ "$base" = "$HEAD_SHA" ]; then
+            echo "::notice::base_sha equals head_sha (merger-form fallback); keeping it end-to-end"
+          fi
+          python3 work/scripts/task_spec.py from-review-fix \
+            --spec out/review-fix-spec.json \
+            --out-dir out \
+            --base-sha "$base" \
+            --expected-owner "$OWNER" \
+            --contents write \
+            --pull-requests read
+          delim="TASK_SPEC_$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+          {
+            echo "json<<${delim}"
+            cat out/task-spec.json
+            echo "${delim}"
+          } >> "$GITHUB_OUTPUT"
 
       # validate-режим -- реальная работа: спека проверена, PR и exact head
       # сверены, ветка PR чекаутнута, task-контекст собран в out/.
@@ -419,8 +451,8 @@ jobs:
 
       - name: Upload review-fix context
         # Только валидированный контекст: при падении валидации сырой
-        # out/spec.input.json не заливается. always() -- потому что шаг
-        # блокера выше намеренно падает, а контекст нужен.
+        # out/spec.input.json не заливается. always() -- контекст нужен и
+        # когда поздний шаг (live head, task-spec) упал.
         if: always() && steps.validate.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -455,5 +487,23 @@ jobs:
           if mode == "validate":
               print("- spec validated; agent run not started (mode=validate)")
           else:
-              print("- agent run: not wired here (validate-only); use agent.yml task_spec")
+              print("- run delegated to task-runner (agent-run job)")
           PY
+
+  # run-режим: единственный push нового head живёт в task-runner.yml.
+  # Без always(): провал validate/live-head/checkout не доводит до
+  # write-токена и push. TASK_TOKEN не передаётся -- его собирает шаблон.
+  agent-run:
+    needs: review-fix
+    if: ${{ needs['review-fix'].outputs.mode == 'run' }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/task-runner.yml
+    with:
+      task_spec_json: ${{ needs['review-fix'].outputs.task_spec_json }}
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
