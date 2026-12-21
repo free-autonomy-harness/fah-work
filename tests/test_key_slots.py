@@ -465,7 +465,13 @@ class ConfigAliasQueueValidationTest(unittest.TestCase):
 
 
 class SelectQueueCliTest(unittest.TestCase):
-    """CLI: в $GITHUB_OUTPUT только name=..., значения никогда не печатаются."""
+    """CLI: в $GITHUB_OUTPUT только name=..., значения никогда не печатаются.
+
+    Значения секретов здесь — длинные уникальные маркеры, а не короткие
+    ``v2``/``v4``/``v6``: путь конфига печатается в stderr (``alias from
+    <path>``), и короткая подстрока может случайно встретиться в TMPDIR
+    (флейк при ``TMPDIR=/tmp/v4tmp``).
+    """
 
     def _run(self, *argv: str, secrets: dict[str, str] | None = None,
              github_output: Path | None = None) -> tuple[int, str, str]:
@@ -489,15 +495,15 @@ class SelectQueueCliTest(unittest.TestCase):
             code, out, err = self._run(
                 "--queue", "service", "--discriminator", "1",
                 "--config", str(Path(tmp) / "absent-fah.config.yml"),
-                secrets={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                secrets={"NVIDIA_API_KEY_2": "secret-two", "NVIDIA_API_KEY_4": "secret-four"},
                 github_output=output,
             )
             self.assertEqual(code, 0)
             self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
             self.assertEqual(out, "")
             self.assertIn("NVIDIA_API_KEY_4", err)
-            self.assertNotIn("v2", err)
-            self.assertNotIn("v4", err)
+            self.assertNotIn("secret-two", err)
+            self.assertNotIn("secret-four", err)
 
     def test_config_alias_priority_through_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -510,13 +516,13 @@ class SelectQueueCliTest(unittest.TestCase):
             # Динамика по disc 0 выбрала бы _2; alias из конфига приоритетен.
             code, _, err = self._run(
                 "--queue", "service", "--discriminator", "0", "--config", str(config),
-                secrets={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                secrets={"NVIDIA_API_KEY_2": "secret-two", "NVIDIA_API_KEY_4": "secret-four"},
                 github_output=output,
             )
             self.assertEqual(code, 0)
             self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
-            self.assertNotIn("v2", err)
-            self.assertNotIn("v4", err)
+            self.assertNotIn("secret-two", err)
+            self.assertNotIn("secret-four", err)
 
     def test_empty_queue_fails_closed_with_reason_and_no_values(self) -> None:
         code, _, err = self._run(
@@ -558,14 +564,14 @@ class SelectQueueCliTest(unittest.TestCase):
                 "--queue", "service", "--discriminator", "0", "--config", str(config),
                 env={
                     "NVIDIA_API_KEY": "q1-base-value",
-                    "NVIDIA_API_KEY_2": "v2",
+                    "NVIDIA_API_KEY_2": "secret-two",
                     "GITHUB_OUTPUT": str(output),
                 },
             )
             self.assertEqual(code, 1)
             self.assertIn("queue", err)
             self.assertNotIn("q1-base-value", err)
-            self.assertNotIn("v2", err)
+            self.assertNotIn("secret-two", err)
             self.assertEqual(out, "")
             self.assertFalse(output.exists())
 
@@ -609,11 +615,11 @@ class SelectQueueCliTest(unittest.TestCase):
                 code, out, err = self._run_controlled(
                     "--queue", "service", "--discriminator", "0",
                     "--config", "/nonexistent/fah.config.yml",
-                    env={"ALL_SECRETS_JSON": blank, "NVIDIA_API_KEY_2": "v2"},
+                    env={"ALL_SECRETS_JSON": blank, "NVIDIA_API_KEY_2": "secret-two"},
                 )
                 self.assertEqual(code, 0)
                 self.assertEqual(out, "name=NVIDIA_API_KEY_2\n")
-                self.assertNotIn("v2", err)
+                self.assertNotIn("secret-two", err)
 
     def _run_env_mode(self, *argv: str, env: dict[str, str],
                       github_output: Path | None = None) -> tuple[int, str, str]:
@@ -637,9 +643,9 @@ class SelectQueueCliTest(unittest.TestCase):
                 "--config", str(Path(tmp) / "absent-fah.config.yml"),
                 env={
                     "NVIDIA_API_KEY": "q1-base",
-                    "NVIDIA_API_KEY_2": "v2",
+                    "NVIDIA_API_KEY_2": "secret-two",
                     "NVIDIA_API_KEY_4": "",       # отсутствующий секрет → пустая строка
-                    "NVIDIA_API_KEY_6": "v6",
+                    "NVIDIA_API_KEY_6": "secret-six",
                     "NVIDIA_API_KEY_16": "",
                 },
                 github_output=output,
@@ -647,8 +653,8 @@ class SelectQueueCliTest(unittest.TestCase):
             self.assertEqual(code, 0)
             # Кандидаты: _2 и _6; discriminator 1 → второй кандидат.
             self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_6\n")
-            self.assertNotIn("v2", err)
-            self.assertNotIn("v6", err)
+            self.assertNotIn("secret-two", err)
+            self.assertNotIn("secret-six", err)
 
     def test_env_mode_empty_queue_fails_closed(self) -> None:
         code, _, err = self._run_env_mode(
@@ -671,22 +677,22 @@ class SelectQueueCliTest(unittest.TestCase):
             code, _, err = self._run_env_mode(
                 "--queue", "service", "--discriminator", "0",
                 "--config", str(config),
-                env={"NVIDIA_API_KEY_2": "v2", "NVIDIA_API_KEY_4": "v4"},
+                env={"NVIDIA_API_KEY_2": "secret-two", "NVIDIA_API_KEY_4": "secret-four"},
                 github_output=output,
             )
             self.assertEqual(code, 0)
             self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
-            self.assertNotIn("v4", err)
+            self.assertNotIn("secret-four", err)
 
     def test_negative_discriminator_fails_closed_without_values(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             code, _, err = self._run(
                 "--queue", "service", "--discriminator", "-5",
                 "--config", str(Path(tmp) / "absent-fah.config.yml"),
-                secrets={"NVIDIA_API_KEY_2": "v2-value"},
+                secrets={"NVIDIA_API_KEY_2": "secret-two-value"},
             )
         self.assertEqual(code, 1)
-        self.assertNotIn("v2-value", err)
+        self.assertNotIn("secret-two-value", err)
 
 
 class TestUserWorkflowQueueTest(unittest.TestCase):
