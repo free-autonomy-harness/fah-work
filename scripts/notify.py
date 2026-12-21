@@ -659,6 +659,16 @@ def _main() -> int:
     if not target or not issue:
         target, issue = parse_run_name(str(run.get("name") or ""))
 
+    if not issue and meta is not None and meta.get("task_kind"):
+        # Issue-less прогон (task_spec/ветка PR): issue-ветки и publish-контура
+        # здесь нет, а выдумывать issue нельзя. Артефакт остаётся для
+        # review-fix/task-runner wiring, который пушит head сам.
+        print(
+            f"issue-less agent run {run_id} "
+            f"({meta.get('task_kind')}): publish skipped"
+        )
+        return 0
+
     if not target or not issue:
         print(f"error: cannot determine target/issue from run {run_id}", file=sys.stderr)
         return 1

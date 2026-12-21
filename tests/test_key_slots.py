@@ -176,12 +176,14 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(slot["default"], "")
         self.assertFalse(slot["required"])
 
-    def test_workflow_concurrency_is_per_issue(self) -> None:
+    def test_workflow_concurrency_is_per_issue_or_head(self) -> None:
         # Два агента одной issue не параллелятся, даже если один прогон
-        # пришёл с key_slot, а другой (ручной) — без него.
+        # пришёл с key_slot, а другой (ручной) — без него. Issue-less прогон
+        # ключуется по exact head SHA (base_sha), а не по issue.
         concurrency = self.doc["concurrency"]
         self.assertEqual(
-            concurrency["group"], "work-agent-${{ inputs.target }}-${{ inputs.issue }}"
+            concurrency["group"],
+            "work-agent-${{ inputs.target }}-${{ inputs.issue || inputs.base_sha || github.run_id }}",
         )
         self.assertEqual(concurrency["cancel-in-progress"], False)
 

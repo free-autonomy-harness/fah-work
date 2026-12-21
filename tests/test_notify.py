@@ -150,6 +150,61 @@ class NotifyTest(unittest.TestCase):
             self.assertIn('"work_run_url": "https://example.test/run"', state_patch["body"])
             self.assertIn('"publish_run_url": ""', state_patch["body"])
 
+    def test_issue_less_run_skips_publish_without_inventing_issue(self) -> None:
+        """No-issue прогон: publish не диспатчится и issue не выдумывается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            artifact = tmp_path / "artifact"
+            artifact.mkdir()
+            (artifact / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "target": "fah-work",
+                        "task_kind": "pr-fix",
+                        "head_sha": "a" * 40,
+                        "status": "success",
+                        "route": "subq-savant",
+                        "model": "subq-savant-1.4",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            event_path = tmp_path / "event.json"
+            event_path.write_text(
+                json.dumps(
+                    {
+                        "workflow_run": {
+                            "id": 7,
+                            "name": "agent fah-work task-spec",
+                            "conclusion": "success",
+                            "html_url": "https://example.test/run",
+                            "repository": {"full_name": "o/fah-work"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[tuple[str, str, dict | None]] = []
+
+            def fake_api(method: str, path: str, token: str, data: dict | None = None):
+                calls.append((method, path, data))
+                return None
+
+            env = {
+                "GH_TOKEN": "x" * 12,
+                "CORE_REPO": "o/fah-core",
+                "WORK_REPO": "o/fah-work",
+                "ARTIFACT_DIR": str(artifact),
+                "GITHUB_EVENT_PATH": str(event_path),
+                "HARNESS_BOT_LOGIN": BOT,
+            }
+            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
+                os.environ, env, clear=False
+            ), mock.patch.object(notify, "kick_core_dispatch"), \
+                    mock.patch.object(notify, "kick_integrations"):
+                self.assertEqual(notify.main(), 0)
+            self.assertEqual(calls, [])
+
     def test_route_diagnostics_usage_redaction_and_compat(self) -> None:
         """429 диагностируется по usage, а не по обрывку prompt из stderr."""
         with tempfile.TemporaryDirectory() as tmp:

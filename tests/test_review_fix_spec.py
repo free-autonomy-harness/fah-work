@@ -665,11 +665,11 @@ class WorkflowStepsTest(unittest.TestCase):
                 },
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("run_chain.py requires --issue", result.stdout)
-            self.assertIn("run_agent.sh requires ISSUE", result.stdout)
-            self.assertIn(
-                "agent.yml builds the prompt from an issue", result.stdout
-            )
+            # Run-режим не имитирует успех: цепочка теперь есть в agent.yml
+            # (task_spec), а этот workflow -- validate-only.
+            self.assertIn("validate-only", result.stdout)
+            self.assertIn("agent.yml input task_spec", result.stdout)
+            self.assertIn("no new head was produced", result.stdout)
 
     def test_garbage_spec_fails_in_both_modes(self) -> None:
         # Валидация общая для режимов: у шага нет mode-условия, поэтому
