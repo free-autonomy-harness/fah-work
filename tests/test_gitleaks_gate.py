@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -393,6 +394,70 @@ class ConfigTest(unittest.TestCase):
         self.assertNotIn("[[rules]]", text)
 
 
+class SecretExpressionAllowlistTest(unittest.TestCase):
+    """Allowlist покрывает цепочки secrets.NAME || secrets.NAME и только их."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import tomllib
+
+        doc = tomllib.loads((ROOT / ".gitleaks.toml").read_text(encoding="utf-8"))
+        cls.patterns = [
+            re.compile(regex)
+            for allowlist in doc.get("allowlists", [])
+            for regex in allowlist.get("regexes", [])
+        ]
+
+    def allowed(self, secret: str) -> bool:
+        # gitleaks (Go RE2) ищет совпадение в строке, но Python '$' допускает
+        # trailing newline, поэтому сверяем всю строку целиком (fullmatch).
+        return any(pattern.fullmatch(secret) for pattern in self.patterns)
+
+    def test_single_secret_reference_allowed(self) -> None:
+        self.assertTrue(self.allowed("secrets.NVIDIA_API_KEY"))
+        self.assertTrue(self.allowed("secrets.A"))
+
+    def test_two_term_chain_allowed(self) -> None:
+        self.assertTrue(self.allowed(
+            "secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2"))
+        # GitHub допускает и запись без пробелов вокруг ||.
+        self.assertTrue(self.allowed(
+            "secrets.FAIN_NVIDIA_API_KEY||secrets.NVIDIA_API_KEY_2"))
+
+    def test_three_term_chain_allowed(self) -> None:
+        self.assertTrue(self.allowed(
+            "secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 "
+            "|| secrets.NVIDIA_API_KEY_3"))
+
+    def test_chain_length_is_bounded(self) -> None:
+        # До 4 термов включительно; длиннее - fail-closed (не allowlist'им).
+        self.assertTrue(self.allowed(" || ".join(f"secrets.K{i}" for i in range(4))))
+        self.assertFalse(self.allowed(" || ".join(f"secrets.K{i}" for i in range(5))))
+
+    def test_trailing_newline_is_not_allowed(self) -> None:
+        # Go RE2 '$' не матчит перед финальным '\n', Python '$' - матчит;
+        # fullmatch фиксирует поведение Go.
+        self.assertFalse(self.allowed("secrets.NVIDIA_API_KEY\n"))
+
+    def test_chain_with_literal_key_is_not_allowed(self) -> None:
+        # Литерал в цепочке - это уже значение, а не ссылка: не allowlist'им.
+        fake_key = "nvapi-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        self.assertFalse(self.allowed("secrets.X || '" + fake_key + "'"))
+        self.assertFalse(self.allowed(fake_key))
+
+    def test_arbitrary_text_is_not_allowed(self) -> None:
+        for secret in (
+            "secrets.X || some-text",
+            "secrets.X || 'secrets.Y'",
+            "${{ secrets.X || secrets.Y }}",
+            "prefix secrets.X",
+            "secrets.X || ",
+            "secrets.1BAD",
+            "secrets.",
+        ):
+            self.assertFalse(self.allowed(secret), secret)
+
+
 @unittest.skipUnless(shutil.which("gitleaks"), "real gitleaks binary not in PATH")
 class RealGitleaksBinaryTest(unittest.TestCase):
     """Интеграция с настоящим gitleaks 8.30.x (в CI может отсутствовать)."""
@@ -441,6 +506,39 @@ class RealGitleaksBinaryTest(unittest.TestCase):
         fake_key = "nvapi-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
         (self.out / "patch.diff").write_text(
             make_patch(added=f"NVIDIA_API_KEY: {fake_key}"), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads((self.out / "gitleaks.json").read_text()))
+
+    def test_real_binary_secret_expressions_are_not_flagged(self) -> None:
+        # Одиночная ссылка и цепочки ссылок (A||B, A||B||C) - не секреты для
+        # гейта. Это регрессия поведения allowlist'а, а не проверка именно
+        # цепочного regex'а: generic-api-key кладёт в Secret только последний
+        # терм, поэтому тест проходит и с одиночным allowlist'ом #61 (см.
+        # .gitleaks.toml: цепочная форма - defense-in-depth).
+        for expression in (
+            "${{ secrets.A }}",
+            "${{ secrets.FAIN_NVIDIA_API_KEY || secrets.NVIDIA_API_KEY_2 }}",
+            "${{ secrets.A || secrets.B || secrets.C }}",
+        ):
+            (self.out / "patch.diff").write_text(
+                make_patch(added=f"NVIDIA_API_KEY: {expression}"),
+                encoding="utf-8")
+            proc = self.run_helper()
+            self.assertEqual(
+                proc.returncode, 0, expression + proc.stdout + proc.stderr)
+            self.assertEqual(
+                json.loads((self.out / "gitleaks.json").read_text()), [],
+                expression)
+
+    def test_real_binary_chain_with_literal_key_is_flagged(self) -> None:
+        # secrets.X || 'nvapi-…': gitleaks отдаёт в Secret сам литерал,
+        # поэтому он флагается и без цепочного allowlist'а.
+        fake_key = "nvapi-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        (self.out / "patch.diff").write_text(
+            make_patch(added="NVIDIA_API_KEY: ${{ secrets.X || '"
+                       + fake_key + "' }}"),
+            encoding="utf-8")
         proc = self.run_helper()
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertTrue(json.loads((self.out / "gitleaks.json").read_text()))
