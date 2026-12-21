@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -21,7 +22,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 WORK_ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 
-from scripts import subagent_monitor  # noqa: E402
+from scripts import preflight_once, subagent_monitor, subagent_once  # noqa: E402
 from scripts.subagent_monitor import (  # noqa: E402
     SubagentMonitor,
     load_chain_models,
@@ -278,6 +279,67 @@ class KeyLeakTest(unittest.TestCase):
             payload,
         )
         self.assertNotIn("SHOULDNOTAPPEAR", output)
+
+
+class RedactionBranchTest(unittest.TestCase):
+    """Defence in depth: даже если исключение или HTTP-тело уже содержат ключ,
+    наружу он не попадает (redaction в _error_text и в HTTPError-body)."""
+
+    PAYLOADS = {
+        "subagent_once": json.dumps({"model": "m", "messages": []}),
+        "preflight_once": json.dumps({"model": "m"}),
+    }
+
+    def _modules(self) -> dict[str, object]:
+        return {"subagent_once": subagent_once, "preflight_once": preflight_once}
+
+    def _run_main(self, module, payload: str, secret: str, urlopen) -> tuple[int, str]:
+        env = {"HERMES_BASE_URL": "http://127.0.0.1:1/v1", "FREELLMAPI_KEY": secret}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(sys, "stdin", io.StringIO(payload)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = module.main()
+        return code, out.getvalue()
+
+    def _assert_redacted(self, output: str, secret: str) -> None:
+        # Полный ключ и его хвост: частичная замена префикса не должна проходить.
+        self.assertNotIn(secret, output)
+        self.assertNotIn(secret.removeprefix("sk-"), output)
+        self.assertIn("***", output)
+
+    def test_generic_error_text_is_redacted(self) -> None:
+        secret = "sk-REDACTME-123456"
+
+        def failing(*args, **kwargs):
+            raise RuntimeError(f"request failed for Bearer {secret}")
+
+        for name, module in self._modules().items():
+            with self.subTest(script=name):
+                code, output = self._run_main(module, self.PAYLOADS[name], secret, failing)
+                self.assertEqual(code, 1)
+                self.assertIn("RuntimeError", output)
+                self._assert_redacted(output, secret)
+
+    def test_http_error_body_is_redacted(self) -> None:
+        secret = "sk-REDACTME-654321"
+        body = json.dumps({"error": f"invalid key {secret}"}).encode()
+
+        for name, module in self._modules().items():
+            error = urllib.error.HTTPError(
+                "http://127.0.0.1:1/v1/chat/completions", 401, "Unauthorized",
+                {}, io.BytesIO(body),
+            )
+            self.addCleanup(error.close)
+
+            def failing(*args, **kwargs):
+                raise error
+
+            with self.subTest(script=name):
+                code, output = self._run_main(module, self.PAYLOADS[name], secret, failing)
+                self.assertEqual(code, 1)
+                self.assertIn("invalid key", output)
+                self._assert_redacted(output, secret)
 
 
 if __name__ == "__main__":
