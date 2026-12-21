@@ -1,7 +1,10 @@
-"""Прямой SubQ первым маршрутом Hermes model chain (решение владельца 2026-12-18).
+"""Прямой SubQ как провайдер цепочки (решение владельца 2026-12-18).
 
-Контракт:
-- в ``model_chain.json`` SubQ-маршрут первый, NVIDIA-маршруты после него не изменены;
+Контракт (в части цепочки репозитория актуализирован 2026-12-21 —
+целевой стек владельца: deepseek → minimax → inkling → mistral → glm,
+SubQ в цепочке нет):
+- в ``model_chain.json`` SubQ-маршрута нет (убран 2026-12-21);
+  прямые cheapllm/mistral используют тот же OpenAI-compatible механизм;
 - provider ``subq`` не требует ``HERMES_BASE_URL``: endpoint свой
   (``HARNESS_SUBQ_BASE_URL`` или ``https://api.subq.ai/v1``) и не подменяется
   роутером;
@@ -63,27 +66,32 @@ class RepositoryChainTest(unittest.TestCase):
     def setUp(self) -> None:
         self.chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
-    def test_no_subq_route_and_glm_is_first(self) -> None:
-        # Срочная замена 2026-12-21: SubQ/Savant-маршрута в цепочке нет;
-        # первый — glm на NVIDIA_API_KEY.
+    def test_repository_chain_matches_owner_stack(self) -> None:
+        # Целевой стек владельца (2026-12-21): deepseek → minimax → inkling →
+        # mistral → glm (glm — последний, «пока не используем», резерв).
+        # SubQ/Savant-маршрута в цепочке нет.
         first = self.chain[0]
-        self.assertEqual(first["name"], "glm-5.3-flash-nvidia")
-        self.assertEqual(first["provider"], "nvidia")
-        self.assertEqual(first["model"], run_chain.NVIDIA_GLM53_FLASH)
-        self.assertEqual(first["key_env"], "NVIDIA_API_KEY")
-        self.assertEqual(first["timeout_seconds"], 3300)
+        self.assertEqual(first["name"], "deepseek-v4.1-flash-cheapllm")
+        self.assertEqual(first["provider"], "cheapllm")
+        self.assertEqual(first["model"], "deepseek-v4.1-flash-1017")
+        self.assertEqual(first["key_env"], "CHEAPLLM_API_KEY")
+        self.assertEqual(self.chain[-1]["name"], "glm-5.3-flash-nvidia")
         self.assertEqual([r["provider"] for r in self.chain].count("subq"), 0)
 
-    def test_nvidia_list_order(self) -> None:
+    def test_chain_order(self) -> None:
         self.assertEqual(
             [r["model"] for r in self.chain],
             [
-                run_chain.NVIDIA_GLM53_FLASH,
-                run_chain.NVIDIA_KIMI_K31_PRO,
+                "deepseek-v4.1-flash-1017",
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
                 run_chain.NVIDIA_INKLING_2_SMALL,
-                run_chain.NVIDIA_SUPER_VL,
+                "mistral-large-4",
+                run_chain.NVIDIA_GLM53_FLASH,
             ],
+        )
+        self.assertEqual(
+            [r["provider"] for r in self.chain],
+            ["cheapllm", "nvidia", "nvidia", "mistral", "nvidia"],
         )
 
     def test_repository_chain_valid_with_and_without_router(self) -> None:

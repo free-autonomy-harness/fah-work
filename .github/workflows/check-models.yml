@@ -97,6 +97,11 @@ jobs:
       - name: Smoke ${{ matrix.route }}
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          # Прямые маршруты model_chain.json: без секрета preflight маршрута
+          # падает (fail-closed в gate) — это и есть честный сигнал, что
+          # секрет не заведён, а не молчаливый skip.
+          CHEAPLLM_API_KEY: ${{ secrets.CHEAPLLM_API_KEY }}
+          MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           SMOKE_MODE: ${{ inputs.mode }}
           ROUTE: ${{ matrix.route }}

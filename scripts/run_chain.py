@@ -49,11 +49,13 @@ def log(message: str) -> None:
 
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
-NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
+# Kimi и nemotron-3.5-super-vl-120b убраны из allowlist 2026-12-21: владелец
+# вернул целевой стек deepseek → minimax → inkling-2-small → mistral → glm
+# (роль аварийного nemotron-резерва отдана kilo-маршруту, который пока
+# не подключён — endpoint не заведён в контуре).
 NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
 NVIDIA_MINIMAX_M31_FLASH = "minimaxai/minimax-m3.1-flash"
 NVIDIA_INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
-NVIDIA_SUPER_VL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
@@ -126,11 +128,9 @@ RSYNC_EXCLUDES = [
 ]
 
 ALLOWED_NVIDIA_MODELS = {
-    NVIDIA_KIMI_K31_PRO,
     NVIDIA_GLM53_FLASH,
     NVIDIA_MINIMAX_M31_FLASH,
     NVIDIA_INKLING_2_SMALL,
-    NVIDIA_SUPER_VL,
 }
 
 # FreeLLMAPI / любой OpenAI-compatible роутер (напр. http://localhost:3001/v1).
@@ -147,6 +147,24 @@ SUBQ_PROVIDER = "subq"
 SUBQ_KEY_ENV = "SUBQ_API_KEY"
 SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
 SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
+# Прямые OpenAI-compatible провайдеры целевого стека владельца (2026-12-21):
+# deepseek-v4.1-flash из cheapllm.shop и mistral-large-4 с api.mistral.ai.
+# Endpoint у провайдера фиксирован здесь (а не в HERMES_BASE_URL): внешний
+# провайдер не должен теряться при выключенном FreeLLMAPI-роутере. Ключ —
+# только из key_env маршрута; нет ключа — маршрут пропускается на preflight
+# (ChainError → skip), без подмены чужим ключом. Kilo (nemotron-3.5-super-vl:free)
+# сюда НЕ добавлен намеренно: в контуре нет endpoint'а kilo — маршрут не
+# заводится, пока endpoint не будет заведён и проверен (см. README).
+DIRECT_PROVIDER_ENDPOINTS = {
+    "cheapllm": "https://cheapllm.shop/v1",
+    "mistral": "https://api.mistral.ai/v1",
+}
+# Единственное допустимое имя key_env для прямого провайдера: чужая подмена
+# (например, NVIDIA_API_KEY в маршруте cheapllm) отклоняется на валидации.
+DIRECT_PROVIDER_KEY_ENVS = {
+    "cheapllm": "CHEAPLLM_API_KEY",
+    "mistral": "MISTRAL_API_KEY_1",
+}
 
 
 class ChainError(RuntimeError):
@@ -212,9 +230,21 @@ def subq_base_url() -> str:
 
 
 def route_base_url(route: dict[str, Any]) -> str:
-    """Base URL маршрута: у subq свой endpoint, у остальных — HERMES_BASE_URL."""
-    if str(route.get("provider") or "") == SUBQ_PROVIDER:
+    """Base URL маршрута.
+
+    Свой endpoint: у subq (HARNESS_SUBQ_BASE_URL или дефолт) и у прямых
+    провайдеров (DIRECT_PROVIDER_ENDPOINTS, фиксированы в коде). Остальным —
+    общий HERMES_BASE_URL (или пусто).
+    """
+    provider = str(route.get("provider") or "")
+    if provider == SUBQ_PROVIDER:
         return subq_base_url()
+    if provider in DIRECT_PROVIDER_ENDPOINTS:
+        # Константа в коде — всё равно прогоняем через нормализацию: мусор
+        # при правке константы должен падать явно, а не уходить в контейнер.
+        return _normalized_base_url(
+            DIRECT_PROVIDER_ENDPOINTS[provider], source=f"DIRECT_PROVIDER_ENDPOINTS[{provider}]"
+        )
     return hermes_base_url()
 
 
@@ -244,6 +274,14 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
             # Свой endpoint (override или дефолт) валидируем на старте:
             # мусор в HARNESS_SUBQ_BASE_URL не должен доходить до контейнера.
             subq_base_url()
+        elif provider in DIRECT_PROVIDER_ENDPOINTS:
+            # Прямой провайдер: endpoint фиксирован в коде (DIRECT_PROVIDER_ENDPOINTS),
+            # ключ — только свой key_env. Чужой ключ (например NVIDIA_API_KEY)
+            # на этот маршрут не попадёт.
+            expected_key = DIRECT_PROVIDER_KEY_ENVS[provider]
+            if key_env != expected_key:
+                raise ChainError(f"{name}: {provider} route must use {expected_key}")
+            route_base_url(route)
         elif provider in FREELLMAPI_PROVIDERS:
             if not base_url:
                 raise ChainError(
@@ -298,7 +336,7 @@ def preflight_route(
     """Короткий пробный вызов маршрута с жёстким внешним лимитом.
 
     Endpoint выбирает preflight_once: NVIDIA по умолчанию, HERMES_BASE_URL для
-    роутера или endpoint самого маршрута (subq). Процесс-обёртка нужен, потому
+    роутера или endpoint самого маршрута (subq/прямые провайдеры). Процесс-обёртка нужен, потому
     что socket timeout в urllib ограничивает отдельную сетевую операцию, а не
     весь запрос: медленный поток байт мог бы тянуться дольше пяти минут.
     Основной Hermes-вызов не стартует при провале.
@@ -329,7 +367,7 @@ def preflight_route(
         **env_values,
         "NVIDIA_PREFLIGHT_HTTP_TIMEOUT": str(max(10, timeout - 10)),
     }
-    if str(route.get("provider") or "") == SUBQ_PROVIDER:
+    if str(route.get("provider") or "") == SUBQ_PROVIDER or str(route.get("provider") or "") in DIRECT_PROVIDER_ENDPOINTS:
         # Preflight идёт на endpoint самого маршрута (а не на HERMES_BASE_URL),
         # и ключ берётся только из его key_env.
         child_env["HERMES_BASE_URL"] = route_base_url(route)
@@ -1141,11 +1179,11 @@ def docker_command(
     egress_script = script_dir / "egress-allowlist.sh"
     provider = str(route["provider"])
     model = str(route["model"])
-    # Endpoint маршрута: у subq свой (HARNESS_SUBQ_BASE_URL/default), у
-    # остальных — HERMES_BASE_URL.
+    # Endpoint маршрута: свой у subq (HARNESS_SUBQ_BASE_URL/default) и у
+    # прямых провайдеров (DIRECT_PROVIDER_ENDPOINTS), у остальных — HERMES_BASE_URL.
     base_url = route_base_url(route)
     # Hermes знает только --provider custom для произвольного OpenAI-compatible
-    # endpoint'а; "freellmapi"/"openai"/"subq" из манифеста — ярлыки для
+    # endpoint'а; "freellmapi"/"openai"/"subq"/"cheapllm"/"mistral" из манифеста — ярлыки для
     # chain/preflight, на CLI отдаём custom + --base-url. nvidia-маршруты идут
     # как раньше.
     hermes_provider = provider
@@ -1282,8 +1320,8 @@ def run_route(
     if reset or not workspace.exists():
         reset_workspace(base, workspace)
     env_values = route_environment(route)
-    # Endpoint маршрута: HERMES_BASE_URL для роутера или свой у subq. Остаётся
-    # пустым для nvidia-маршрута в обычном режиме.
+    # Endpoint маршрута: HERMES_BASE_URL для роутера, свой у subq и у прямых
+    # провайдеров (DIRECT_PROVIDER_ENDPOINTS). Пуст для nvidia вне роутера.
     base_url = route_base_url(route)
     if base_url:
         # HERMES_BASE_URL видит egress-скрипт (allowlist) и процесс Hermes;

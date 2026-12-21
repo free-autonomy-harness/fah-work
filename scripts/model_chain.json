@@ -1,29 +1,13 @@
 [
   {
-    "name": "glm-5.3-flash-nvidia",
-    "provider": "nvidia",
-    "model": "z-ai/glm-5.3-flash",
-    "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3300,
+    "name": "deepseek-v4.1-flash-cheapllm",
+    "provider": "cheapllm",
+    "model": "deepseek-v4.1-flash-1017",
+    "key_env": "CHEAPLLM_API_KEY",
+    "timeout_seconds": 1800,
     "preflight_params": {
       "max_tokens": 1024,
-      "temperature": 0.5,
-      "top_p": 1,
-      "frequency_penalty": 0,
-      "presence_penalty": 0,
-      "seed": 0
-    }
-  },
-  {
-    "name": "kimi-k31-pro-nvidia",
-    "provider": "nvidia",
-    "model": "moonshotai/kimi-k3.1-pro",
-    "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3300,
-    "preflight_params": {
-      "max_tokens": 16384,
-      "seed": 0,
-      "reasoning_effort": "low"
+      "temperature": 0.6
     }
   },
   {
@@ -53,14 +37,29 @@
     }
   },
   {
-    "name": "nemotron-super-vl-nvidia",
+    "name": "mistral-large-4",
+    "provider": "mistral",
+    "model": "mistral-large-4",
+    "key_env": "MISTRAL_API_KEY_1",
+    "timeout_seconds": 2400,
+    "preflight_params": {
+      "max_tokens": 1024,
+      "temperature": 0.6
+    }
+  },
+  {
+    "name": "glm-5.3-flash-nvidia",
     "provider": "nvidia",
-    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "model": "z-ai/glm-5.3-flash",
     "key_env": "NVIDIA_API_KEY",
     "timeout_seconds": 3300,
     "preflight_params": {
-      "temperature": 1,
-      "top_p": 0.95
+      "max_tokens": 1024,
+      "temperature": 0.5,
+      "top_p": 1,
+      "frequency_penalty": 0,
+      "presence_penalty": 0,
+      "seed": 0
     }
   }
 ]

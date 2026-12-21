@@ -47,6 +47,13 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   на `fah-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
   переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
+- **`CHEAPLLM_API_KEY`** — ключ cheapllm.shop для прямого deepseek-маршрута
+  (org secret). Нет секрета → маршрут молча пропускается preflight'ом, цепочка
+  не падает. Лимиты бесплатного тира маленькие — deepseek стоит первым и
+  надолго кредитов не хватит.
+- **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
+  mistral для FreeLLMAPI-роутера); прямой маршрут `mistral-large-4` ходит
+  напрямую на `api.mistral.ai`.
 - **Provider-smoke (`work / provider-smoke`, #232)** — 15 секретов
   `*_API_KEY_1`, по одному на провайдера: `ANYAPI_API_KEY_1`,
   `CHEAPLLM_API_KEY_1`, `KIWI_API_KEY_1`, `TOKENREPLY_API_KEY_1`,
@@ -62,6 +69,35 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   секреты, доступ ко всем репо). Права выдаются только в UI GitHub.
 - Доступ к целевому репо для бота настраивается владельцем (UI GitHub);
   артефакт патча доставляется через `repository_dispatch` от `fah-core`.
+
+## Цепочка моделей агента (2026-12-21)
+
+Порядок в `scripts/model_chain.json` (закреплён тестом `tests/test_model_stack.py`):
+
+1. `deepseek-v4.1-flash-cheapllm` — deepseek-v4.1-flash-1017 через
+   `https://cheapllm.shop/v1` (прямой OpenAI-compatible endpoint, не роутер),
+   ключ `CHEAPLLM_API_KEY`. Бесплатный тир с жёсткими лимитами — первого
+   шанса достаточно, надолго его не хватит.
+2. `minimax-m3.1-flash-nvidia` (NVIDIA_API_KEY).
+3. `inkling-2-small-nvidia` (NVIDIA_API_KEY).
+4. `mistral-large-4` — прямой `https://api.mistral.ai/v1`, ключ
+   `MISTRAL_API_KEY_1` (тот же, что слот mistral в FreeLLMAPI; NVIDIA-вариант
+   mistral-large-4 отдал 410 Gone и удалён).
+5. `glm-5.3-flash-nvidia` — **только последний резерв** («пока не используем»,
+   решение владельца); вызывается, только если 1–4 упали.
+
+- Прямые провайдеры (cheapllm/mistral) ходят на свои endpoint'ы
+  (`DIRECT_PROVIDER_ENDPOINTS` в `scripts/run_chain.py`), не через
+  `HERMES_BASE_URL`; нет ключа → preflight пропускает маршрут, цепочка не
+  падает и чужой ключ не подставляется (key_env зафиксирован в валидаторе).
+- `kimi-k3.1-pro` и `nvidia/nemotron-3.5-super-vl-120b-a12b` убраны из
+  цепочки и из allowlist (решение владельца); лестница сложности
+  `scripts/complexity.py` пересобрана: inkling=1 → minimax=3 → glm=6.
+- Kilo `kilo/nvidia/nemotron-3.5-super-vl:free` — **осознанно отключён**:
+  в контуре нет endpoint'а kilo (нет провайдера в `provider_smoke.py`,
+  workflow и секретах). Когда endpoint будет заведён, kilo подключается
+  ПОСЛЕДНИМ аварийным резервом (после glm), секрет — `KILO_API_KEY`.
+  Endpoint не выдумываем: до явного подключения цепочка его не содержит.
 
 ## Что здесь лежит (кратко)
 

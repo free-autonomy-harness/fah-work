@@ -27,7 +27,7 @@ import run_chain  # noqa: E402
 
 
 def full_chain() -> list[dict]:
-    """Baseline-цепочка из репозитория (subq → kimi → … → nemotron)."""
+    """Baseline-цепочка из репозитория (deepseek → minimax → inkling → mistral → glm)."""
     return json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
 
@@ -103,12 +103,12 @@ class LabelOverrideTest(unittest.TestCase):
 class GradedChainTest(unittest.TestCase):
     # Лестница способностей в порядке возрастания (уровень 1 = слабейшая,
     # уровень 6 = самая способная) — как в main, не зависит от SubQ.
+    # Целевой стек владельца (2026-12-21): nemotron и kimi убраны из
+    # лестницы вместе с цепочкой; glm — вершина лестницы (уровень 6).
     LADDER = [
-        "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "thinkingmachines/inkling-2-small",
         "minimaxai/minimax-m3.1-flash",
         "z-ai/glm-5.3-flash",
-        "moonshotai/kimi-k3.1-pro",
     ]
     SUBQ_NAME = complexity.SUBQ_ROUTE_NAME
 
@@ -129,7 +129,7 @@ class GradedChainTest(unittest.TestCase):
 
     def test_level_three_skips_weaker_models(self) -> None:
         graded = complexity.graded_chain(full_chain(), 3)
-        self.assertEqual(self.nvidia_models(graded), self.LADDER[2:])
+        self.assertEqual(self.nvidia_models(graded), self.LADDER[1:])
         # Fallback не содержит моделей слабее стартовой.
         self.assertNotIn("thinkingmachines/inkling-2-small", [r["model"] for r in graded])
         self.assertNotIn("nvidia/nemotron-3.5-super-vl-120b-a12b", [r["model"] for r in graded])
@@ -167,14 +167,19 @@ class GradedChainTest(unittest.TestCase):
             "timeout_seconds": 600,
         }
         chain = full_chain() + [subq_route]
-        for level in range(1, 6):
+        # SubQ вставляется только там, где после старта есть осмысленный
+        # fallback (≥2 маршрута): лестница inkling(1) → minimax(3) → glm(6).
+        for level in (1, 2, 3):
             with self.subTest(level=level):
                 graded = complexity.graded_chain(chain, level)
                 self.assertEqual(self.subq_indexes(graded), [1])
                 self.assertEqual(graded[0]["model"], self.LADDER[self.start_index(level)])
                 self.assertEqual(graded[1]["name"], self.SUBQ_NAME)
-        # Уровень 6: единственный маршрут, SubQ не добавляется.
-        self.assertEqual(self.subq_indexes(complexity.graded_chain(full_chain(), 6)), [])
+        # Уровни 4..6: остаётся только glm — SubQ не вставляется перед
+        # единственной стартовой моделью.
+        for level in (4, 5, 6):
+            with self.subTest(level=level):
+                self.assertEqual(self.subq_indexes(complexity.graded_chain(chain, level)), [])
 
     def test_other_non_nvidia_routes_are_not_promoted(self) -> None:
         """Не-NVIDIA маршрут, кроме SubQ, не поднимается (и не подменяет старт)."""
@@ -223,7 +228,7 @@ class GradedChainTest(unittest.TestCase):
             complexity.graded_chain(chain, 3)
 
     def test_missing_top_capability_level_rejected(self) -> None:
-        chain = [r for r in full_chain() if r["model"] != "moonshotai/kimi-k3.1-pro"]
+        chain = [r for r in full_chain() if r["model"] != "z-ai/glm-5.3-flash"]
         with self.assertRaises(ValueError):
             complexity.graded_chain(chain, 6)
 
@@ -233,19 +238,18 @@ class GradedChainTest(unittest.TestCase):
         Уровень просто пропускается: перенумерация остальных сменила бы
         решение владельца о способностях моделей.
         """
-        chain = [r for r in full_chain() if r["model"] != "z-ai/glm-5.3-flash"]
+        chain = [r for r in full_chain() if r["model"] != "minimaxai/minimax-m3.1-flash"]
         self.assertEqual(
             self.nvidia_models(complexity.graded_chain(chain, 1)),
             [
-                "nvidia/nemotron-3.5-super-vl-120b-a12b",
                 "thinkingmachines/inkling-2-small",
-                "minimaxai/minimax-m3.1-flash",
-                "moonshotai/kimi-k3.1-pro",
+                "z-ai/glm-5.3-flash",
             ],
         )
+        # Пропуск среднего уровня: level 3 стартует сразу с glm (уровень 6).
         self.assertEqual(
-            [r["model"] for r in complexity.graded_chain(chain, 6)],
-            ["moonshotai/kimi-k3.1-pro"],
+            [r["model"] for r in complexity.graded_chain(chain, 3)],
+            ["z-ai/glm-5.3-flash"],
         )
 
     def test_ladder_covers_allowed_nvidia_models(self) -> None:
@@ -262,7 +266,8 @@ class GradedChainTest(unittest.TestCase):
 
     def test_repository_chain_covers_all_routes(self) -> None:
         graded = complexity.graded_chain(full_chain(), 1)
-        # 5 NVIDIA-уровней (Mistral снят); SubQ-маршрута нет (убран 2026-12-21).
+        # 3 NVIDIA-уровня (deepseek/mistral/cheapllm не градируются — не NVIDIA);
+        # SubQ-маршрута нет (убран 2026-12-21).
         self.assertEqual(len(graded), len(complexity.MODEL_CAPABILITY_LEVELS))
         for level in range(1, 7):
             with self.subTest(level=level):
@@ -338,8 +343,8 @@ class RunChainComplexityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), [])
             self.assertEqual(code, 0)
-            # Baseline-цепочка стартует с glm (SubQ убран 2026-12-21).
-            self.assertEqual(tried, ["glm-5.3-flash-nvidia"])
+            # Baseline-цепочка стартует с deepseek (целевой стек 2026-12-21).
+            self.assertEqual(tried, ["deepseek-v4.1-flash-cheapllm"])
             self.assertNotIn("complexity_level", meta)
 
     def test_complexity_selects_start_route_and_falls_forward(self) -> None:
@@ -372,11 +377,11 @@ class RunChainComplexityTest(unittest.TestCase):
             self.assertEqual(meta["complexity_level"], 3)
 
     def test_level_six_tries_only_the_most_capable(self) -> None:
-        """Уровень 6 = одна самая способная модель: SubQ не добавляется."""
+        """Уровень 6 = одна самая способная модель (glm)."""
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), ["--complexity", "6"])
             self.assertEqual(code, 0)
-            self.assertEqual(tried, ["kimi-k31-pro-nvidia"])
+            self.assertEqual(tried, ["glm-5.3-flash-nvidia"])
             self.assertEqual(meta["complexity_level"], 6)
 
     def test_invalid_complexity_fails_loud(self) -> None:
