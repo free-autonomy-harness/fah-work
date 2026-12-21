@@ -24,7 +24,8 @@ GUARD = (
 # file -> job -> точное ожидаемое значение if
 EXPECTED = {
     "agent.yml": {
-        "agent": GUARD,
+        "agent": f"({GUARD}) && needs.plan.outputs.mode == 'issue'",
+        "task": f"({GUARD}) && needs.plan.outputs.mode == 'task'",
     },
     "check-models.yml": {
         "smoke": GUARD,

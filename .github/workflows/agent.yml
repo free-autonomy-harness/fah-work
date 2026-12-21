@@ -26,7 +26,7 @@ on:
         required: true
         type: string
       task_spec:
-        description: "issue-less mode: JSON task-spec (inline) или путь к JSON-файлу; взаимоисключимо с issue"
+        description: "issue-less mode: JSON task-spec (inline only; путь к файлу этот workflow не поддерживает -- прогон делегируется в task-runner с inline JSON); взаимоисключимо с issue"
         required: false
         type: string
         default: ""
@@ -77,93 +77,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      mode: ${{ steps.mode.outputs.mode }}
       slot: ${{ steps.key-slot.outputs.slot }}
       slots: ${{ steps.key-slot.outputs.slots }}
       budget: ${{ steps.key-slot.outputs.budget }}
       timeout: ${{ steps.key-slot.outputs.timeout }}
     steps:
-      - name: Resolve key slot
-        id: key-slot
-        env:
-          ISSUE: ${{ inputs.issue }}
-          KEY_SLOT: ${{ inputs.key_slot }}
-          KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
-          JOB_TIMEOUT_MINUTES: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || '360' }}
-        run: |
-          set -euo pipefail
-          SLOTS="${KEY_SLOTS:-1}"
-          if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
-          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
-            # Issue-путь: прежний дискриминатор issue % N (0 → N).
-            ISSUE_N=$((10#$ISSUE))
-            SLOT="${KEY_SLOT:-}"
-            if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
-              SLOT=$((ISSUE_N % SLOTS))
-              if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
-            fi
-          else
-            # Issue-less прогон по ветке PR: дискриминатора нет, слот задаёт
-            # вызывающий (HARNESS_KEY_SLOT/inputs.key_slot), иначе 1.
-            SLOT="${KEY_SLOT:-1}"
-            if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then SLOT=1; fi
-          fi
-          # Лимит job'а и общий бюджет цепочки считаются из одного значения:
-          # этот шаг — единственный, кто читает и валидирует
-          # HARNESS_AGENT_TIMEOUT_MINUTES. timeout уходит в agent.timeout-minutes
-          # (fromJSON строки), budget = лимит минус 20 мин запаса на setup,
-          # загрузку артефакта и уборку. Мусор или значение <= 20 минут не
-          # роняют прогон и не урезают job: они сводятся к штатным 360.
-          JOB_MINUTES="${JOB_TIMEOUT_MINUTES:-360}"
-          if ! [[ "$JOB_MINUTES" =~ ^[0-9]+$ ]] || [ "$JOB_MINUTES" -le 20 ]; then JOB_MINUTES=360; fi
-          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
-          echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
-          echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"
-          echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
-          echo "slot $SLOT of $SLOTS for ${ISSUE:+issue }${ISSUE:-issue-less run}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
-
-  agent:
-    needs: plan
-    # Аудит 2026-12-19: workflow_dispatch запускается с любой ветки, а job
-    # создаёт App-токены из secrets. Только default branch (main).
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    concurrency:
-      # Один прогон на ключ: слот разрешён в plan (inputs.key_slot или issue % N).
-      group: work-agent-slot-${{ needs.plan.outputs.slot }}
-      cancel-in-progress: false
-    # На GitHub-hosted лимит всё равно 360; переменная помогает на self-hosted.
-    # Значение уже нормализовано в plan (единственная валидация), поэтому здесь
-    # только fromJSON: timeout-minutes требует число, а output'ы — строки.
-    timeout-minutes: ${{ fromJSON(needs.plan.outputs.timeout) }}
-    env:
-      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
-      # P5.2: одно фактическое значение для Build prompt (features.json)
-      # и Run Hermes model chain: repo variable HARNESS_COMPLEXITY_GRADING,
-      # по умолчанию 0 (ручного input'а больше нет).
-      HARNESS_COMPLEXITY_GRADING: ${{ vars.HARNESS_COMPLEXITY_GRADING || '0' }}
-    steps:
-      - name: Checkout work
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          path: work
-          persist-credentials: false
-
-      # T33: actor-гейт ручного dispatch. Автоматические прогоны из
-      # core/dispatch приходят от harness-бота; ручные - только от оператора
-      # (HARNESS_OPERATOR). Прочие акторы отклоняются fail-closed до создания
-      # App-токенов. Re-run: github.actor остаётся ИСХОДНЫМ актором, поэтому
-      # гейт проверяет и github.triggering_actor (кто перезапустил).
-      - name: Actor gate
-        env:
-          ACTOR: ${{ github.actor }}
-          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
-          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
-          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
-        run: python3 work/scripts/actor_gate.py
-
       # Два взаимоисключающих режима одного workflow: issue (прежний путь)
       # и task_spec (issue-less прогон по ветке PR). Ни один не выбран или
-      # выбраны оба -- ошибка до токенов и checkout'а.
+      # выбраны оба -- ошибка до токенов и checkout'а. Решение живёт в plan:
+      # его output гейтит job'ы agent (issue) и task (task-runner).
       - name: Resolve run mode
         id: mode
         env:
@@ -205,6 +128,110 @@ jobs:
             echo "mode: task-spec (${TARGET_REPO} @ ${BASE_SHA})"
           fi
 
+      - name: Resolve key slot
+        id: key-slot
+        env:
+          ISSUE: ${{ inputs.issue }}
+          KEY_SLOT: ${{ inputs.key_slot }}
+          KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+          JOB_TIMEOUT_MINUTES: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || '360' }}
+        run: |
+          set -euo pipefail
+          SLOTS="${KEY_SLOTS:-1}"
+          if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
+          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
+            # Issue-путь: прежний дискриминатор issue % N (0 → N).
+            ISSUE_N=$((10#$ISSUE))
+            SLOT="${KEY_SLOT:-}"
+            if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
+              SLOT=$((ISSUE_N % SLOTS))
+              if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
+            fi
+          else
+            # Issue-less прогон по ветке PR: дискриминатора нет, слот задаёт
+            # вызывающий (HARNESS_KEY_SLOT/inputs.key_slot), иначе 1.
+            SLOT="${KEY_SLOT:-1}"
+            if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then SLOT=1; fi
+          fi
+          # Лимит job'а и общий бюджет цепочки считаются из одного значения:
+          # этот шаг — единственный, кто читает и валидирует
+          # HARNESS_AGENT_TIMEOUT_MINUTES. timeout уходит в agent.timeout-minutes
+          # (fromJSON строки), budget = лимит минус 20 мин запаса на setup,
+          # загрузку артефакта и уборку. Мусор или значение <= 20 минут не
+          # роняют прогон и не урезают job: они сводятся к штатным 360.
+          JOB_MINUTES="${JOB_TIMEOUT_MINUTES:-360}"
+          if ! [[ "$JOB_MINUTES" =~ ^[0-9]+$ ]] || [ "$JOB_MINUTES" -le 20 ]; then JOB_MINUTES=360; fi
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
+          echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"
+          echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
+          echo "slot $SLOT of $SLOTS for ${ISSUE:+issue }${ISSUE:-issue-less run}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
+
+  # Task-режим (task_spec): прогон целиком делает reusable task-runner.yml --
+  # checkout exact head, prompt, цепочка, gitleaks, проверка push-цели и
+  # ЕДИНСТВЕННЫЙ push нового head. Здесь нет ни chain, ни push-логики.
+  # Без always(): провал plan (оба/ни один input) не доводит до токенов.
+  task:
+    needs: plan
+    if: (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && needs.plan.outputs.mode == 'task'
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      # Тот же ключевой слот, что у issue-пути: один прогон на ключ.
+      group: work-agent-slot-${{ needs.plan.outputs.slot }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/task-runner.yml
+    with:
+      task_spec_json: ${{ inputs.task_spec }}
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+
+  agent:
+    needs: plan
+    # Аудит 2026-12-19: workflow_dispatch запускается с любой ветки, а job
+    # создаёт App-токены из secrets. Только default branch (main).
+    # Issue-путь: task-режим в этот job не заходит -- он делегирует в
+    # task-runner.yml (job task), где живёт единственный push нового head.
+    if: (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && needs.plan.outputs.mode == 'issue'
+    runs-on: ubuntu-latest
+    concurrency:
+      # Один прогон на ключ: слот разрешён в plan (inputs.key_slot или issue % N).
+      group: work-agent-slot-${{ needs.plan.outputs.slot }}
+      cancel-in-progress: false
+    # На GitHub-hosted лимит всё равно 360; переменная помогает на self-hosted.
+    # Значение уже нормализовано в plan (единственная валидация), поэтому здесь
+    # только fromJSON: timeout-minutes требует число, а output'ы — строки.
+    timeout-minutes: ${{ fromJSON(needs.plan.outputs.timeout) }}
+    env:
+      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
+      # P5.2: одно фактическое значение для Build prompt (features.json)
+      # и Run Hermes model chain: repo variable HARNESS_COMPLEXITY_GRADING,
+      # по умолчанию 0 (ручного input'а больше нет).
+      HARNESS_COMPLEXITY_GRADING: ${{ vars.HARNESS_COMPLEXITY_GRADING || '0' }}
+    steps:
+      - name: Checkout work
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: work
+          persist-credentials: false
+
+      # T33: actor-гейт ручного dispatch. Автоматические прогоны из
+      # core/dispatch приходят от harness-бота; ручные - только от оператора
+      # (HARNESS_OPERATOR). Прочие акторы отклоняются fail-closed до создания
+      # App-токенов. Re-run: github.actor остаётся ИСХОДНЫМ актором, поэтому
+      # гейт проверяет и github.triggering_actor (кто перезапустил).
+      - name: Actor gate
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OPERATOR: ${{ vars.HARNESS_OPERATOR }}
+          BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
+        run: python3 work/scripts/actor_gate.py
+
       # Runtime-guard перед созданием токена: списки репозиториев считает
       # work/scripts/resolve_token_repos.py (валидация owner/name + immune-list),
       # а не shell-подстановка в YAML. Immune-репозитории (fah-verify,
@@ -219,9 +246,8 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
         run: |
-          # Issue-less прогон не трогает issue-репо: список для (не
-          # создаваемого) issue-токена сходится с target, чтобы resolver не
-          # падал на пустом. Issue-путь передаёт issue_repo явно.
+          # Issue-путь передаёт issue_repo явно (plan отклоняет пустой);
+          # fallback на target -- защита от пустого входа, не режим.
           issue_repo="${ISSUE_REPO:-$TARGET_REPO}"
           target=$(python3 work/scripts/resolve_token_repos.py \
             --target-repo "$TARGET_REPO" \
@@ -250,7 +276,6 @@ jobs:
 
       - name: Issue token
         id: issue-token
-        if: steps.mode.outputs.mode == 'issue'
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -259,35 +284,7 @@ jobs:
           repositories: ${{ steps.resolve.outputs.issue }}
           permission-issues: write
 
-      # Issue-less: спека -- недоверенный ввод, но валидируется ДО checkout'а
-      # и до любых App-токенов кроме target-read. task_spec.py отдаёт только
-      # нормализованные поля (repo/head_ref/head_sha/pr), значения не эхуются.
-      - name: Materialize and validate task spec
-        id: spec
-        if: steps.mode.outputs.mode == 'task'
-        env:
-          TASK_SPEC: ${{ inputs.task_spec }}
-          TARGET_REPO: ${{ inputs.target_repo }}
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          if [ -f "$TASK_SPEC" ]; then
-            cp -- "$TASK_SPEC" out/task-spec.input.json
-          else
-            printf '%s' "$TASK_SPEC" > out/task-spec.input.json
-          fi
-          python3 work/scripts/task_spec.py validate \
-            --spec out/task-spec.input.json \
-            --out-dir out \
-            --expected-owner "$GITHUB_REPOSITORY_OWNER" >> "$GITHUB_OUTPUT"
-          spec_repo="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["repo"])' out/task-spec.json)"
-          if [ "$spec_repo" != "$TARGET_REPO" ]; then
-            echo "::error::task spec repo $spec_repo does not match target_repo $TARGET_REPO" >&2
-            exit 1
-          fi
-
       - name: Checkout target at base SHA
-        if: steps.mode.outputs.mode == 'issue'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.target_repo }}
@@ -295,36 +292,6 @@ jobs:
           token: ${{ steps.target-token.outputs.token }}
           path: target
           persist-credentials: false
-
-      # PR-контур: чекаутим живую ветку PR по head_ref из спеки (meta-review
-      # без head_ref -- refs/pull/<pr>/head). Точный head проверяется ниже.
-      - name: Checkout PR head branch
-        if: steps.mode.outputs.mode == 'task'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: ${{ inputs.target_repo }}
-          ref: ${{ steps.spec.outputs.checkout_ref }}
-          token: ${{ steps.target-token.outputs.token }}
-          path: target
-          persist-credentials: false
-
-      - name: Verify exact PR head
-        if: steps.mode.outputs.mode == 'task'
-        env:
-          EXPECTED: ${{ steps.spec.outputs.head_sha }}
-          BASE_SHA: ${{ inputs.base_sha }}
-        run: |
-          set -euo pipefail
-          actual="$(git -C target rev-parse HEAD)"
-          if [ "$actual" != "$EXPECTED" ]; then
-            echo "::error::checked-out head $actual != spec head_sha $EXPECTED (branch moved or spec is stale)" >&2
-            exit 1
-          fi
-          if [ -n "$BASE_SHA" ] && [ "$actual" != "$BASE_SHA" ]; then
-            echo "::error::checked-out head $actual != base_sha input $BASE_SHA (exact head required)" >&2
-            exit 1
-          fi
-          echo "exact head verified: $actual"
 
       # Harness² (T122): candidate_report.py живёт в fah-shell. Источник
       # явный (репозиторий + закреплённый SHA), а не «что-то в PATH»;
@@ -363,7 +330,6 @@ jobs:
           }
 
       - name: Build prompt
-        if: steps.mode.outputs.mode == 'issue'
         env:
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           TARGET: ${{ inputs.target }}
@@ -422,7 +388,6 @@ jobs:
       - name: Report agent started
         # Наблюдаемость не должна блокировать саму модель: при сбое API
         # прогресс-комментарий обновится позже из notify.
-        if: steps.mode.outputs.mode == 'issue'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
@@ -733,7 +698,6 @@ jobs:
           TARGET: ${{ inputs.target }}
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}
-          TASK_SPEC: ${{ steps.mode.outputs.mode == 'task' && 'out/task-spec.json' || '' }}
           VERIFY_JSON: ${{ inputs.verify_json }}
           # P5.5: хендофф между маршрутами — часть инструкций, поэтому язык
           # хендоффа должен совпадать с языком промпта.
@@ -783,7 +747,6 @@ jobs:
             exit 2
           fi
           echo "subagent max parallel: ${HARNESS_SUBAGENT_MAX_PARALLEL}"
-          export EXPECTED_HEAD="$BASE_SHA"
           bash work/scripts/run_agent.sh \
             "$PWD/target" \
             "$PWD/workspace" \
@@ -792,8 +755,7 @@ jobs:
             "$TARGET" \
             "$ISSUE" \
             "$BASE_SHA" \
-            "$VERIFY_JSON" \
-            "$TASK_SPEC"
+            "$VERIFY_JSON"
 
       - name: Stop FreeLLMAPI router
         # Убираем за роутером и после успеха, и после падения Start (контейнер
