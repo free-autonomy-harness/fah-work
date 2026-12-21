@@ -36,13 +36,13 @@ sys.path.insert(0, str(WORK_ROOT / "scripts"))
 import structured_memory as memory  # noqa: E402
 
 # sha256 of canonical fah-shell scripts/structured_memory.py with T123
-# provenance (fah-shell#45 content; same bytes at aacd0f1 and bb0e6257).
+# provenance and the fah-shell#50 ttl_days clamp.
 # Content pin: no fah-shell head SHA is recorded here on purpose.
 EXPECTED_SHA256 = (
-    "f2100a383ffa9d34fc4293e4b3efd7c81bb413dde68b911c85bf57ecbaa20167"
+    "a23d99d3724907a6fe8db50b79edb7537886ea5d5a55640bc3ce50fe67887316"
 )
 # Reviewed bytes of this work copy (retrieval subset of the pin above).
-WORK_SHA256 = "4c5ce8b83a153924a554dca0741a64987c04164b194c931d0d4302e40976633a"
+WORK_SHA256 = "7140d40aced9977770b460930c8e10bd819b1bd6269d3c5de0afa6ec27fb1c83"
 
 # Schema surface of the canonical copy pinned by EXPECTED_SHA256.
 CANONICAL_REQUIRED = {

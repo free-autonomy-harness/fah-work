@@ -253,7 +253,16 @@ def eligible_lessons(
             skip("superseded")
             continue
         if "ttl_days" in lesson:
-            if now - created > timedelta(days=int(lesson["ttl_days"])):
+            # ttl_days схемно positive int БЕЗ верхней границы, а timedelta
+            # вмещает максимум 999999999 дней: больший ttl клампится к
+            # timedelta.max («не истекает»), а не роняет весь retrieve
+            # OverflowError. Кламп, а не skip("invalid"): урок с огромным ttl
+            # не должен становиться GC-кандидатом и удаляться из снапшота.
+            try:
+                ttl = timedelta(days=int(lesson["ttl_days"]))
+            except OverflowError:
+                ttl = timedelta.max
+            if now - created > ttl:
                 skip("expired")
                 continue
         else:
