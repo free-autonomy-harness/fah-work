@@ -477,7 +477,37 @@ class RunAgentShTest(unittest.TestCase):
 
 
 class AgentWorkflowSubagentParallelTest(unittest.TestCase):
-    """P3: параллелизм субагентов из vars (input убран ради лимита 10); выключателей в v1 нет."""
+    """P3: параллелизм субагентов из vars; issue-интерфейс не ломается лимитом inputs.
+
+    ``subagent_max_parallel`` — единственный dispatch-input, ушедший в vars:
+    у workflow_dispatch жёсткий лимит 10 inputs, а слот нужен task_spec. Это
+    единственное изменение issue-интерфейса: остальные inputs, их defaults и
+    required-флаги зафиксированы ниже, а дефолт значения прежний (4).
+    """
+
+    # Issue-путь: все dispatch-inputs, кроме переехавшего в vars
+    # subagent_max_parallel. required — как в этом PR (issue/issue_repo стали
+    # optional для task-режима, остальные прежние).
+    ISSUE_PATH_INPUTS = {
+        "target": True,
+        "issue": False,
+        "base_sha": True,
+        "issue_repo": False,
+        "target_repo": True,
+        "verify_json": False,
+        "memory_mode": False,
+        "key_slot": False,
+        "llm": False,
+    }
+    INPUT_DEFAULTS = {
+        "issue": "",
+        "issue_repo": "",
+        "task_spec": "",
+        "verify_json": "[]",
+        "memory_mode": "shadow",
+        "key_slot": "",
+        "llm": "",
+    }
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -488,22 +518,41 @@ class AgentWorkflowSubagentParallelTest(unittest.TestCase):
         cls.on = cls.doc.get("on", cls.doc.get(True))
         cls.steps = cls.doc["jobs"]["agent"]["steps"]
 
-    def test_default_keeps_current_parallelism(self) -> None:
-        # input убран (workflow_dispatch держит максимум 10 inputs под
-        # task_spec), значение живёт в vars с прежним дефолтом 4.
-        self.assertNotIn("subagent_max_parallel", self.on["workflow_dispatch"]["inputs"])
+    def test_input_moved_to_vars_keeps_issue_contract_and_limit(self) -> None:
+        inputs = self.on["workflow_dispatch"]["inputs"]
+        # Жёсткий лимит GitHub и причина переезда: слот занят task_spec.
+        self.assertEqual(len(inputs), 10)
+        self.assertIn("task_spec", inputs)
+        self.assertNotIn("subagent_max_parallel", inputs)
+        for name, required in self.ISSUE_PATH_INPUTS.items():
+            with self.subTest(input=name):
+                self.assertIn(name, inputs)
+                self.assertEqual(bool(inputs[name].get("required")), required)
+        self.assertEqual(
+            {name: spec.get("default") for name, spec in inputs.items() if "default" in spec},
+            self.INPUT_DEFAULTS,
+        )
 
     def test_run_step_passes_parallelism_through_env(self) -> None:
         run_step = next(
             step for step in self.steps
             if step.get("name") == "Run Hermes model chain"
         )
+        # vars первый источник, литерал '4' — fallback (прежний дефолт input).
         self.assertEqual(
             run_step["env"]["HARNESS_SUBAGENT_MAX_PARALLEL"],
             "${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}",
         )
         # Значение не подставляется в bash напрямую.
         self.assertNotIn("${{ inputs.", run_step["run"])
+
+    def test_invalid_parallelism_still_fails_closed(self) -> None:
+        run_step = next(
+            step for step in self.steps
+            if step.get("name") == "Run Hermes model chain"
+        )
+        self.assertIn('^[1-9][0-9]*$', run_step["run"])
+        self.assertIn("exit 2", run_step["run"])
 
     def test_no_subagent_off_switches_in_v1(self) -> None:
         keys = set(self.doc["jobs"]["agent"].get("env") or {})

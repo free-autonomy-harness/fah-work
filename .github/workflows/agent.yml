@@ -722,7 +722,10 @@ jobs:
           # Переменная нужна только для аварийного single-model override.
           HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || '' }}
           # P3: параллелизм субагентов (монитор в run_agent.sh). Выключателей
-          # субагентов в v1 нет — только размер пула.
+          # субагентов в v1 нет — только размер пула. Input subagent_max_parallel
+          # удалён из workflow_dispatch: жёсткий лимит GitHub — 10 inputs, а слот
+          # нужен task_spec; core/dispatch этот input никогда не передавал.
+          # Дефолт прежний (4); значение задаётся repo variable для всех прогонов.
           HARNESS_SUBAGENT_MAX_PARALLEL: ${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}
           TARGET: ${{ inputs.target }}
           ISSUE: ${{ inputs.issue }}
