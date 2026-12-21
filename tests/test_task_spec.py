@@ -488,7 +488,7 @@ class FromReviewFixCliTest(unittest.TestCase):
             self.assertNotIn("evil", stderr)
 
 
-
+class GarbageTest(unittest.TestCase):
     def assert_rejected(self, payload: object, *, contains: str = "") -> str:
         with self.assertRaises(task_spec.TaskSpecError) as ctx:
             task_spec.normalize_task_spec(payload, expected_owner=OWNER)
