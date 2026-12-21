@@ -42,10 +42,11 @@ UNKNOWN_COST_STATUSES = frozenset({"unknown", "unavailable", "none"})
 
 
 def _safe_int(value: Any) -> int:
-    """int без исключений: число/строка → int, мусор/None → 0."""
+    """int без исключений: число/строка → int, мусор/None/inf → 0."""
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: JSON-число 1e400 приходит как inf, int(inf) падает.
         return 0
 
 
@@ -55,7 +56,8 @@ def _safe_optional_float(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: целое больше float-range (JSON-число из многих цифр).
         return None
     if not math.isfinite(parsed) or parsed < 0:
         return None
@@ -74,7 +76,13 @@ def _pick(data: dict[str, Any], *keys: str) -> Any:
 def _opt_int(data: dict[str, Any], *keys: str) -> int | None:
     """Число или None, если провайдер поле не прислал (важно не путать с 0)."""
     value = _pick(data, *keys)
-    return None if value is None else _safe_int(value)
+    if value is None:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        # inf/NaN из JSON (1e400, литералы Infinity) — это «неизвестно»,
+        # а не честный 0 токенов.
+        return None
+    return _safe_int(value)
 
 
 def _route_from_name(name: str) -> str:

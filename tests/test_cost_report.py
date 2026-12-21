@@ -212,6 +212,23 @@ class SummarizeTest(unittest.TestCase):
             self.assertEqual(row["estimated_cost_usd"], 0.5)
             self.assertEqual(row["failure"], "42")
 
+    def test_load_usage_hostile_numbers_do_not_crash(self) -> None:
+        """inf/NaN/гигантские JSON-числа → unknown, не OverflowError."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage-hostile.json"
+            path.write_text(
+                '{"api_calls": 1e400, "input_tokens": Infinity, '
+                '"output_tokens": NaN, "estimated_cost": 1' + "0" * 400 + "}",
+                encoding="utf-8",
+            )
+            row = cost_report.load_usage(path)
+        self.assertEqual(row["api_calls"], 0)
+        self.assertEqual(row["input_tokens"], 0)
+        self.assertEqual(row["output_tokens"], 0)
+        self.assertFalse(row["tokens_known"])
+        self.assertIsNone(row["estimated_cost_usd"])
+        self.assertFalse(row["cost_reported"])
+
 
 class RenderTest(unittest.TestCase):
     """render_markdown(): totals, отсутствие секретов, ссылка на прогон."""
