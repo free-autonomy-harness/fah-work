@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import uuid
@@ -225,11 +226,23 @@ def _validate_request(d: dict) -> SubagentRequest:
     if not isinstance(context, str):
         raise ValueError("context must be string")
     timeout = d.get("timeout_seconds")
-    if timeout is not None and (not isinstance(timeout, int) or timeout <= 0):
-        raise ValueError("Field 'timeout_seconds' must be positive int or null")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ValueError("Field 'timeout_seconds' must be positive int or null")
+        try:
+            float(timeout)
+        except OverflowError:
+            raise ValueError("Field 'timeout_seconds' is too large") from None
     deadline = d.get("deadline_epoch")
-    if deadline is not None and not isinstance(deadline, (int, float)):
-        raise ValueError("deadline_epoch must be number or null")
+    if deadline is not None:
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+            raise ValueError("deadline_epoch must be number or null")
+        try:
+            deadline_value = float(deadline)
+        except OverflowError:
+            raise ValueError("deadline_epoch is too large") from None
+        if not math.isfinite(deadline_value):
+            raise ValueError("deadline_epoch must be a finite number")
     role = d.get("role", "") or ""
     if not isinstance(role, str):
         raise ValueError("role must be string")
@@ -298,8 +311,15 @@ def invalid_requests(workspace: Path) -> list[tuple[str, str, str]]:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 route_id = str(raw.get("route_id") or "")
+                if raw.get("id") != request_id:
+                    # request.json должен лежать в каталоге своего id: иначе
+                    # ответ уходит в чужой каталог, а исходный запрос вечно
+                    # обрабатывается заново.
+                    raise ValueError(
+                        f"request id {raw.get('id')!r} does not match directory {request_id!r}"
+                    )
             _validate_request(raw)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             broken.append((request_id, route_id, str(exc)))
     return broken
 
@@ -328,7 +348,7 @@ def pending_requests(workspace: Path) -> list[SubagentRequest]:
     for path in sorted(root.glob("req-*/request.json")):
         try:
             requests.append(_validate_request(json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (OSError, json.JSONDecodeError, ValueError, RecursionError):
             continue
     return requests
 
@@ -340,7 +360,7 @@ def read_request(workspace: Path, request_id: str = "") -> Optional[SubagentRequ
             return None
         try:
             return _validate_request(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (OSError, json.JSONDecodeError, ValueError, RecursionError):
             return None
     pending = pending_requests(workspace)
     return pending[0] if pending else None
@@ -361,7 +381,7 @@ def read_response(workspace: Path, request_id: str = "") -> Optional[SubagentRes
             continue
         try:
             return _validate_response(json.loads(path.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (OSError, json.JSONDecodeError, ValueError, RecursionError):
             continue
     return None
 

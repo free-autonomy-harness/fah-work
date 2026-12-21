@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import signal
 import subprocess
@@ -28,6 +29,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.subagent_protocol import (  # noqa: E402
+    QUEUE_DIR,
     RoleError,
     SelfCallError,
     SubagentRequest,
@@ -43,6 +45,8 @@ from scripts.subagent_protocol import (  # noqa: E402
 DEFAULT_CHAIN = Path(__file__).with_name("model_chain.json")
 ONCE = Path(__file__).with_name("subagent_once.py")
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
+# Ошибки чтения chain-файла: враждебный JSON не должен выходить трейсбеком.
+_CHAIN_ERRORS = (OSError, ValueError, json.JSONDecodeError, RecursionError)
 
 # Прямой SubQ-маршрут общего chain: свой OpenAI-compatible endpoint и ключ
 # строго из key_env маршрута, независимо от HERMES_BASE_URL/роутера.
@@ -61,9 +65,29 @@ def subq_base_url() -> str:
     return raw
 
 
-def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
+def _load_chain(path: Path = DEFAULT_CHAIN) -> list[dict[str, Any]]:
+    """Прочитать chain-файл: JSON-список объектов-маршрутов.
+
+    Битый JSON, не-список и не-объект в списке одинаково fail-closed:
+    ValueError с понятным сообщением вместо AttributeError из глубины.
+    """
     chain = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(chain, list) or not chain:
+    if not isinstance(chain, list):
+        raise ValueError(f"model chain must be a list: {path}")
+    routes: list[dict[str, Any]] = []
+    for index, route in enumerate(chain):
+        if not isinstance(route, dict):
+            raise ValueError(
+                f"model chain route #{index} must be an object, "
+                f"got {type(route).__name__}: {path}"
+            )
+        routes.append(route)
+    return routes
+
+
+def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
+    chain = _load_chain(path)
+    if not chain:
         raise ValueError(f"empty model chain: {path}")
     models = [str(route.get("model") or "") for route in chain]
     if any(not model for model in models):
@@ -73,11 +97,8 @@ def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
 
 def load_chain_routes(path: Path = DEFAULT_CHAIN) -> dict[str, str]:
     """Имя маршрута → модель. По route_id восстанавливаем модель прогона."""
-    chain = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(chain, list):
-        raise ValueError(f"model chain must be a list: {path}")
     routes: dict[str, str] = {}
-    for route in chain:
+    for route in _load_chain(path):
         name = str(route.get("name") or "")
         model = str(route.get("model") or "")
         if name and model:
@@ -96,13 +117,9 @@ def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, Any]]:
     Маршрут с чужим key_env для своего provider — ошибка chain, а не тихая
     подмена ключа: subq обязан ходить SUBQ_API_KEY, nvidia — NVIDIA_API_KEY.
     """
-    chain = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(chain, list):
-        raise ValueError(f"model chain must be a list: {path}")
+    chain = _load_chain(path)
     specs: dict[str, dict[str, Any]] = {}
     for route in chain:
-        if not isinstance(route, dict):
-            continue
         model = str(route.get("model") or "")
         if not model:
             continue
@@ -120,6 +137,32 @@ def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, Any]]:
             "preflight_params": dict(preflight) if isinstance(preflight, dict) else {},
         }
     return specs
+
+
+def _token_count(value: Any) -> int | None:
+    """Токены из ответа API: только неотрицательное целое, иначе «н/д».
+
+    Провайдер (или роутер) может прислать строку, dict, NaN/Infinity или
+    отрицательное число: учёт не должен падать и не должен занижать счёт.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return count if count >= 0 else None
+
+
+def _deadline_number(value: Any) -> float | None:
+    """Число из очереди → float для deadline; nan/inf/огромный int отбрасываем."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 class SubagentMonitor:
@@ -171,7 +214,7 @@ class SubagentMonitor:
         # вручную (caller_model в JSON может быть не указан).
         try:
             self.routes = dict(routes) if routes is not None else load_chain_routes()
-        except (OSError, ValueError, json.JSONDecodeError):
+        except _CHAIN_ERRORS:
             self.routes = {}
         # Модель → provider/key_env маршрута: endpoint выбирается по модели,
         # а не один на весь монитор.
@@ -179,7 +222,7 @@ class SubagentMonitor:
             self.route_specs = (
                 dict(route_specs) if route_specs is not None else load_chain_specs()
             )
-        except (OSError, ValueError, json.JSONDecodeError):
+        except _CHAIN_ERRORS:
             self.route_specs = {}
         self.model = self.models[0]
         self.last_model = ""
@@ -229,14 +272,14 @@ class SubagentMonitor:
             )
             row["api_calls"] += 1
             if isinstance(usage, dict):
-                inp = usage.get("prompt_tokens", usage.get("input_tokens"))
-                out = usage.get("completion_tokens", usage.get("output_tokens"))
+                inp = _token_count(usage.get("prompt_tokens", usage.get("input_tokens")))
+                out = _token_count(usage.get("completion_tokens", usage.get("output_tokens")))
                 if inp is not None or out is not None:
                     row["tokens_known"] = True
                     if inp is not None:
-                        row["input_tokens"] += int(inp)
+                        row["input_tokens"] += inp
                     if out is not None:
-                        row["output_tokens"] += int(out)
+                        row["output_tokens"] += out
             if self.usage_dir is not None:
                 try:
                     self.usage_dir.mkdir(parents=True, exist_ok=True)
@@ -347,11 +390,17 @@ class SubagentMonitor:
     def _deadline(self, request: SubagentRequest) -> float:
         candidates = []
         if request.deadline_epoch:
-            candidates.append(float(request.deadline_epoch))
+            epoch = _deadline_number(request.deadline_epoch)
+            if epoch is not None:
+                candidates.append(epoch)
         if request.timeout_seconds:
-            candidates.append(time.time() + request.timeout_seconds)
+            timeout_seconds = _deadline_number(request.timeout_seconds)
+            if timeout_seconds is not None:
+                candidates.append(time.time() + timeout_seconds)
         if self.default_timeout:
-            candidates.append(time.time() + self.default_timeout)
+            default_timeout = _deadline_number(self.default_timeout)
+            if default_timeout is not None:
+                candidates.append(time.time() + default_timeout)
         # Без route deadline и явного timeout не ставим искусственные 120 секунд.
         return min(candidates) if candidates else float("inf")
 
@@ -548,6 +597,19 @@ class SubagentMonitor:
         self._record(request, response, started)
         print(f"[subagent-monitor] Request {request.id} ({request.type}) {response.status}")
 
+    def _quarantine_request(self, workspace: Path, request_id: str) -> bool:
+        """Убрать из очереди request.json с невалидным именем каталога.
+
+        Ответить на такой запрос нельзя: write_response требует валидный id.
+        Переименовываем файл, чтобы poll-цикл не повторял ошибку бесконечно.
+        """
+        path = workspace / QUEUE_DIR / request_id / "request.json"
+        try:
+            path.replace(path.with_name("request.json.invalid"))
+        except OSError:
+            return False
+        return True
+
     def _reject_invalid(self, workspace: Path) -> None:
         """Fail-closed на невалидные запросы (например, неизвестный тег роли).
 
@@ -555,13 +617,30 @@ class SubagentMonitor:
         deadline. Поэтому пишем явный failed-ответ с причиной.
         """
         for request_id, route_id, error in invalid_requests(workspace):
-            write_response(
-                workspace,
-                SubagentResponse(
-                    id=request_id, status="failed", route_id=route_id,
-                    error=f"invalid subagent request: {error}",
-                ),
-            )
+            try:
+                write_response(
+                    workspace,
+                    SubagentResponse(
+                        id=request_id, status="failed", route_id=route_id,
+                        error=f"invalid subagent request: {error}",
+                    ),
+                )
+            except ValueError as exc:
+                # Имя каталога очереди не является валидным id: ответить
+                # некому и нечем. Карантин вместо вечного повтора и падения.
+                quarantined = self._quarantine_request(workspace, request_id)
+                print(
+                    f"[subagent-monitor] Cannot reject invalid request {request_id!r}: {exc}"
+                    f" (quarantined: {quarantined})",
+                    file=sys.stderr,
+                )
+                continue
+            except OSError as exc:
+                print(
+                    f"[subagent-monitor] Cannot write rejection for {request_id!r}: {exc}",
+                    file=sys.stderr,
+                )
+                continue
             clear_request(workspace, request_id)
             print(
                 f"[subagent-monitor] Rejected invalid request {request_id}: {error}",
@@ -635,7 +714,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="", help="optional single-model override from chain")
     parser.add_argument("--poll-interval", type=float, default=0.5)
     parser.add_argument("--timeout", type=int, default=0, help="optional cap; 0 = route deadline")
-    parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("HARNESS_SUBAGENT_MAX_PARALLEL", "4")))
+    # default передаём строкой: argparse сам применяет type=int, поэтому
+    # мусор в env даёт чистую usage-ошибку, а не трейсбек из int().
+    parser.add_argument("--max-parallel", type=int, default=os.environ.get("HARNESS_SUBAGENT_MAX_PARALLEL", "4"))
     parser.add_argument("--stats-file", default="")
     parser.add_argument("--usage-dir", default="", help="куда писать usage-subagent-<model>.json для cost-отчёта")
     parser.add_argument("--base-repo", default="", help="checkout target-репозитория с .git (для роли coding)")
@@ -660,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
         chain_models = load_chain_models(chain_path)
         chain_routes = load_chain_routes(chain_path)
         chain_specs = load_chain_specs(chain_path)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except _CHAIN_ERRORS as exc:
         print(f"Error: cannot load subagent chain: {exc}", file=sys.stderr)
         return 1
     # Полная цепочка — allow-list для ролевых вызовов: сужение через --model
