@@ -61,6 +61,54 @@ class RunStreamingJoinTest(unittest.TestCase):
                 self.assertIn("keeps stdout/stderr open", captured.getvalue())
 
 
+class RunStreamingDecodingTest(unittest.TestCase):
+    """Невалидный UTF-8 в выводе контейнера не должен терять вывод и убивать процесс."""
+
+    @staticmethod
+    def run_child(script: str, timeout: int = 10) -> subprocess.CompletedProcess[str]:
+        return run_chain.run_streaming([sys.executable, "-c", script], timeout=timeout)
+
+    def test_invalid_utf8_is_replaced_not_dropped(self) -> None:
+        script = (
+            "import sys\n"
+            "sys.stdout.buffer.write(b'begin \\xff mid\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "print('after')\n"
+        )
+        proc = self.run_child(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Без фикса pump умирал на первой строке: stdout пуст целиком.
+        self.assertIn("begin", proc.stdout)
+        self.assertIn("after", proc.stdout)
+        self.assertIn("\ufffd", proc.stdout)
+
+    def test_invalid_utf8_does_not_kill_child_with_broken_pipe(self) -> None:
+        """Больше буфера пайпа: без фикса ребёнок умирает на BrokenPipe."""
+        script = (
+            "import sys\n"
+            "sys.stdout.buffer.write(b'\\xff first\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stdout.write('x' * (256 * 1024) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "print('tail')\n"
+        )
+        proc = self.run_child(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("tail", proc.stdout)
+
+    def test_invalid_utf8_on_stderr_is_replaced(self) -> None:
+        script = (
+            "import sys\n"
+            "sys.stderr.buffer.write(b'err \\xfe line\\n')\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.exit(2)\n"
+        )
+        proc = self.run_child(script)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("err", proc.stderr)
+        self.assertIn("\ufffd", proc.stderr)
+
+
 class KillContainerTimeoutTest(unittest.TestCase):
     def test_kill_container_passes_timeout(self) -> None:
         completed = subprocess.CompletedProcess(args=[], returncode=0, stdout="c1\n", stderr="")

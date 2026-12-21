@@ -496,9 +496,16 @@ def run_streaming(
     строка обновляет `activity_state["last_activity"]` (epoch seconds), а
     собранный вывод и код возврата совпадают с subprocess.run.
     """
+    # Контейнер может выдать не-UTF-8 байты (бинарный вывод инструмента,
+    # файл в другой кодировке): со строгим декодированием pump-поток умирал
+    # на UnicodeDecodeError, его finally закрывал пайп, и процесс получал
+    # BrokenPipeError, а весь вывод маршрута терялся молча. errors="replace"
+    # сохраняет остаток вывода и не убивает процесс.
     proc = subprocess.Popen(
         cmd,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
