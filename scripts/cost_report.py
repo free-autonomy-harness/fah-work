@@ -82,7 +82,9 @@ def _opt_int(data: dict[str, Any], *keys: str) -> int | None:
         # inf/NaN из JSON (1e400, литералы Infinity) — это «неизвестно»,
         # а не честный 0 токенов.
         return None
-    return _safe_int(value)
+    parsed = _safe_int(value)
+    # Отрицательные токены невозможны: это «неизвестно», а не минус в сумме.
+    return parsed if parsed >= 0 else None
 
 
 def _route_from_name(name: str) -> str:
@@ -106,11 +108,12 @@ def load_usage(path: Path) -> dict[str, Any]:
     path = Path(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError: патологически вложенный JSON не роняет отчёт.
         return {}
     if not isinstance(data, dict):
         return {}
-    api_calls = _safe_int(_pick(data, "api_calls"))
+    api_calls = max(_safe_int(_pick(data, "api_calls")), 0)
     input_tokens = _opt_int(data, "input_tokens", "prompt_tokens")
     output_tokens = _opt_int(data, "output_tokens", "completion_tokens")
     raw_cost = _pick(data, "estimated_cost", "estimated_cost_usd")
@@ -181,7 +184,7 @@ def _load_meta(directory: Path) -> dict[str, Any]:
     """meta.json из каталога артефакта: status, route, model, число attempts."""
     try:
         data = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -244,10 +247,15 @@ def summarize(directory: Path) -> dict[str, Any]:
 
 def _cell(value: Any) -> str:
     """Ячейка таблицы без поломок markdown: без | и переводов строк, с лимитом длины."""
-    text = str(value or "").strip() or "—"
+    text = _safe_text(str(value or "").strip() or "—")
     for ch in ("|", "\r", "\n"):
         text = text.replace(ch, " ")
     return text[:CELL_CHARS]
+
+
+def _safe_text(text: str) -> str:
+    """Текст, безопасный для печати/записи: lone surrogates → \\udXXX escape."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _fmt_cost(value: Any, status: str = "", *, reported: bool = True) -> str:
@@ -344,8 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(markdown, encoding="utf-8")
-    print(markdown, end="")
+        out_path.write_text(markdown, encoding="utf-8", errors="backslashreplace")
+    print(_safe_text(markdown), end="")
     return 0
 
 

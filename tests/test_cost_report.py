@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -229,6 +231,33 @@ class SummarizeTest(unittest.TestCase):
         self.assertIsNone(row["estimated_cost_usd"])
         self.assertFalse(row["cost_reported"])
 
+    def test_deep_json_in_usage_and_meta_is_skipped(self) -> None:
+        """Патологическая вложенность → пропуск, не RecursionError."""
+        deep = "[" * 200_000 + "]" * 200_000
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "usage-deep.json").write_text(deep, encoding="utf-8")
+            (directory / "meta.json").write_text(deep, encoding="utf-8")
+            summary = cost_report.summarize(directory)
+        # Битый usage даёт пустую строку с нулями (документированное поведение),
+        # а не исключение; meta.json тоже молча пропускается.
+        self.assertEqual(len(summary["rows"]), 1)
+        self.assertEqual(summary["rows"][0]["route"], "deep")
+        self.assertEqual(summary["rows"][0]["api_calls"], 0)
+        self.assertEqual(summary["meta"], {})
+
+    def test_negative_counts_are_not_summed(self) -> None:
+        """Отрицательные calls/tokens невозможны: 0/unknown, не минус."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage-negative.json"
+            write_json(path, {"api_calls": -5, "input_tokens": -7,
+                              "output_tokens": -9})
+            row = cost_report.load_usage(path)
+        self.assertEqual(row["api_calls"], 0)
+        self.assertEqual(row["input_tokens"], 0)
+        self.assertEqual(row["output_tokens"], 0)
+        self.assertFalse(row["tokens_known"])
+
 
 class RenderTest(unittest.TestCase):
     """render_markdown(): totals, отсутствие секретов, ссылка на прогон."""
@@ -357,6 +386,23 @@ class CliTest(unittest.TestCase):
             self.assertIn("Прогон: https://example.test/runs/1", proc.stdout)
             # файл — тот же markdown, что и в stdout
             self.assertEqual(out_file.read_text(encoding="utf-8"), proc.stdout)
+
+    def test_lone_surrogate_is_printed_and_written_safely(self) -> None:
+        """Lone surrogate (U+D800) в данных: stdout и --out файл получают escape, не падение."""
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "artifact"
+            artifact.mkdir()
+            out_file = Path(tmp) / "cost.md"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cost_report.main([
+                    "--artifact-dir", str(artifact),
+                    "--work-run-url", "https://example.test/" + chr(0xD800),
+                    "--out", str(out_file),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("\\ud800", out.getvalue())
+            self.assertIn("\\ud800", out_file.read_text(encoding="utf-8"))
 
 
     def test_missing_usage_is_not_rendered_as_zero(self) -> None:
