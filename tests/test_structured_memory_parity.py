@@ -16,14 +16,14 @@ move when a pin is bumped, so the loop is gone: a locator/comment update on
 either side never requires a change here.
 WORK_SHA256 pins the reviewed work bytes: any change to this copy must come
 with a fresh review of the canonical delta, and it is the only pin consulted
-when no sibling checkout exists. When the sibling IS present it is the live
-source of truth: the shared schema surface (SURFACE_NAMES) and the top-level
-name subset are compared against it, and EXPECTED_SHA256 is diagnostic only
-(a stale pin is logged, never a failure) - the canonical changes often and a
-hardcoded content pin churned on every fah-shell change. Fail-closed is kept:
-a missing/unreadable/unparseable copy, a mismatched surface or an explicit
-FAH_SHELL_DIR that does not exist fails; only a genuinely absent sibling
-directory skips.
+when no sibling checkout exists. A sibling checkout that IS present must match
+EXPECTED_SHA256 exactly: a mismatch (canonical drift or a foreign checkout)
+fails the guard - the content pin is a gate, not a diagnostic. The shared
+schema surface (SURFACE_NAMES) and the top-level name subset are checked too,
+so a failure says which part of the canon moved. Fail-closed: a missing,
+unreadable or unparseable copy, a mismatched surface, a stale pin or an
+explicit FAH_SHELL_DIR that does not exist fails; only a genuinely absent
+sibling directory skips.
 """
 
 import ast
@@ -43,9 +43,12 @@ sys.path.insert(0, str(WORK_ROOT / "scripts"))
 
 import structured_memory as memory  # noqa: E402
 
-# sha256 of canonical fah-shell scripts/structured_memory.py with T123
-# provenance and the fah-shell#50 ttl_days clamp.
-# Content pin: no fah-shell head SHA is recorded here on purpose.
+# sha256 of canonical fah-shell scripts/structured_memory.py at
+# fah-shell origin/main (9ef08e1; fah-shell#45/T123 provenance with the
+# tightened provenance.issue validation). Content pin: no fah-shell head SHA
+# is recorded here on purpose. It GATES whenever a sibling checkout is
+# present: bump it only after reviewing the canonical delta (a stale pin is a
+# failure, not a note). WORK_SHA256 below gates when no sibling is available.
 EXPECTED_SHA256 = (
     "a23d99d3724907a6fe8db50b79edb7537886ea5d5a55640bc3ce50fe67887316"
 )
@@ -68,6 +71,8 @@ SURFACE_NAMES = (
     "REQUIRED", "ALLOWED", "TEXT_FIELDS", "PROVENANCE_ALLOWED",
     "OUTCOME_COUNTS", "OUTCOME_FLAGS",
 )
+
+_MISSING = object()
 
 
 def _literal(node: ast.AST, namespace: dict[str, object]) -> object:
@@ -105,11 +110,20 @@ def _source_surface(source: str) -> dict[str, object]:
 
 
 def _surface_digest(surface: dict[str, object]) -> str:
-    """sha256 of the canonical surface (set/tuple ordering normalized)."""
-    payload = {
-        name: sorted(value) if isinstance(value, (set, tuple, list)) else value
-        for name, value in sorted(surface.items())
-    }
+    """sha256 of the canonical surface, sensitive to type and tuple order.
+
+    Sets are unordered by definition, so only sets are sorted; tuples and
+    lists keep their order, and the container type is part of the payload
+    (set vs tuple vs list is a real schema change, not noise).
+    """
+    payload = {}
+    for name, value in sorted(surface.items()):
+        if isinstance(value, (set, frozenset)):
+            payload[name] = {"type": type(value).__name__, "values": sorted(value)}
+        elif isinstance(value, (tuple, list)):
+            payload[name] = {"type": type(value).__name__, "values": list(value)}
+        else:
+            payload[name] = {"type": type(value).__name__, "value": value}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -153,7 +167,7 @@ class TestStructuredMemoryParity(unittest.TestCase):
         self.assertEqual(memory.REQUIRED, CANONICAL_REQUIRED)
         self.assertEqual(memory.ALLOWED, CANONICAL_ALLOWED)
 
-    def test_sibling_shell_copy_matches_live_canonical_when_present(self):
+    def test_sibling_shell_copy_matches_pinned_canonical_when_present(self):
         checkout, explicit = _shell_checkout_dir()
         sibling = checkout / "scripts" / "structured_memory.py"
         if explicit and not checkout.is_dir():
@@ -168,7 +182,6 @@ class TestStructuredMemoryParity(unittest.TestCase):
                 "work copy changed without a sibling checkout to compare against",
             )
             self.skipTest(f"shell checkout absent: {checkout}")
-        # Sibling есть: он источник истины, EXPECTED_SHA256 не гейт.
         self.assertTrue(
             sibling.is_file(), f"shell checkout present but copy missing: {sibling}"
         )
@@ -176,13 +189,6 @@ class TestStructuredMemoryParity(unittest.TestCase):
             raw = sibling.read_bytes()
         except OSError as exc:
             self.fail(f"shell copy is unreadable: {sibling}: {exc}")
-        live = hashlib.sha256(raw).hexdigest()
-        if live != EXPECTED_SHA256:
-            # Пин устарел после изменения канона: диагностика, не падение.
-            print(
-                f"note: EXPECTED_SHA256 is stale ({EXPECTED_SHA256[:12]}… != "
-                f"live {live[:12]}…); ignored while the sibling checkout is present"
-            )
         try:
             source = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -197,13 +203,34 @@ class TestStructuredMemoryParity(unittest.TestCase):
             [],
             f"canonical schema surface is incomplete ({sibling}): missing {missing}",
         )
-        work_surface = {name: getattr(memory, name) for name in SURFACE_NAMES}
+        work_surface: dict[str, object] = {}
+        work_missing = []
+        for name in SURFACE_NAMES:
+            value = getattr(memory, name, _MISSING)
+            if value is _MISSING:
+                work_missing.append(name)
+            else:
+                work_surface[name] = value
+        self.assertEqual(
+            work_missing,
+            [],
+            f"work copy is missing schema constants: {work_missing}",
+        )
         self.assertEqual(
             _surface_digest(work_surface),
             _surface_digest(shell_surface),
             "live schema surface differs from the work copy "
             f"({sibling}): work {_surface_digest(work_surface)[:12]}… != "
             f"shell {_surface_digest(shell_surface)[:12]}…",
+        )
+        live = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(
+            live,
+            EXPECTED_SHA256,
+            "sibling fah-shell copy content drifted from the pinned canonical "
+            f"copy ({sibling}): sha256 {live[:12]}… != {EXPECTED_SHA256[:12]}…. "
+            "Review the canonical delta and bump EXPECTED_SHA256; a foreign "
+            "checkout must not pass.",
         )
         work_names = _top_level_names(WORK_COPY.read_text(encoding="utf-8"))
         shell_names = _top_level_names(source)
@@ -221,13 +248,13 @@ class SiblingCheckoutStrictnessTest(unittest.TestCase):
     (среда без чекаута). Всё остальное — fail: чужой/битый/нечитаемый контент,
     пропавшая копия внутри существующего чекаута и явный FAH_SHELL_DIR на
     несуществующий путь (ошибка конфигурации, а не «среда без чекаута»).
-    Присутствующий sibling — источник истины: устаревший EXPECTED_SHA256
-    логируется, но не валит тест; без sibling гейтом остаётся WORK_SHA256.
+    Присутствующий sibling обязан совпадать с EXPECTED_SHA256: устаревший пин
+    или чужой контент валит тест. Без sibling гейтом остаётся WORK_SHA256.
     """
 
     GUARDED = (
         "TestStructuredMemoryParity."
-        "test_sibling_shell_copy_matches_live_canonical_when_present"
+        "test_sibling_shell_copy_matches_pinned_canonical_when_present"
     )
 
     def _run_guarded(self, shell_dir: Path | None) -> subprocess.CompletedProcess:
@@ -246,9 +273,13 @@ class SiblingCheckoutStrictnessTest(unittest.TestCase):
         )
 
     def _run_guarded_isolated(
-        self, work_source: str | None = None
+        self, work_source: str | None = None, shell_source: str | None = None
     ) -> subprocess.CompletedProcess:
-        """Прогон в изолированном дереве: рядом с «репо» нет fah-shell."""
+        """Прогон в изолированном дереве.
+
+        Без shell_source рядом с «репо» нет fah-shell (чекаут отсутствует);
+        с ним создаётся sibling-каталог с указанной копией канона.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             (root / "tests").mkdir(parents=True)
@@ -259,6 +290,12 @@ class SiblingCheckoutStrictnessTest(unittest.TestCase):
                 else work_source,
                 encoding="utf-8",
             )
+            if shell_source is not None:
+                shell_scripts = Path(tmp) / "fah-shell" / "scripts"
+                shell_scripts.mkdir(parents=True)
+                (shell_scripts / "structured_memory.py").write_text(
+                    shell_source, encoding="utf-8"
+                )
             shutil.copy2(
                 Path(__file__).resolve(),
                 root / "tests" / "test_structured_memory_parity.py",
@@ -300,8 +337,9 @@ class SiblingCheckoutStrictnessTest(unittest.TestCase):
         )
         self._assert_failed_without_skip(proc, "without a sibling checkout")
 
-    def test_stale_pin_is_ignored_when_sibling_surface_matches(self) -> None:
-        # Sibling есть и совместим, а EXPECTED_SHA256 устарел: OK + лог stale.
+    def test_full_surface_but_foreign_content_fails(self) -> None:
+        # Полная surface совпадает, но байты чужие (или пин устарел): exact
+        # content-pin обязан валить guard, а не проходить с заметкой.
         with tempfile.TemporaryDirectory() as tmp:
             scripts = Path(tmp) / "scripts"
             scripts.mkdir()
@@ -311,10 +349,7 @@ class SiblingCheckoutStrictnessTest(unittest.TestCase):
                 encoding="utf-8",
             )
             proc = self._run_guarded(Path(tmp))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("OK", proc.stderr)
-        self.assertIn("stale", proc.stdout)
-        self.assertNotIn("skipped", proc.stderr.lower())
+        self._assert_failed_without_skip(proc, "content drifted")
 
     def test_live_surface_mismatch_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,6 +403,48 @@ class SiblingCheckoutStrictnessTest(unittest.TestCase):
             (scripts / "structured_memory.py").write_bytes(b"\xff\xfe broken {{{\n")
             proc = self._run_guarded(Path(tmp))
         self._assert_failed_without_skip(proc, "UTF-8")
+
+    def test_syntax_error_copy_fails(self) -> None:
+        # Валидный UTF-8, но битый Python: ветка SyntaxError тоже fail-closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = Path(tmp) / "scripts"
+            scripts.mkdir()
+            (scripts / "structured_memory.py").write_text(
+                "REQUIRED = {\n", encoding="utf-8"
+            )
+            proc = self._run_guarded(Path(tmp))
+        self._assert_failed_without_skip(proc, "not parseable Python")
+
+    def test_work_copy_missing_surface_constant_fails(self) -> None:
+        # Потеря work-копией константы surface - внятный fail, не AttributeError.
+        work_source = WORK_COPY.read_text(encoding="utf-8").replace(
+            'OUTCOME_FLAGS = ("reverted", "negative")', "", 1
+        )
+        proc = self._run_guarded_isolated(
+            work_source=work_source,
+            shell_source=WORK_COPY.read_text(encoding="utf-8"),
+        )
+        self._assert_failed_without_skip(proc, "work copy is missing schema constants")
+
+
+class SurfaceDigestTest(unittest.TestCase):
+    def test_container_type_is_part_of_digest(self) -> None:
+        self.assertNotEqual(
+            _surface_digest({"TEXT_FIELDS": ("symptom", "cause")}),
+            _surface_digest({"TEXT_FIELDS": ["symptom", "cause"]}),
+        )
+
+    def test_tuple_order_is_part_of_digest(self) -> None:
+        self.assertNotEqual(
+            _surface_digest({"TEXT_FIELDS": ("symptom", "cause")}),
+            _surface_digest({"TEXT_FIELDS": ("cause", "symptom")}),
+        )
+
+    def test_set_order_is_normalized(self) -> None:
+        self.assertEqual(
+            _surface_digest({"PROVENANCE_ALLOWED": {"run", "issue"}}),
+            _surface_digest({"PROVENANCE_ALLOWED": {"issue", "run"}}),
+        )
 
 
 if __name__ == "__main__":
