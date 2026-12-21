@@ -33,6 +33,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import harness2  # noqa: E402
+from scripts import review_fix_spec, task_spec  # noqa: E402
 from scripts.complexity import MODEL_CAPABILITY_LEVELS, graded_chain  # noqa: E402
 from scripts.key_slots import apply_key_slot  # noqa: E402
 from scripts.redact import redact  # noqa: E402
@@ -446,9 +447,16 @@ def signal_hint(returncode: int | None) -> str:
 
 
 def _join_readers(readers: list[threading.Thread], timeout: float) -> list[str]:
-    """Ограниченный join pump-потоков; возвращает имена застрявших."""
+    """Ограниченный join pump-потоков; возвращает имена застрявших.
+
+    Один общий дедлайн на все потоки, а не timeout на каждый: иначе суммарное
+    ожидание было бы N×timeout (60s при двух ридерах и лимите 30s) и обещание
+    READER_JOIN_TIMEOUT_SECONDS не выполнялось. Дедлайн не трогает потоки и
+    уже прочитанные ими данные: join только ждёт завершения.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
     for reader in readers:
-        reader.join(timeout=timeout)
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
     return [reader.name for reader in readers if reader.is_alive()]
 
 
@@ -496,9 +504,16 @@ def run_streaming(
     строка обновляет `activity_state["last_activity"]` (epoch seconds), а
     собранный вывод и код возврата совпадают с subprocess.run.
     """
+    # Контейнер может выдать не-UTF-8 байты (бинарный вывод инструмента,
+    # файл в другой кодировке): со строгим декодированием pump-поток умирал
+    # на UnicodeDecodeError, его finally закрывал пайп, и процесс получал
+    # BrokenPipeError, а весь вывод маршрута терялся молча. errors="replace"
+    # сохраняет остаток вывода и не убивает процесс.
     proc = subprocess.Popen(
         cmd,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -1819,6 +1834,10 @@ HARNESS2_ENABLED_ENV = "HARNESS2_ENABLED"
 HARNESS2_STRATEGIES_ENV = "HARNESS2_STRATEGIES"
 HARNESS2_ASSEMBLER_ROUTE_ENV = "HARNESS2_ASSEMBLER_ROUTE"
 HARNESS2_REPORT_ENV = "HARNESS2_CANDIDATE_REPORT"
+# candidate_report.py (fah-shell) — локальный host-side скрипт: тот же предел,
+# что у git/rsync в run_host. Без таймаута зависший отчёт держал бы весь
+# Harness²-контур вечно, обнуляя бюджет и дедлайны маршрутов.
+HARNESS2_REPORT_TIMEOUT_SECONDS = HOST_CMD_TIMEOUT_SECONDS
 HARNESS2_RUN_DIR = "harness2"
 HARNESS2_DECISION_FILE = "harness2-decision.md"
 # Общие примитивы Harness² живут в scripts/harness2.py (merged #68):
@@ -2343,15 +2362,28 @@ def select_harness2_final(
 
 
 def run_harness2_report(run_dir: Path, out_dir: Path) -> dict[str, Any]:
-    """Отчёт через fah-shell candidate_report.py, если путь задан env."""
+    """Отчёт через fah-shell candidate_report.py, если путь задан env.
+
+    Host-side скрипт ограничен по времени HARNESS2_REPORT_TIMEOUT_SECONDS:
+    зависший отчёт не должен держать Harness²-контур вечно. По timeout
+    subprocess.run убивает ребёнка, а наружу уходит Harness2Error с причиной
+    (контракт run_harness2: fail-closed, а не вечное ожидание).
+    """
     script = os.environ.get(HARNESS2_REPORT_ENV, "").strip()
     if not script:
         return {"script": None, "exit": None, "skipped": "not configured"}
-    proc = subprocess.run(
-        [sys.executable, script, "--run-dir", str(run_dir), "--out", str(out_dir)],
-        text=True,
-        capture_output=True,
-    )
+    timeout = HARNESS2_REPORT_TIMEOUT_SECONDS
+    try:
+        proc = subprocess.run(
+            [sys.executable, script, "--run-dir", str(run_dir), "--out", str(out_dir)],
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise Harness2Error(
+            f"candidate_report timed out after {timeout}s (child killed): {script}"
+        ) from None
     for stream in (proc.stdout, proc.stderr):
         if stream.strip():
             log(stream.strip())
@@ -2723,15 +2755,125 @@ def run_harness2(
     return 0 if meta["status"] == "success" else 1
 
 
+def load_spec_argument(raw: str) -> Any:
+    """Spec из аргумента: inline JSON или путь к JSON-файлу.
+
+    Файл читается с лимитом размера и без эха содержимого (task_spec). Ошибки
+    разбора называют только позицию, никогда сам текст: спека может нести
+    незамаскированный секрет.
+    """
+    text = raw.strip()
+    if not text:
+        raise ChainError("empty spec: expected inline JSON or a path to a JSON file")
+    candidate = Path(text)
+    if "\n" not in text and len(text) < 4096 and candidate.is_file():
+        try:
+            return task_spec.load_spec_file(candidate)
+        except task_spec.TaskSpecError as exc:
+            raise ChainError(str(exc)) from None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ChainError(
+            f"spec is not valid JSON: {exc.msg} at line {exc.lineno} "
+            f"column {exc.colno}"
+        ) from None
+
+
+def normalize_noissue_spec(raw: str) -> tuple[dict[str, Any], str]:
+    """Канонический task-spec и prompt для прогона без issue.
+
+    Принимает каноническую спеку (task_spec.py) и совместимые review-fix
+    payload'ы. Для PR-видов с head_ref prompt строится plan -> implement
+    (review_fix_spec); иначе -- детерминированный task-контекст task_spec.
+    """
+    payload = load_spec_argument(raw)
+    try:
+        spec = task_spec.normalize_task_spec(payload)
+    except task_spec.TaskSpecError as exc:
+        raise ChainError(f"invalid task spec: {exc}") from None
+    prompt = ""
+    is_pr_task = spec["kind"] in ("pr-fix", "meta-review")
+    if is_pr_task and spec.get("spec") is not None and spec.get("head_ref"):
+        flat: dict[str, Any] = {
+            "version": review_fix_spec.SPEC_VERSION,
+            "kind": review_fix_spec.SPEC_KIND,
+            # task_spec уже проверил исходный emitted (если он был) и cap:
+            # сюда доходит только эмитированная незакапленная спека.
+            "emitted": True,
+            "repo": spec["repo"],
+            "pr": spec["pr"],
+            "head_sha": spec["head_sha"],
+            "head_ref": spec["head_ref"],
+            **spec["spec"],
+        }
+        if spec.get("base_sha"):
+            flat["base_sha"] = spec["base_sha"]
+        try:
+            prompt = review_fix_spec.render_prompt(
+                review_fix_spec.build_task_context(flat)
+            )
+        except review_fix_spec.ReviewFixSpecError as exc:
+            raise ChainError(f"invalid review-fix context: {exc}") from None
+    else:
+        prompt = task_spec.build_context(spec)["prompt"]
+    return spec, prompt
+
+
+def check_expected_head(base: Path, spec: dict[str, Any], expected_head: str) -> None:
+    """Exact-head: --expected-head, head_sha спеки и git rev-parse HEAD совпадают.
+
+    Без head в спеке (kind=issue) проверка идёт только по --expected-head.
+    PR-вид без head не бывает: task_spec отвергает его раньше.
+    """
+    expected = expected_head.strip()
+    spec_head = spec.get("head_sha") or ""
+    if expected and spec_head and expected != spec_head:
+        raise ChainError(
+            "expected head does not match the task spec head: refusing to run"
+        )
+    expected = expected or spec_head
+    if not expected:
+        return
+    proc = run_host(
+        ["git", "-C", str(base), "rev-parse", "HEAD"],
+        what="git rev-parse HEAD",
+    )
+    if proc.returncode != 0:
+        raise ChainError("base checkout is not a git repository with a commit")
+    actual = proc.stdout.strip()
+    if actual != expected:
+        raise ChainError(
+            f"checkout HEAD {actual} is not the expected head {expected}: "
+            "refusing to run (branch moved or spec is stale)"
+        )
+    log(f"exact head verified: {actual}")
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chain", default=str(Path(__file__).with_name("model_chain.json")))
-    parser.add_argument("--prompt", required=True)
+    parser.add_argument("--prompt", default="")
     parser.add_argument("--base", required=True, help="target checkout на base SHA (с .git)")
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--issue", required=True, type=int)
+    parser.add_argument("--issue", type=int, default=None)
+    parser.add_argument(
+        "--task-spec",
+        default="",
+        help="no-issue режим: канонический task-spec JSON (inline) или путь к нему",
+    )
+    parser.add_argument(
+        "--review-fix-spec",
+        default="",
+        help="no-issue режим: review-fix spec JSON (inline) или путь к нему",
+    )
+    parser.add_argument(
+        "--expected-head",
+        default="",
+        help="exact head SHA; сверяется со спекой и git rev-parse HEAD checkout'а",
+    )
     parser.add_argument("--base-sha", required=True)
     parser.add_argument("--timeout", type=int, default=int(os.environ.get("HERMES_TIMEOUT_SECONDS", "2700")))
     parser.add_argument("--image", default=os.environ.get("HERMES_IMAGE", DEFAULT_IMAGE))
@@ -2744,6 +2886,26 @@ def _main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # Ровно один режим: issue (прежний путь) ИЛИ task-spec без issue. Два
+    # источника задачи одновременно -- ошибка, а не тихий выбор одного.
+    selected = [
+        args.issue is not None,
+        bool(args.task_spec.strip()),
+        bool(args.review_fix_spec.strip()),
+    ]
+    if sum(selected) != 1:
+        parser.error(
+            "exactly one of --issue, --task-spec, --review-fix-spec is required"
+        )
+    if args.issue is not None and not args.prompt.strip():
+        parser.error("--prompt is required with --issue")
+    spec: dict[str, Any] | None = None
+    spec_prompt = ""
+    if args.issue is None:
+        spec, spec_prompt = normalize_noissue_spec(
+            args.task_spec or args.review_fix_spec
+        )
+
     # A/B seed-пин: один раз на прогон, до любых вызовов моделей. Мусор в
     # HERMES_SEED не должен молча превратиться в другой seed у одной из ног.
     seed = seed_pin()
@@ -2753,10 +2915,15 @@ def _main(argv: list[str] | None = None) -> int:
     # P5.1: выбор ключа по issue % N — до первого обращения к NVIDIA_API_KEY.
     # Дальше весь прогон (preflight, контейнеры, сабагенты) видит только
     # выбранный ключ; метка слота пишется в meta.json для наблюдаемости.
+    # Issue-less прогон не имеет дискриминатора: слот берётся из
+    # HARNESS_KEY_SLOT (CI), иначе 1.
     key_slot = apply_key_slot(args.issue)
     if key_slot["configured"]:
+        subject = (
+            f"issue #{args.issue}" if args.issue is not None else "issue-less run"
+        )
         log(
-            f"key slot {key_slot['slot']}/{key_slot['slots']} for issue #{args.issue} "
+            f"key slot {key_slot['slot']}/{key_slot['slots']} for {subject} "
             f"(source={key_slot['source']})"
         )
     else:
@@ -2780,18 +2947,22 @@ def _main(argv: list[str] | None = None) -> int:
             f"complexity {complexity_level}: graded chain -> "
             + " -> ".join(str(route["name"]) for route in chain)
         )
-    prompt = Path(args.prompt).read_text(encoding="utf-8")
+    prompt_path = args.prompt.strip()
+    prompt = (
+        Path(prompt_path).read_text(encoding="utf-8") if prompt_path else spec_prompt
+    )
     base = Path(args.base).resolve()
     workspace = Path(args.workspace).resolve()
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if spec is not None:
+        check_expected_head(base, spec, args.expected_head)
 
     attempts: list[dict[str, Any]] = []
     patch_path = out_dir / "patch.diff"
     patch_path.unlink(missing_ok=True)
     meta: dict[str, Any] = {
         "target": args.target,
-        "issue": args.issue,
         "base_sha": args.base_sha,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "attempts": attempts,
@@ -2799,6 +2970,17 @@ def _main(argv: list[str] | None = None) -> int:
         "key_slot": key_slot["slot"],
         "key_slots": key_slot["slots"],
     }
+    # Issue-путь прежний; issue-less meta не несёт issue (publisher не должен
+    # создавать issue-ветку по такому прогону).
+    if args.issue is not None:
+        meta["issue"] = args.issue
+    else:
+        assert spec is not None
+        meta["task_kind"] = spec["kind"]
+        if spec.get("pr"):
+            meta["pr"] = spec["pr"]
+        if spec.get("head_sha"):
+            meta["head_sha"] = spec["head_sha"]
     # P5.2: уровень сложности пишется в meta только при активной градации,
     # чтобы baseline-артефакты (и их потребители) оставались как раньше.
     if complexity_level:

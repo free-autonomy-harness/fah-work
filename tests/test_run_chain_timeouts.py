@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -59,6 +60,186 @@ class RunStreamingJoinTest(unittest.TestCase):
             # С фиксом диагностика объясняет, почему вернулись раньше EOF.
             if hasattr(run_chain, "READER_JOIN_TIMEOUT_SECONDS"):
                 self.assertIn("keeps stdout/stderr open", captured.getvalue())
+
+
+class RunStreamingDecodingTest(unittest.TestCase):
+    """Невалидный UTF-8 в выводе контейнера не должен терять вывод и убивать процесс."""
+
+    @staticmethod
+    def run_child(script: str, timeout: int = 10) -> subprocess.CompletedProcess[str]:
+        return run_chain.run_streaming([sys.executable, "-c", script], timeout=timeout)
+
+    def test_invalid_utf8_is_replaced_not_dropped(self) -> None:
+        script = (
+            "import sys\n"
+            "sys.stdout.buffer.write(b'begin \\xff mid\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "print('after')\n"
+        )
+        proc = self.run_child(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Без фикса pump умирал на первой строке: stdout пуст целиком.
+        self.assertIn("begin", proc.stdout)
+        self.assertIn("after", proc.stdout)
+        self.assertIn("\ufffd", proc.stdout)
+
+    def test_invalid_utf8_does_not_kill_child_with_broken_pipe(self) -> None:
+        """Больше буфера пайпа: без фикса ребёнок умирает на BrokenPipe."""
+        script = (
+            "import sys\n"
+            "sys.stdout.buffer.write(b'\\xff first\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stdout.write('x' * (256 * 1024) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "print('tail')\n"
+        )
+        proc = self.run_child(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("tail", proc.stdout)
+
+    def test_invalid_utf8_on_stderr_is_replaced(self) -> None:
+        script = (
+            "import sys\n"
+            "sys.stderr.buffer.write(b'err \\xfe line\\n')\n"
+            "sys.stderr.buffer.flush()\n"
+            "sys.exit(2)\n"
+        )
+        proc = self.run_child(script)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("err", proc.stderr)
+        self.assertIn("\ufffd", proc.stderr)
+
+
+class JoinReadersDeadlineTest(unittest.TestCase):
+    """Общий дедлайн на все pump-потоки, а не timeout на каждый."""
+
+    def test_join_readers_uses_one_deadline_for_all(self) -> None:
+        gate = threading.Event()
+        readers = [
+            threading.Thread(target=gate.wait, name=f"reader-{index}", daemon=True)
+            for index in range(3)
+        ]
+        for reader in readers:
+            reader.start()
+        started = time.monotonic()
+        try:
+            stalled = run_chain._join_readers(readers, 0.5)
+        finally:
+            gate.set()
+        elapsed = time.monotonic() - started
+        self.assertEqual(sorted(stalled), ["reader-0", "reader-1", "reader-2"])
+        # Старое поведение: 3 × 0.5 = 1.5s. Общий дедлайн: ~0.5s + запас.
+        self.assertLess(elapsed, 0.5 + 0.5)
+
+    def test_join_readers_reports_only_stalled(self) -> None:
+        gate = threading.Event()
+        finished = threading.Thread(target=lambda: None, name="finished", daemon=True)
+        stalled = threading.Thread(target=gate.wait, name="stalled", daemon=True)
+        finished.start()
+        stalled.start()
+        try:
+            self.assertEqual(run_chain._join_readers([finished, stalled], 0.2), ["stalled"])
+        finally:
+            gate.set()
+
+    def test_join_readers_keeps_output_read_before_deadline(self) -> None:
+        """Дедлайн не трогает уже прочитанные данные: они остаются в результате."""
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / "grandchild.pid"
+            cmd = [
+                "bash",
+                "-c",
+                f"echo kept-before-deadline; sleep 5 & echo $! > {pidfile}; exit 0",
+            ]
+            captured = io.StringIO()
+            try:
+                with reader_join_timeout(0.3), contextlib.redirect_stdout(captured):
+                    proc = run_chain.run_streaming(cmd, timeout=10)
+            finally:
+                grandchild = int(pidfile.read_text().strip())
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(grandchild, signal.SIGKILL)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("kept-before-deadline", proc.stdout)
+            self.assertIn("keeps stdout/stderr open", captured.getvalue())
+
+
+class Harness2ReportTimeoutTest(unittest.TestCase):
+    """candidate_report.py не может висеть вечно: timeout, kill, Harness2Error."""
+
+    @staticmethod
+    def write_script(root: Path, body: str) -> Path:
+        script = root / "report.py"
+        script.write_text(body, encoding="utf-8")
+        return script
+
+    def test_report_within_timeout_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = self.write_script(root, "print('report-ok')\n")
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_REPORT_ENV: str(script)}
+            ), mock.patch.object(run_chain, "HARNESS2_REPORT_TIMEOUT_SECONDS", 5, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                result = run_chain.run_harness2_report(root / "run", root / "out")
+        self.assertEqual(result["exit"], 0)
+        self.assertEqual(result["script"], str(script))
+
+    def test_failing_report_raises_with_stderr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = self.write_script(
+                root, "import sys\nsys.stderr.write('report boom')\nsys.exit(3)\n"
+            )
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_REPORT_ENV: str(script)}
+            ), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(run_chain.Harness2Error) as caught:
+                    run_chain.run_harness2_report(root / "run", root / "out")
+        self.assertIn("exit 3", str(caught.exception))
+        self.assertIn("report boom", str(caught.exception))
+
+    def test_hung_report_is_bounded_and_child_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pidfile = root / "report.pid"
+            script = self.write_script(
+                root,
+                "import os, time\n"
+                f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+                "time.sleep(8)\n",
+            )
+            errors: list[BaseException] = []
+
+            def call() -> None:
+                try:
+                    run_chain.run_harness2_report(root / "run", root / "out")
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_REPORT_ENV: str(script)}
+            ), mock.patch.object(run_chain, "HARNESS2_REPORT_TIMEOUT_SECONDS", 1, create=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                worker = threading.Thread(target=call, daemon=True)
+                started = time.monotonic()
+                worker.start()
+                # Без таймаута вызов висит на sleep 8: join по 6s не дождётся.
+                worker.join(timeout=6)
+                elapsed = time.monotonic() - started
+            self.assertFalse(worker.is_alive(), f"report не ограничен по времени ({elapsed:.1f}s)")
+            self.assertLess(elapsed, 1 + 3)
+            self.assertTrue(errors, "timeout не превратился в Harness2Error")
+            self.assertIsInstance(errors[0], run_chain.Harness2Error)
+            self.assertIn("timed out after 1s", str(errors[0]))
+            pid = int(pidfile.read_text())
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                os.kill(pid, signal.SIGKILL)
+                self.fail("report child still alive after the timeout")
 
 
 class KillContainerTimeoutTest(unittest.TestCase):

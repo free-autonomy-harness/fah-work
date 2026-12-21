@@ -383,14 +383,16 @@ def slot_for_issue(issue: int, slots: int) -> int:
     return issue % slots or slots
 
 
-def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
-    """Выбрать ключ для issue и положить его в ``NVIDIA_API_KEY``.
+def apply_key_slot(issue: int | None, env: Mapping[str, str] | None = None) -> dict:
+    """Выбрать ключ для issue (или no-issue прогона) в ``NVIDIA_API_KEY``.
 
     Нумерация читается без обрыва на дыре: живые ключи после пропуска не
     теряются. Слот: ``HARNESS_KEY_SLOT`` из окружения (CI), иначе
     ``issue % N``, где N — та же ёмкость, что у :func:`slot_count`
-    (живые ключи × лимит на ключ). Если CI передал слот, у которого нет
-    своего нумерованного ключа, — fail-closed (:class:`KeySlotError`), без
+    (живые ключи × лимит на ключ). ``issue=None`` (issue-less прогон по
+    ветке PR) не имеет дискриминатора: берётся ``HARNESS_KEY_SLOT``, а без
+    него — слот 1. Если CI передал слот, у которого нет своего
+    нумерованного ключа, — fail-closed (:class:`KeySlotError`), без
     подмены чужим ключом. Мутирует переданный env (по умолчанию
     ``os.environ``): дальше весь прогон видит только выбранный ключ.
     Возвращает описание выбора без значения ключа.
@@ -411,6 +413,9 @@ def apply_key_slot(issue: int, env: Mapping[str, str] | None = None) -> dict:
             # Граница слота = ключи × лимит на ключ (как resolve_key_for_slot),
             # а не только число ключей: 1 ключ с лимитом 2 даёт слоты 1..2.
             resolve_key_for_slot(PROVIDER_NVIDIA, slot, target)
+    elif issue is None:
+        # Issue-less прогон: дискриминатора нет, слот задаёт CI (или 1).
+        slot = 1
     else:
         slot = slot_for_issue(issue, capacity)
     if total:

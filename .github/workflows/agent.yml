@@ -1,5 +1,5 @@
 name: work / agent
-run-name: agent ${{ inputs.target }} issue-${{ inputs.issue }}
+run-name: agent ${{ inputs.target }} ${{ inputs.issue && format('issue-{0}', inputs.issue) || 'task-spec' }}
 on:
   workflow_dispatch:
     inputs:
@@ -8,21 +8,28 @@ on:
         required: true
         type: string
       issue:
-        description: issue number
-        required: true
+        description: issue number (issue mode; mutually exclusive with task_spec)
+        required: false
         type: string
+        default: ""
       base_sha:
-        description: target commit SHA to build the patch on
+        description: "target commit SHA to build the patch on (task mode: exact reviewed head SHA)"
         required: true
         type: string
       issue_repo:
-        description: owner/fah-core (issues live there)
-        required: true
+        description: owner/fah-core (issues live there; issue mode only)
+        required: false
         type: string
+        default: ""
       target_repo:
         description: owner/target-repo (например owner/fain)
         required: true
         type: string
+      task_spec:
+        description: "issue-less mode: JSON task-spec (inline) или путь к JSON-файлу; взаимоисключимо с issue"
+        required: false
+        type: string
+        default: ""
       verify_json:
         description: JSON array of target verify checks
         required: false
@@ -40,15 +47,10 @@ on:
           - full
         default: shadow
       key_slot:
-        description: "P5.1: слот ключа 1..N (пусто = авто: issue % HARNESS_KEY_SLOTS, 0 → N). Обычно проставляет core/dispatch"
+        description: "P5.1: слот ключа 1..N (пусто = авто: issue % HARNESS_KEY_SLOTS, 0 → N; без issue — HARNESS_KEY_SLOT или 1). Обычно проставляет core/dispatch"
         required: false
         type: string
         default: ""
-      subagent_max_parallel:
-        description: "P3: сколько субагентов держать параллельно (4 = текущее поведение run_agent.sh)"
-        required: false
-        type: string
-        default: "4"
       llm:
         description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = OpenAI-compatible роутер: job сам поднимает FreeLLMAPI в docker, если HARNESS_FREELLMAPI_BASE_URL пуст/loopback (внешний не-loopback URL приоритетнее); адрес и ключ берутся из outputs шага роутера (fallback ключа — секрет FREELLMAPI_KEY); цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json. Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
         required: false
@@ -59,11 +61,13 @@ permissions:
   contents: read
 
 concurrency:
-  # Два прогона одной issue не должны идти параллельно: ручной запуск без
+  # Два прогона одной задачи не должны идти параллельно: ручной запуск без
   # key_slot и dispatch от core иначе оказались бы в разных группах.
-  # Сериализация по слоту ключа живёт на уровне job'а agent (см. ниже):
-  # слот считается в plan, а expressions workflow-уровня видят только inputs.
-  group: work-agent-${{ inputs.target }}-${{ inputs.issue }}
+  # Issue-режим ключуется по issue, issue-less (task_spec) -- по exact head
+  # SHA в base_sha (PR/head, не issue). Сериализация по слоту ключа живёт на
+  # уровне job'а agent (см. ниже): слот считается в plan, а expressions
+  # workflow-уровня видят только inputs.
+  group: work-agent-${{ inputs.target }}-${{ inputs.issue || inputs.base_sha || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -89,11 +93,19 @@ jobs:
           set -euo pipefail
           SLOTS="${KEY_SLOTS:-1}"
           if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
-          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then ISSUE_N=$((10#$ISSUE)); else ISSUE_N=0; fi
-          SLOT="${KEY_SLOT:-}"
-          if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
-            SLOT=$((ISSUE_N % SLOTS))
-            if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
+          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
+            # Issue-путь: прежний дискриминатор issue % N (0 → N).
+            ISSUE_N=$((10#$ISSUE))
+            SLOT="${KEY_SLOT:-}"
+            if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
+              SLOT=$((ISSUE_N % SLOTS))
+              if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
+            fi
+          else
+            # Issue-less прогон по ветке PR: дискриминатора нет, слот задаёт
+            # вызывающий (HARNESS_KEY_SLOT/inputs.key_slot), иначе 1.
+            SLOT="${KEY_SLOT:-1}"
+            if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then SLOT=1; fi
           fi
           # Лимит job'а и общий бюджет цепочки считаются из одного значения:
           # этот шаг — единственный, кто читает и валидирует
@@ -107,7 +119,7 @@ jobs:
           echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
           echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"
           echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
-          echo "slot $SLOT of $SLOTS for issue ${ISSUE}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
+          echo "slot $SLOT of $SLOTS for ${ISSUE:+issue }${ISSUE:-issue-less run}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
 
   agent:
     needs: plan
@@ -149,6 +161,50 @@ jobs:
           BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
         run: python3 work/scripts/actor_gate.py
 
+      # Два взаимоисключающих режима одного workflow: issue (прежний путь)
+      # и task_spec (issue-less прогон по ветке PR). Ни один не выбран или
+      # выбраны оба -- ошибка до токенов и checkout'а.
+      - name: Resolve run mode
+        id: mode
+        env:
+          ISSUE: ${{ inputs.issue }}
+          TASK_SPEC: ${{ inputs.task_spec }}
+          TARGET_REPO: ${{ inputs.target_repo }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          ISSUE_REPO: ${{ inputs.issue_repo }}
+        run: |
+          set -euo pipefail
+          issue="$(printf '%s' "$ISSUE" | tr -d '[:space:]')"
+          has_spec=0
+          if [ -n "$(printf '%s' "$TASK_SPEC" | tr -d '[:space:]')" ]; then has_spec=1; fi
+          if [ -n "$issue" ] && [ "$has_spec" -eq 1 ]; then
+            echo "::error::issue and task_spec are mutually exclusive: pass exactly one" >&2
+            exit 1
+          fi
+          if [ -z "$issue" ] && [ "$has_spec" -eq 0 ]; then
+            echo "::error::no task: pass issue (issue mode) or task_spec (issue-less mode)" >&2
+            exit 1
+          fi
+          if [ -z "$TARGET_REPO" ] || [ -z "$BASE_SHA" ]; then
+            echo "::error::target_repo and base_sha are required in both modes" >&2
+            exit 1
+          fi
+          if [ -n "$issue" ]; then
+            if ! [[ "$issue" =~ ^[0-9]+$ ]]; then
+              echo "::error::issue must be a number: '$issue'" >&2
+              exit 1
+            fi
+            if [ -z "$ISSUE_REPO" ]; then
+              echo "::error::issue_repo is required in issue mode" >&2
+              exit 1
+            fi
+            echo "mode=issue" >> "$GITHUB_OUTPUT"
+            echo "mode: issue (${ISSUE_REPO}#${issue})"
+          else
+            echo "mode=task" >> "$GITHUB_OUTPUT"
+            echo "mode: task-spec (${TARGET_REPO} @ ${BASE_SHA})"
+          fi
+
       # Runtime-guard перед созданием токена: списки репозиториев считает
       # work/scripts/resolve_token_repos.py (валидация owner/name + immune-list),
       # а не shell-подстановка в YAML. Immune-репозитории (fah-verify,
@@ -163,15 +219,19 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
         run: |
+          # Issue-less прогон не трогает issue-репо: список для (не
+          # создаваемого) issue-токена сходится с target, чтобы resolver не
+          # падал на пустом. Issue-путь передаёт issue_repo явно.
+          issue_repo="${ISSUE_REPO:-$TARGET_REPO}"
           target=$(python3 work/scripts/resolve_token_repos.py \
             --target-repo "$TARGET_REPO" \
-            --issue-repo "$ISSUE_REPO" \
+            --issue-repo "$issue_repo" \
             --owner "$OWNER" \
             --immune-list "$IMMUNE_LIST" \
             --emit target)
           issue=$(python3 work/scripts/resolve_token_repos.py \
             --target-repo "$TARGET_REPO" \
-            --issue-repo "$ISSUE_REPO" \
+            --issue-repo "$issue_repo" \
             --owner "$OWNER" \
             --immune-list "$IMMUNE_LIST" \
             --emit issue)
@@ -190,6 +250,7 @@ jobs:
 
       - name: Issue token
         id: issue-token
+        if: steps.mode.outputs.mode == 'issue'
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -198,7 +259,35 @@ jobs:
           repositories: ${{ steps.resolve.outputs.issue }}
           permission-issues: write
 
+      # Issue-less: спека -- недоверенный ввод, но валидируется ДО checkout'а
+      # и до любых App-токенов кроме target-read. task_spec.py отдаёт только
+      # нормализованные поля (repo/head_ref/head_sha/pr), значения не эхуются.
+      - name: Materialize and validate task spec
+        id: spec
+        if: steps.mode.outputs.mode == 'task'
+        env:
+          TASK_SPEC: ${{ inputs.task_spec }}
+          TARGET_REPO: ${{ inputs.target_repo }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -f "$TASK_SPEC" ]; then
+            cp -- "$TASK_SPEC" out/task-spec.input.json
+          else
+            printf '%s' "$TASK_SPEC" > out/task-spec.input.json
+          fi
+          python3 work/scripts/task_spec.py validate \
+            --spec out/task-spec.input.json \
+            --out-dir out \
+            --expected-owner "$GITHUB_REPOSITORY_OWNER" >> "$GITHUB_OUTPUT"
+          spec_repo="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["repo"])' out/task-spec.json)"
+          if [ "$spec_repo" != "$TARGET_REPO" ]; then
+            echo "::error::task spec repo $spec_repo does not match target_repo $TARGET_REPO" >&2
+            exit 1
+          fi
+
       - name: Checkout target at base SHA
+        if: steps.mode.outputs.mode == 'issue'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.target_repo }}
@@ -206,6 +295,36 @@ jobs:
           token: ${{ steps.target-token.outputs.token }}
           path: target
           persist-credentials: false
+
+      # PR-контур: чекаутим живую ветку PR по head_ref из спеки (meta-review
+      # без head_ref -- refs/pull/<pr>/head). Точный head проверяется ниже.
+      - name: Checkout PR head branch
+        if: steps.mode.outputs.mode == 'task'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.target_repo }}
+          ref: ${{ steps.spec.outputs.checkout_ref }}
+          token: ${{ steps.target-token.outputs.token }}
+          path: target
+          persist-credentials: false
+
+      - name: Verify exact PR head
+        if: steps.mode.outputs.mode == 'task'
+        env:
+          EXPECTED: ${{ steps.spec.outputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          actual="$(git -C target rev-parse HEAD)"
+          if [ "$actual" != "$EXPECTED" ]; then
+            echo "::error::checked-out head $actual != spec head_sha $EXPECTED (branch moved or spec is stale)" >&2
+            exit 1
+          fi
+          if [ -n "$BASE_SHA" ] && [ "$actual" != "$BASE_SHA" ]; then
+            echo "::error::checked-out head $actual != base_sha input $BASE_SHA (exact head required)" >&2
+            exit 1
+          fi
+          echo "exact head verified: $actual"
 
       # Harness² (T122): candidate_report.py живёт в fah-shell. Источник
       # явный (репозиторий + закреплённый SHA), а не «что-то в PATH»;
@@ -244,6 +363,7 @@ jobs:
           }
 
       - name: Build prompt
+        if: steps.mode.outputs.mode == 'issue'
         env:
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           TARGET: ${{ inputs.target }}
@@ -302,6 +422,7 @@ jobs:
       - name: Report agent started
         # Наблюдаемость не должна блокировать саму модель: при сбое API
         # прогресс-комментарий обновится позже из notify.
+        if: steps.mode.outputs.mode == 'issue'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
@@ -488,7 +609,7 @@ jobs:
           for name, value in os.environ.items():
               if not value:
                   continue
-              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD"):
+              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD", "FREELLMAPI_KEY", "UNIFIED_KEY"):
                   values.add(value)
           base, env_file = sys.argv[1], sys.argv[2]
           try:
@@ -514,7 +635,10 @@ jobs:
           docker pull "$IMAGE"
           docker run -d --name "$CONTAINER" -p "${GW}:3001:3001" --env-file "$ENV_FILE" -v "$DIR/config.json:/run/freellmapi.config.json:ro" -v "$VOLUME:/app/server/data" "$IMAGE"
           healthy=0
-          for _ in $(seq 1 90); do
+          # N8: честный дедлайн 180 с. Счётчик итераций давал до ~630 с
+          # (90 × (curl ≤5 c + sleep 2)), а сообщение ниже обещало 180 с.
+          deadline=$((SECONDS+180))
+          while [ "$SECONDS" -lt "$deadline" ]; do
             if curl -fsS --max-time 5 "http://$GW:3001/api/ping" >/dev/null 2>&1; then
               healthy=1
               break
@@ -601,11 +725,15 @@ jobs:
           # Переменная нужна только для аварийного single-model override.
           HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || '' }}
           # P3: параллелизм субагентов (монитор в run_agent.sh). Выключателей
-          # субагентов в v1 нет — только размер пула.
-          HARNESS_SUBAGENT_MAX_PARALLEL: ${{ inputs.subagent_max_parallel }}
+          # субагентов в v1 нет — только размер пула. Input subagent_max_parallel
+          # удалён из workflow_dispatch: жёсткий лимит GitHub — 10 inputs, а слот
+          # нужен task_spec; core/dispatch этот input никогда не передавал.
+          # Дефолт прежний (4); значение задаётся repo variable для всех прогонов.
+          HARNESS_SUBAGENT_MAX_PARALLEL: ${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}
           TARGET: ${{ inputs.target }}
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}
+          TASK_SPEC: ${{ steps.mode.outputs.mode == 'task' && 'out/task-spec.json' || '' }}
           VERIFY_JSON: ${{ inputs.verify_json }}
           # P5.5: хендофф между маршрутами — часть инструкций, поэтому язык
           # хендоффа должен совпадать с языком промпта.
@@ -641,7 +769,7 @@ jobs:
             echo "::error::NVIDIA_API_KEY_${HARNESS_KEY_SLOT} is not configured for slot ${HARNESS_KEY_SLOT}/${SLOTS} (fail-closed)"
             exit 1
           fi
-          echo "key slot: ${HARNESS_KEY_SLOT}/${SLOTS} (issue ${ISSUE})"
+          echo "key slot: ${HARNESS_KEY_SLOT}/${SLOTS} (${ISSUE:+issue }${ISSUE:-issue-less run})"
           echo "llm: ${LLM_MODE}"
           # Fail-closed: без адреса роутера freellmapi-путь молча ушёл бы на
           # localhost внутри контейнера Hermes (это он сам), поэтому пустой
@@ -655,6 +783,7 @@ jobs:
             exit 2
           fi
           echo "subagent max parallel: ${HARNESS_SUBAGENT_MAX_PARALLEL}"
+          export EXPECTED_HEAD="$BASE_SHA"
           bash work/scripts/run_agent.sh \
             "$PWD/target" \
             "$PWD/workspace" \
@@ -663,12 +792,17 @@ jobs:
             "$TARGET" \
             "$ISSUE" \
             "$BASE_SHA" \
-            "$VERIFY_JSON"
+            "$VERIFY_JSON" \
+            "$TASK_SPEC"
 
       - name: Stop FreeLLMAPI router
         # Убираем за роутером и после успеха, и после падения Start (контейнер
         # мог успеть создаться); пропускаем только когда шаг вообще не шёл.
         if: always() && inputs.llm == 'freellmapi' && steps.router.outcome != 'skipped'
+        env:
+          # N9: unified key маскируется в консоли, но Stop его не знал и не мог
+          # вычистить из артефакта; передаём output Start для точной редакции.
+          UNIFIED_KEY: ${{ steps.router.outputs.unified_key }}
         timeout-minutes: 5
         run: |
           set -uo pipefail
@@ -704,7 +838,7 @@ jobs:
           for name, value in os.environ.items():
               if not value:
                   continue
-              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD"):
+              if re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name) or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD", "FREELLMAPI_KEY", "UNIFIED_KEY"):
                   values.add(value)
           base, env_file = sys.argv[1], sys.argv[2]
           try:
@@ -731,6 +865,64 @@ jobs:
           docker logs "$CONTAINER" 2>&1 | redact > out/freellmapi.log || true
           tail -c 204800 out/freellmapi.log > out/freellmapi.log.tmp || true
           mv out/freellmapi.log.tmp out/freellmapi.log || true
+          # N9: пост-скан артефакта после редакции. Ищем точные значения
+          # секретов (env/config/env-файл) и формат unified key: если что-то
+          # осталось, артефакт перезаписывается, а шаг падает. Значения не
+          # печатаются, только имена источников; отчёт — out/freellmapi-scan.json.
+          scan_status=0
+          python3 - "$DIR" "$ENV_FILE" out/freellmapi.log <<'PY' || scan_status=$?
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+
+          def read(path):
+              try:
+                  with open(path, encoding="utf-8", errors="replace") as fh:
+                      return fh.read()
+              except OSError:
+                  proc = subprocess.run(["sudo", "-n", "cat", path], capture_output=True, text=True)
+                  return proc.stdout if proc.returncode == 0 else ""
+
+
+          base, env_file, artifact = sys.argv[1:4]
+          try:
+              config = json.loads(read(os.path.join(base, "config.json")) or "{}")
+          except ValueError:
+              config = {}
+          named = {}
+          for name, value in os.environ.items():
+              if value and (re.fullmatch(r"[A-Z0-9_]+_API_KEY(_[0-9]+)?", name)
+                            or name in ("ENCRYPTION_KEY", "FREELLMAPI_ADMIN_PASSWORD",
+                                        "FREELLMAPI_KEY", "UNIFIED_KEY")):
+                  named[name] = value
+          admin = (config.get("admin") or {}).get("password")
+          if admin:
+              named["admin_password"] = str(admin)
+          for i, item in enumerate(config.get("keys") or []):
+              if isinstance(item, dict) and item.get("key"):
+                  named["config_key_%d" % i] = str(item["key"])
+          for line in read(env_file).splitlines():
+              if line.startswith("ENCRYPTION_KEY="):
+                  named["env_encryption_key"] = line.split("=", 1)[1]
+          data = read(artifact)
+          hits = sorted(name for name, value in named.items() if value in data)
+          if re.search(r"freellmapi-[0-9a-f]{48}", data):
+              hits.append("unified_key_pattern")
+          for value in sorted(set(named.values()), key=len, reverse=True):
+              data = data.replace(value, "[REDACTED]")
+          data = re.sub(r"freellmapi-[0-9a-f]{48}", "[REDACTED]", data)
+          if hits:
+              with open(artifact, "w", encoding="utf-8") as fh:
+                  fh.write(data)
+              print("::error::FreeLLMAPI artifact leaked secrets (%s); re-redacted"
+                    % ", ".join(hits))
+          with open("out/freellmapi-scan.json", "w", encoding="utf-8") as fh:
+              json.dump({"hits": hits}, fh)
+          raise SystemExit(1 if hits else 0)
+          PY
           docker rm -f "$CONTAINER" || true
           docker volume rm -f "$VOLUME" || true
           # Секреты роутера (config.json с провайдерскими ключами и admin-паролем,
@@ -738,6 +930,9 @@ jobs:
           # $DIR принадлежит uid 1000 и закрыт 700, поэтому удаляем через sudo.
           sudo rm -rf "$DIR" || true
           rm -f "$ENV_FILE" || true
+          # Утечка в артефакт — security-инцидент: шаг красный, но ресурсы и
+          # секреты уже убраны, а Upload (always) увезёт уже чистый файл.
+          exit "$scan_status"
 
       - name: Install gitleaks (sha256-pinned)
         if: always()

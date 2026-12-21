@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
-import http.client
 import json
 import os
 import re
@@ -956,7 +955,12 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
-def _http_error_detail(exc: urllib.error.HTTPError, *, limit: int = 300) -> str:
+def _http_error_detail(
+    exc: urllib.error.HTTPError,
+    *,
+    limit: int = 300,
+    extra_secrets: Iterable[Any] = (),
+) -> str:
     """detail/error.message из тела HTTP-ошибки, без ключей и полного тела."""
     body = ""
     try:
@@ -979,30 +983,39 @@ def _http_error_detail(exc: urllib.error.HTTPError, *, limit: int = 300) -> str:
             detail = str(data.get("detail") or detail or "")
     if not detail:
         detail = f"{exc.code} {exc.reason or ''}".strip()
-    detail = redact(detail)
+    detail = redact(detail, extra_secrets=extra_secrets or None)
     # NVIDIA-ключи в тексте ошибки маскируются даже если их нет в env.
     detail = re.sub(r"nvapi-[A-Za-z0-9._-]+", "nvapi-***", detail)
     return detail[:limit]
 
 
-def _classify_review_error(exc: BaseException) -> tuple[str, int | None, str]:
+def _classify_review_error(
+    exc: BaseException, *, extra_secrets: Iterable[Any] = ()
+) -> tuple[str, int | None, str]:
     """(kind, status, detail): kind = retryable | permanent.
 
     Пустой content и непарсимый вердикт классифицируются отдельно в
-    review_with_fallback (kind ``invalid``, без retry).
+    review_with_fallback (kind ``invalid``, без retry). detail всегда
+    проходит redact(): текст исключения может содержать ключ (URL прокси,
+    сообщение провайдера), а он не должен попасть ни в лог, ни в итоговую
+    ошибку цепочки.
     """
     if isinstance(exc, urllib.error.HTTPError):
         status = int(exc.code)
-        detail = _http_error_detail(exc)
+        detail = _http_error_detail(exc, extra_secrets=extra_secrets)
         retryable = status in RETRYABLE_HTTP_STATUS or status >= 500
         return ("retryable" if retryable else "permanent"), status, detail
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return "retryable", None, "timeout"
     if isinstance(exc, urllib.error.URLError):
-        return "retryable", None, f"network: {exc.reason}"
+        reason = redact(str(exc.reason), extra_secrets=extra_secrets or None)
+        return "retryable", None, f"network: {reason}"
     if isinstance(exc, json.JSONDecodeError):
         return "retryable", None, "truncated JSON response"
-    return "permanent", None, f"{type(exc).__name__}: {exc}"
+    detail = redact(
+        f"{type(exc).__name__}: {exc}", extra_secrets=extra_secrets or None
+    )
+    return "permanent", None, detail
 
 
 def _retry_after_seconds(exc: BaseException) -> float | None:
@@ -1139,8 +1152,9 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
     """Дешёвый GET /v1/models: множество advertised id или None (fail-open).
 
     Best-effort: 401/403 — fail-closed RuntimeError (вердикт всё равно
-    невозможен); сеть/429/5xx/timeout/битый или недокачанный ответ
-    (UnicodeDecodeError/HTTPException) — одна строка в лог и идём в цепочку.
+    невозможен); любой другой сбой (сеть/429/5xx/timeout/битый, недокачанный
+    или неожиданный по форме ответ, MemoryError/RecursionError) — одна строка
+    в лог и идём в цепочку: preflight никогда не роняет review.
     """
     req = urllib.request.Request(
         NVIDIA_MODELS_URL,
@@ -1154,6 +1168,11 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
+        items = data.get("data") if isinstance(data, dict) else None
+        advertised = {
+            str(item["id"]) for item in (items if isinstance(items, list) else [])
+            if isinstance(item, dict) and item.get("id")
+        }
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise RuntimeError(
@@ -1165,25 +1184,13 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
             file=sys.stderr,
         )
         return None
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        json.JSONDecodeError,
-        OSError,
-        UnicodeDecodeError,
-        http.client.HTTPException,
-    ) as exc:
+    except Exception as exc:  # noqa: BLE001 — preflight best-effort: fail-open
         print(
             f"[test-user] preflight: /v1/models failed: {type(exc).__name__}; "
             "continuing (fail-open)",
             file=sys.stderr,
         )
         return None
-    items = data.get("data") if isinstance(data, dict) else None
-    advertised = {
-        str(item["id"]) for item in (items or [])
-        if isinstance(item, dict) and item.get("id")
-    }
     return advertised or None
 
 
@@ -1263,7 +1270,9 @@ def review_with_fallback(
                     timeout=timeout,
                 )
             except Exception as exc:  # noqa: BLE001 — классифицируем ниже
-                kind, status, detail = _classify_review_error(exc)
+                kind, status, detail = _classify_review_error(
+                    exc, extra_secrets=(api_key,)
+                )
                 elapsed = _now() - attempt_started
                 print(
                     f"[test-user] review attempt model={model} "
