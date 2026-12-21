@@ -179,6 +179,27 @@ class RetrievalEnforcementTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in found], ["fresh"])
         self.assertNotIn("expired", report["skipped"])
 
+    def test_unrepresentable_ttl_is_clamped_not_crash(self) -> None:
+        # ttl_days схемно positive int без верхней границы, а timedelta
+        # вмещает максимум 999999999 дней: больший ttl = «не истекает»
+        # (кламп к timedelta.max), а не OverflowError, роняющий весь retrieve.
+        # 999_999_999 — верхняя представимая граница, дальше идут клампы.
+        for ttl in (999_999_999, 1_000_000_000, 10**9, 10**18, 10**30):
+            with self.subTest(ttl=ttl):
+                found, report = self.retrieve([lesson(id=f"huge-{ttl}", ttl_days=ttl)])
+                self.assertEqual([item["id"] for item in found], [f"huge-{ttl}"])
+                self.assertNotIn("expired", report["skipped"])
+
+    def test_unrepresentable_ttl_keeps_ancient_lesson(self) -> None:
+        # Кламп не должен превращать «не истекает» в удаление старого урока:
+        # возраст ~740k дней меньше timedelta.max.
+        ancient = lesson(
+            id="ancient", created_at="0001-01-01T00:00:00Z", ttl_days=10**9
+        )
+        found, report = self.retrieve([ancient])
+        self.assertEqual([item["id"] for item in found], ["ancient"])
+        self.assertNotIn("expired", report["skipped"])
+
     def test_missing_ttl_is_informational_not_fatal(self) -> None:
         found, report = self.retrieve([lesson()])
         self.assertEqual([item["id"] for item in found], ["pages-source-only"])
