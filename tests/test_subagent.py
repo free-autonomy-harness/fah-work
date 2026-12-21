@@ -162,9 +162,8 @@ class SubagentStatsTest(unittest.TestCase):
         self.assertEqual(
             load_chain_models(),
             [
-                "subq-savant-1.4",
-                "moonshotai/kimi-k3.1-pro",
                 "z-ai/glm-5.3-flash",
+                "moonshotai/kimi-k3.1-pro",
                 "minimaxai/minimax-m3.1-flash",
                 "thinkingmachines/inkling-2-small",
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",

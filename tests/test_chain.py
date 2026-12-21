@@ -35,25 +35,20 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        # Решение владельца 2026-12-18: прямой SubQ первым маршрутом.
-        # Mistral Large 4 снят (410 Gone) → NVIDIA-маршрутов 5.
-        self.assertEqual(len(chain), 6)
-        self.assertEqual(chain[0]["name"], "subq-savant-1.4-direct")
-        self.assertEqual(chain[0]["provider"], "subq")
-        self.assertEqual(chain[0]["key_env"], "SUBQ_API_KEY")
+        # Срочная замена 2026-12-21: SubQ/Savant убран, первым идёт glm на
+        # NVIDIA_API_KEY. Mistral Large 4 снят (410 Gone) → NVIDIA-маршрутов 5.
+        self.assertEqual(len(chain), 5)
+        self.assertEqual(chain[0]["name"], "glm-5.3-flash-nvidia")
+        self.assertEqual(chain[0]["provider"], "nvidia")
+        self.assertEqual(chain[0]["key_env"], "NVIDIA_API_KEY")
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
         self.assertEqual(len(nvidia_routes), 5)
-        self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY", "SUBQ_API_KEY"})
-        # Порядок прогона и user-selected timeouts. Chain v2 (решение
-        # владельца 2026-12-07): по убыванию способностей в кодинге,
-        # Inkling 2 Small между MiniMax и Nemotron. Mistral Large 4 снят:
-        # NVIDIA отдаёт 410 Gone (EOL 2026-12-15).
+        self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY"})
         self.assertEqual(
             [r["model"] for r in chain],
             [
-                "subq-savant-1.4",
-                run_chain.NVIDIA_KIMI_K31_PRO,
                 run_chain.NVIDIA_GLM53_FLASH,
+                run_chain.NVIDIA_KIMI_K31_PRO,
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
                 run_chain.NVIDIA_INKLING_2_SMALL,
                 run_chain.NVIDIA_SUPER_VL,
@@ -61,10 +56,7 @@ class ChainTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            # SubQ первым получает остаток общего бюджета цепочки:
-            # 340 мин (лимит job 360 - 20 запас) - 5 x 55 мин NVIDIA = 65 мин;
-            # в model_chain.json у SubQ фактически 10 мин.
-            [600] + [3300] * 5,
+            [3300] * 5,
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:

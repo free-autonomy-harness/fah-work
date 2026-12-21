@@ -63,24 +63,23 @@ class RepositoryChainTest(unittest.TestCase):
     def setUp(self) -> None:
         self.chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
-    def test_subq_route_is_first(self) -> None:
+    def test_no_subq_route_and_glm_is_first(self) -> None:
+        # Срочная замена 2026-12-21: SubQ/Savant-маршрута в цепочке нет;
+        # первый — glm на NVIDIA_API_KEY.
         first = self.chain[0]
-        self.assertEqual(first["name"], "subq-savant-1.4-direct")
-        self.assertEqual(first["provider"], "subq")
-        self.assertEqual(first["model"], "subq-savant-1.4")
-        self.assertEqual(first["key_env"], "SUBQ_API_KEY")
-        # 10 мин: фиксированный бюджет SubQ; после снятия Mistral Large 4
-        # остаётся 5 NVIDIA-маршрутов по 55 мин (340 - 275 = 65 мин запаса).
-        self.assertEqual(first["timeout_seconds"], 600)
-        self.assertEqual(first["preflight_params"], {"reasoning_effort": "max"})
-        self.assertEqual([r["provider"] for r in self.chain].count("subq"), 1)
+        self.assertEqual(first["name"], "glm-5.3-flash-nvidia")
+        self.assertEqual(first["provider"], "nvidia")
+        self.assertEqual(first["model"], run_chain.NVIDIA_GLM53_FLASH)
+        self.assertEqual(first["key_env"], "NVIDIA_API_KEY")
+        self.assertEqual(first["timeout_seconds"], 3300)
+        self.assertEqual([r["provider"] for r in self.chain].count("subq"), 0)
 
-    def test_nvidia_list_after_subq_is_unchanged(self) -> None:
+    def test_nvidia_list_order(self) -> None:
         self.assertEqual(
-            [r["model"] for r in self.chain[1:]],
+            [r["model"] for r in self.chain],
             [
-                run_chain.NVIDIA_KIMI_K31_PRO,
                 run_chain.NVIDIA_GLM53_FLASH,
+                run_chain.NVIDIA_KIMI_K31_PRO,
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
                 run_chain.NVIDIA_INKLING_2_SMALL,
                 run_chain.NVIDIA_SUPER_VL,
@@ -382,9 +381,9 @@ class CheckModelsWorkflowTest(unittest.TestCase):
         return step["env"]
 
     def test_keys_are_scoped_to_their_route(self) -> None:
-        """SUBQ_API_KEY не должен попадать в env NVIDIA-маршрутов."""
+        """SUBQ_API_KEY в smoke-env нет вовсе (SubQ убран 2026-12-21)."""
         env = self._smoke_env()
-        self.assertIn("matrix.route == 'subq-savant-1.4-direct'", env["SUBQ_API_KEY"])
+        self.assertNotIn("SUBQ_API_KEY", env)
         # NVIDIA_API_KEY остаётся прежним (как в main): его env не меняем.
         self.assertEqual(env["NVIDIA_API_KEY"], "${{ secrets.NVIDIA_API_KEY }}")
 

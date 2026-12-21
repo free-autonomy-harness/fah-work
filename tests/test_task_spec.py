@@ -1061,8 +1061,9 @@ class WorkflowContractTest(unittest.TestCase):
     def test_model_secrets_declared_optional(self) -> None:
         secrets = self.call.get("secrets") or {}
         self.assertLessEqual(
-            {"TASK_TOKEN", "NVIDIA_API_KEY", "SUBQ_API_KEY"}, set(secrets)
+            {"TASK_TOKEN", "NVIDIA_API_KEY"}, set(secrets)
         )
+        self.assertNotIn("SUBQ_API_KEY", secrets)
         for name, block in secrets.items():
             with self.subTest(secret=name):
                 self.assertFalse(block.get("required", False))

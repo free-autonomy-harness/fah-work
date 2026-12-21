@@ -811,18 +811,29 @@ class Harness2Test(unittest.TestCase):
         )
 
     def test_production_chain_with_unleveled_subq_runs_via_fallback(self) -> None:
-        """Боевой model_chain.json (subq первым): не exit 2, а fallback-ранг.
+        """Цепочка с unleveled-моделью первым: не exit 2, а fallback-ранг.
 
         У `subq-savant-1.4` нет уровня в MODEL_CAPABILITY_LEVELS; Harness²
         обязан предупредить, записать `capability=unknown` и продолжить.
         DECISION `MERGED` без патча не исполняется: публикуется кандидат из
-        детерминированного ранга.
+        детерминированного ранга. Боевой model_chain.json больше не содержит
+        SubQ (убран 2026-12-21), поэтому unleveled-маршрут добавляется
+        синтетически перед боевым списком.
         """
         production_chain = json.loads(
             (
                 Path(__file__).resolve().parents[1] / "scripts" / "model_chain.json"
             ).read_text(encoding="utf-8")
         )
+        production_chain = [
+            {
+                "name": "subq-savant-1.4-direct",
+                "provider": "subq",
+                "model": "subq-savant-1.4",
+                "key_env": "SUBQ_API_KEY",
+                "timeout_seconds": 600,
+            }
+        ] + production_chain
         self.write_chain(production_chain)
         with mock.patch.object(run_chain, "log") as log_mock:
             rc = self.run_main(
