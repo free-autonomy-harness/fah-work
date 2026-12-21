@@ -1,27 +1,5 @@
 [
   {
-    "name": "subq-savant-1.4-direct",
-    "provider": "subq",
-    "model": "subq-savant-1.4",
-    "key_env": "SUBQ_API_KEY",
-    "timeout_seconds": 600,
-    "preflight_params": {
-      "reasoning_effort": "max"
-    }
-  },
-  {
-    "name": "kimi-k31-pro-nvidia",
-    "provider": "nvidia",
-    "model": "moonshotai/kimi-k3.1-pro",
-    "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3300,
-    "preflight_params": {
-      "max_tokens": 16384,
-      "seed": 0,
-      "reasoning_effort": "low"
-    }
-  },
-  {
     "name": "glm-5.3-flash-nvidia",
     "provider": "nvidia",
     "model": "z-ai/glm-5.3-flash",
@@ -34,6 +12,18 @@
       "frequency_penalty": 0,
       "presence_penalty": 0,
       "seed": 0
+    }
+  },
+  {
+    "name": "kimi-k31-pro-nvidia",
+    "provider": "nvidia",
+    "model": "moonshotai/kimi-k3.1-pro",
+    "key_env": "NVIDIA_API_KEY",
+    "timeout_seconds": 3300,
+    "preflight_params": {
+      "max_tokens": 16384,
+      "seed": 0,
+      "reasoning_effort": "low"
     }
   },
   {

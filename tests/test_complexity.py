@@ -154,10 +154,22 @@ class GradedChainTest(unittest.TestCase):
                 self.assertEqual(self.nvidia_models(graded), self.LADDER[self.start_index(level):])
 
     def test_subq_route_is_promoted_exactly_one_step(self) -> None:
-        """Только SubQ и только на шаг вперёд: за стартом, не перед ним."""
+        """Только SubQ и только на шаг вперёд: за стартом, не перед ним.
+
+        Синтетический SubQ-маршрут: в репозиторной цепочке его больше нет
+        (убран 2026-12-21), но механика promotion в коде остаётся.
+        """
+        subq_route = {
+            "name": self.SUBQ_NAME,
+            "provider": "subq",
+            "model": "subq/subq-savant-1.4",
+            "key_env": "SUBQ_API_KEY",
+            "timeout_seconds": 600,
+        }
+        chain = full_chain() + [subq_route]
         for level in range(1, 6):
             with self.subTest(level=level):
-                graded = complexity.graded_chain(full_chain(), level)
+                graded = complexity.graded_chain(chain, level)
                 self.assertEqual(self.subq_indexes(graded), [1])
                 self.assertEqual(graded[0]["model"], self.LADDER[self.start_index(level)])
                 self.assertEqual(graded[1]["name"], self.SUBQ_NAME)
@@ -176,7 +188,13 @@ class GradedChainTest(unittest.TestCase):
         # Чужой маршрут стоит первым во входной цепочке, SubQ в середине:
         # порядок входа не даёт ни одному из них права на подъём.
         chain = [other] + [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
-        subq = next(r for r in full_chain() if r["name"] == self.SUBQ_NAME)
+        subq = {
+            "name": self.SUBQ_NAME,
+            "provider": "subq",
+            "model": "subq/subq-savant-1.4",
+            "key_env": "SUBQ_API_KEY",
+            "timeout_seconds": 600,
+        }
         chain.insert(3, subq)
         graded = complexity.graded_chain(chain, 1)
         names = [r["name"] for r in graded]
@@ -244,8 +262,8 @@ class GradedChainTest(unittest.TestCase):
 
     def test_repository_chain_covers_all_routes(self) -> None:
         graded = complexity.graded_chain(full_chain(), 1)
-        # 5 NVIDIA-уровней (Mistral снят) + прямой SubQ одним шагом вперёд.
-        self.assertEqual(len(graded), len(complexity.MODEL_CAPABILITY_LEVELS) + 1)
+        # 5 NVIDIA-уровней (Mistral снят); SubQ-маршрута нет (убран 2026-12-21).
+        self.assertEqual(len(graded), len(complexity.MODEL_CAPABILITY_LEVELS))
         for level in range(1, 7):
             with self.subTest(level=level):
                 self.assertTrue(complexity.graded_chain(full_chain(), level))
@@ -320,9 +338,8 @@ class RunChainComplexityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), [])
             self.assertEqual(code, 0)
-            # Baseline-цепочка стартует с прямого SubQ (решение владельца
-            # 2026-12-18), дальше идёт NVIDIA-список.
-            self.assertEqual(tried, ["subq-savant-1.4-direct"])
+            # Baseline-цепочка стартует с glm (SubQ убран 2026-12-21).
+            self.assertEqual(tried, ["glm-5.3-flash-nvidia"])
             self.assertNotIn("complexity_level", meta)
 
     def test_complexity_selects_start_route_and_falls_forward(self) -> None:
@@ -333,15 +350,15 @@ class RunChainComplexityTest(unittest.TestCase):
             self.assertEqual(tried, ["minimax-m3.1-flash-nvidia"])
             self.assertEqual(meta["complexity_level"], 3)
 
-    def test_subq_is_one_step_after_start_route(self) -> None:
-        """SubQ идёт сразу за стартовой моделью уровня и не подменяет её."""
+    def test_disabled_start_route_falls_to_next_capable(self) -> None:
+        """Стартовая модель отключена → следующая по лестнице (glm)."""
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(
                 Path(tmp), ["--complexity", "3"],
                 disabled_routes="minimax-m3.1-flash-nvidia",
             )
             self.assertEqual(code, 0)
-            self.assertEqual(tried, ["subq-savant-1.4-direct"])
+            self.assertEqual(tried, ["glm-5.3-flash-nvidia"])
             self.assertEqual(meta["complexity_level"], 3)
 
     def test_disabled_start_route_falls_to_more_capable(self) -> None:
