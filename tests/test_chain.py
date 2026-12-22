@@ -825,6 +825,94 @@ class ChainTest(unittest.TestCase):
             self.assertIn("symlink", marker)
             self.assertNotIn("supersecret1", marker)
 
+    def test_hermes_home_logs_root_regular_file_is_redacted(self) -> None:
+        """Fuzz: hermes-logs-файл (не каталог) не оставляет сырой секрет.
+
+        Docker монтирует каталог, но если на его месте обычный файл, прежний
+        код молча возвращался, и секрет оставался в артефакте. Файл
+        читается и перезаписывается через fd (O_NOFOLLOW), инцидент идёт в
+        errors и маркер.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            logs = out_dir / "hermes-logs"
+            logs.write_text(
+                "head\nAuthorization: Bearer supersecret1\ntail\n",
+                encoding="utf-8",
+            )
+
+            # Хвост worker-лога не читает файл-корень и не падает.
+            self.assertEqual(run_chain.hermes_worker_log_tail(out_dir), "")
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertTrue(logs.is_file())
+            content = logs.read_text(encoding="utf-8")
+            self.assertNotIn("supersecret1", content)
+            self.assertIn("head\n", content)
+            self.assertIn("tail\n", content)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("regular file", errors[0])
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("regular file", marker)
+            self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_root_regular_file_unwritable_is_removed(self) -> None:
+        """Файл-корень без права записи: fail-closed удаление + ошибка.
+
+        Секрет нельзя перезаписать — файл удаляется целиком, а не остаётся
+        в артефакте; маркер честно говорит об удалении.
+        """
+        if os.geteuid() == 0:
+            self.skipTest("root ignores file permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            logs = out_dir / "hermes-logs"
+            logs.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            logs.chmod(0o444)
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertFalse(logs.exists())
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("redaction failed", errors[0])
+            self.assertIn("root file removed", errors[0])
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_root_fifo_removed_without_hanging(self) -> None:
+        """Корень-FIFO: не вешаем redaction, удаляем запись, репортим."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            logs = out_dir / "hermes-logs"
+            os.mkfifo(logs)
+            result: list[list[str]] = []
+
+            def run() -> None:
+                result.append(
+                    run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+                )
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            worker.join(5)
+
+            self.assertFalse(worker.is_alive(), "root FIFO blocked redaction")
+            self.assertFalse(logs.exists())
+            self.assertEqual(len(result), 1)
+            self.assertEqual(len(result[0]), 1, result[0])
+            self.assertIn("FIFO", result[0][0])
+            self.assertIn("removed", result[0][0])
+
     def test_hermes_home_logs_root_swap_race_reports_incident(self) -> None:
         """F1: подмена корня между is_dir() и open() даёт ENOTDIR, не ELOOP.
 

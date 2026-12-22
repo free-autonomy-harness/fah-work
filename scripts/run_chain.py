@@ -1507,6 +1507,82 @@ def _report_hermes_log_errors(out_dir: Path, errors: list[str]) -> None:
         log(f"hermes-logs: {message}")
 
 
+def _file_type_name(mode: int) -> str:
+    """Имя типа записи для сообщений об инциденте (без трейсбека)."""
+    if stat.S_ISREG(mode):
+        return "regular file"
+    if stat.S_ISFIFO(mode):
+        return "FIFO"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode):
+        return "character device"
+    if stat.S_ISBLK(mode):
+        return "block device"
+    return "not a directory"
+
+
+def _handle_non_dir_root(
+    logs_dir: Path, errors: list[str], secrets: list[str]
+) -> bool:
+    """Обработать hermes-logs-корень, который не является каталогом.
+
+    Docker монтирует в контейнер КАТАЛОГ, поэтому файл/FIFO/устройство на
+    этом месте — аномалия или подмена. Молча пропускать нельзя: сырой лог с
+    секретом остался бы в артефакте (наблюдение фаззинга). Регулярный файл
+    редактируем через fd: O_NOFOLLOW не разыменовывает подменённый симлинк,
+    O_NONBLOCK не вешает open на подменённом FIFO. Остальные типы удаляем
+    через fd родителя. Каждый исход пишем в errors (и маркер).
+
+    Возвращает False, если к моменту проверки корень снова каталог: тогда
+    дальше работает обычный обход.
+    """
+    try:
+        mode = os.lstat(logs_dir).st_mode
+    except OSError:
+        # Записи нет (или нет доступа к родителю) — обрабатывать нечего.
+        return True
+    if stat.S_ISDIR(mode):
+        return False
+    if stat.S_ISLNK(mode):
+        _unlink_quiet(logs_dir)
+        errors.append("hermes-logs: root is a symlink; not followed")
+        return True
+    kind = _file_type_name(mode)
+    if stat.S_ISREG(mode):
+        fd = -1
+        try:
+            fd = os.open(logs_dir, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                # Между lstat и open тип подменили: чужое не читаем/не пишем.
+                raise OSError(errno.EINVAL, "hermes-logs root changed type")
+            raw = _read_text_fd(fd)
+            redacted = redact(raw, extra_secrets=secrets or None)
+            if redacted != raw:
+                _write_text_fd(fd, redacted)
+            errors.append(f"hermes-logs: root is a {kind}; contents redacted")
+            return True
+        except OSError as exc:
+            removed = _unlink_quiet(logs_dir)
+            detail = (
+                "root file removed"
+                if removed
+                else "root file removal failed; raw log may remain"
+            )
+            errors.append(
+                f"hermes-logs: root is a {kind}; redaction failed "
+                f"({exc.__class__.__name__}); {detail}"
+            )
+            return True
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    removed = _unlink_quiet(logs_dir)
+    detail = "removed" if removed else "removal failed; entry may remain"
+    errors.append(f"hermes-logs: root is a {kind}; {detail}")
+    return True
+
+
 def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     """Прогнать собранные логи Hermes через общий redact-пайплайн (fail-closed).
 
@@ -1523,6 +1599,9 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     перезаписываем и удаляем записи через dir_fd: подмена подкаталога
     симлинком между листингом и операцией не уводит её в цель ссылки.
     Сам корень-симлинк не разыменовываем (docker смонтировал бы его цель).
+    Если корень — не каталог (обычный файл, FIFO, устройство), файл
+    редактируется через fd, а прочее удаляется; инцидент репортится, чтобы
+    сырой лог не уехал в артефакт молча.
     Симлинки и не-регулярные файлы удаляются без разыменования. Если файл
     не удалось прочитать/перезаписать, сырой лог с секретами НЕ остаётся в
     каталоге: удаляем его (best effort: каталогу при необходимости
@@ -1540,7 +1619,13 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
         _report_hermes_log_errors(out_dir, errors)
         return errors
     if not logs_dir.is_dir():
-        return errors
+        # Корень не каталог (обычный файл/FIFO/устройство): docker монтирует
+        # каталог, так что это аномалия или подмена. Сырой лог с секретом не
+        # оставляем: файл редактируем через fd, остальное удаляем, инцидент
+        # пишем в errors + маркер (без трейсбека).
+        if _handle_non_dir_root(logs_dir, errors, secrets):
+            _report_hermes_log_errors(out_dir, errors)
+            return errors
     try:
         root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
