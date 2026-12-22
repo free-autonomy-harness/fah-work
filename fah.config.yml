@@ -1,6 +1,6 @@
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # providers.<name>.secret — ИМЯ секрета, queue — ключевая очередь
-# (issue = Q1, service = Q2, subq = Q4/Q5), limit — сколько задач
+# (issue = Q1, service = Q2, subq = Q4/Q5/Q6), limit — сколько задач
 # одновременно выдерживает ОДИН ключ провайдера (источник истины;
 # env-override: HARNESS_KEY_LIMIT_<PROVIDER>).
 providers:

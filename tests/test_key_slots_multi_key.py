@@ -316,6 +316,19 @@ class SlotMappingTest(unittest.TestCase):
             with self.assertRaises(key_slots.KeySlotError):
                 key_slots.resolve_key_for_slot("subq", slot, env, config={})
 
+    def test_slot_at_allowlist_boundary(self) -> None:
+        # Слот 80 -- последний слот индекса 16 при лимите 5: (80-1)//5+1 = 16.
+        # Слот 81 считает индекс 17 -- за allowlist, fail-closed без значения.
+        env = clean_env(SUBQ_API_KEY_16=VALUE_2, HARNESS_KEY_LIMIT_SUBQ="5")
+        self.assertEqual(
+            key_slots.resolve_key_for_slot("subq", 80, env, config={})["name"],
+            "SUBQ_API_KEY_16",
+        )
+        with self.assertRaises(key_slots.KeySlotError) as cm:
+            key_slots.resolve_key_for_slot("subq", 81, env, config={})
+        self.assertIn("allowlist", str(cm.exception))
+        self.assertNotIn(VALUE_2, str(cm.exception))
+
     def test_report_contains_no_values(self) -> None:
         env = clean_env(
             SUBQ_API_KEY=VALUE_1, SUBQ_API_KEY_2=VALUE_2,
@@ -378,6 +391,14 @@ class ApplyProviderSlotTest(unittest.TestCase):
         )
         with self.assertRaises(key_slots.KeySlotError):
             key_slots.apply_provider_key_slot("subq", 1, env, config={})
+        self.assertNotIn("SUBQ_API_KEY", env)
+
+    def test_negative_issue_fails_closed_before_key_choice(self) -> None:
+        env = clean_env(SUBQ_API_KEY_2=VALUE_2)
+        with self.assertRaises(ValueError) as cm:
+            key_slots.apply_provider_key_slot("subq", -1, env, config={})
+        self.assertIn("issue must be >= 0", str(cm.exception))
+        # Подстановки не было: base-ключ не выставлен.
         self.assertNotIn("SUBQ_API_KEY", env)
 
     def test_no_keys_fails_closed(self) -> None:
@@ -664,6 +685,17 @@ class SubqPriorityTest(unittest.TestCase):
             key_slots.queue_key_names("subq", self.ENV, config={}),
             ["SUBQ_API_KEY", "SUBQ_API_KEY_2", "SUBQ_API_KEY_3"],
         )
+
+    def test_shorthand_priority_applies_to_issue_only(self) -> None:
+        # priority без mapping (scalar или список) -- shorthand issue-потока:
+        # service его не получает и остаётся на каноническом порядке.
+        for shorthand, expected in (([2], [2]), (3, [3])):
+            config = {"providers": {"subq": {"limit": 5, "priority": shorthand}}}
+            with self.subTest(shorthand=shorthand):
+                self.assertEqual(
+                    key_slots.subq_key_priority("issue", config), expected
+                )
+                self.assertEqual(key_slots.subq_key_priority("service", config), [])
 
     def test_cli_purpose_orders_the_queue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
