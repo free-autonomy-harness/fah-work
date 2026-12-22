@@ -2148,6 +2148,224 @@ class RepoRenameNormalizationTest(unittest.TestCase):
         self.assertEqual(expected["   "], "")
 
 
+class RepoRenameTableValidationTest(unittest.TestCase):
+    """T84: REPO_RENAMES is validated data, not trusted data."""
+
+    def test_live_table_has_no_problems(self) -> None:
+        self.assertEqual(tur.validate_repo_renames(), [])
+
+    def test_empty_key_and_value_are_reported(self) -> None:
+        self.assertEqual(
+            tur.validate_repo_renames({"": "o/a", "o/b": ""}),
+            ["empty rename key", "empty rename value: o/b"],
+        )
+
+    def test_malformed_names_are_reported(self) -> None:
+        problems = tur.validate_repo_renames(
+            {"o a": "o/c", "o/d": "o/e/f", "o/g": "/h"}
+        )
+        self.assertEqual(
+            len([item for item in problems if item.startswith("malformed")]), 3
+        )
+
+    def test_all_dots_segment_is_rejected(self) -> None:
+        # review69 follow-up: "..." matches the character class but is never
+        # a repository name; pin the extra segment check in _valid_repo_name.
+        self.assertFalse(tur._valid_repo_name("..."))
+        self.assertFalse(tur._valid_repo_name("o/..."))
+        self.assertTrue(tur._valid_repo_name("o/.github"))
+        self.assertEqual(
+            tur.validate_repo_renames({"o/a": "..."}),
+            ["malformed rename name: 'o/a' -> '...'"],
+        )
+
+    def test_self_rename_is_reported_case_insensitively(self) -> None:
+        self.assertEqual(
+            tur.validate_repo_renames({"o/a": "O/A"}), ["self rename: o/a"]
+        )
+
+    def test_duplicate_key_after_casefold_is_reported(self) -> None:
+        self.assertEqual(
+            tur.validate_repo_renames({"o/a": "o/b", "O/A": "o/c"}),
+            ["duplicate rename key: o/a"],
+        )
+
+    def test_cycle_is_reported_once_deterministically(self) -> None:
+        table = {"o/b": "o/a", "o/a": "o/b"}
+        expected = ["rename cycle: o/a -> o/b -> o/a"]
+        for _ in range(10):
+            self.assertEqual(tur.validate_repo_renames(table), expected)
+
+    def test_long_cycle_is_deterministic_in_resolver(self) -> None:
+        cycle = {f"o/n{index}": f"o/n{(index + 1) % 7}" for index in range(7)}
+        problems = tur.validate_repo_renames(cycle)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("rename cycle: o/n0 ->"))
+        with mock.patch.dict(tur.REPO_RENAMES, cycle):
+            first = tur.canonical_repo("o/n0")
+            for _ in range(10):
+                self.assertEqual(tur.canonical_repo("o/n0"), first)
+        # Seven links exceed MAX_RENAME_DEPTH=5: deterministic stop, no hang.
+        self.assertEqual(first, "o/n5")
+
+    def test_valid_chain_has_no_problems(self) -> None:
+        self.assertEqual(
+            tur.validate_repo_renames({"o/a": "o/b", "o/b": "o/c"}), []
+        )
+
+    def test_empty_and_self_values_resolve_to_identity(self) -> None:
+        # Even invalid data patched in at runtime must not produce the
+        # partial "<org>/" artifact or a case-only rewrite.
+        with mock.patch.dict(tur.REPO_RENAMES, {"o/a": "", "o/b": "O/B"}):
+            self.assertEqual(tur.canonical_repo("o/a"), "o/a")
+            self.assertEqual(tur.canonical_repo("o/b"), "o/b")
+
+    def test_whitespace_and_case_are_normalized(self) -> None:
+        self.assertEqual(
+            tur.validate_repo_renames({" Harness-Core ": " fah-core "}), []
+        )
+
+    def test_falsy_names_are_treated_as_empty(self) -> None:
+        # T38 nit closure: TC16 pinned only ""/"   " for str(name or "").
+        for value in (None, 0, False, "", "   "):
+            self.assertEqual(tur.canonical_repo(value), "")
+            self.assertFalse(tur.same_repo(value, "o/core", current="o/core"))
+
+    def test_canonical_key_falsy_is_empty(self) -> None:
+        # review69 follow-up: canonical_repo pre-normalizes, so only a direct
+        # call pins the str(name or "") guard of _canonical_repo_key itself.
+        for value in (None, 0, False, "", "   "):
+            self.assertEqual(tur._canonical_repo_key(value), "")
+        self.assertEqual(
+            tur._canonical_repo_key(" Harness-Core "), "harness-core"
+        )
+
+
+class NumberCoercionTest(unittest.TestCase):
+    """T84: one fail-closed int() helper for issue/parent numbers."""
+
+    def test_int_or_matrix(self) -> None:
+        self.assertEqual(tur._int_or(None), 0)
+        self.assertEqual(tur._int_or("x"), 0)
+        self.assertEqual(tur._int_or(0), 0)
+        self.assertEqual(tur._int_or(-5), 0)
+        self.assertEqual(tur._int_or(True), 0)
+        self.assertEqual(tur._int_or(2.5), 0)
+        self.assertEqual(tur._int_or(float("inf")), 0)
+        self.assertEqual(tur._int_or("42"), 42)
+        self.assertEqual(tur._int_or(42), 42)
+        self.assertEqual(tur._int_or(" 7 "), 7)
+        self.assertEqual(tur._int_or("x", 9), 9)
+
+    def test_issue_parent_huge_number_marker_is_fail_closed(self) -> None:
+        # int() has a digit limit: an untrusted body must not raise.
+        marker = "Родитель: o/core#" + "9" * 5000
+        self.assertEqual(tur.issue_parent(marker), ("o/core", 0))
+
+    def test_legacy_in_scope_survives_invalid_numbers(self) -> None:
+        self.assertFalse(
+            tur.legacy_in_scope(
+                {"number": "x", "body": ""},
+                alias="",
+                parent_issue="y",  # type: ignore[arg-type]
+                parent_repo="o/core",
+                repo="o/core",
+            )
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                {"number": 49, "body": "Родитель: o/core#" + "9" * 5000},
+                alias="",
+                parent_issue=48,
+                parent_repo="o/core",
+                repo="o/core",
+            )
+        )
+
+    def test_legacy_in_scope_zero_parent_never_matches_garbage_marker(self) -> None:
+        # parent_issue=0 is "no parent constraint": a huge marker whose
+        # number overflows int() coerces to ("o/core", 0) and must not be
+        # accepted as matching "parent 0" (with or without an alias).
+        garbage = {
+            "number": 49,
+            "body": "Родитель: o/core#" + "9" * 5000,
+            "labels": [{"name": "target:console"}],
+        }
+        self.assertFalse(
+            tur.legacy_in_scope(
+                garbage, alias="", parent_issue=0, parent_repo="o/core", repo="o/core"
+            )
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                garbage,
+                alias="console",
+                parent_issue=0,
+                parent_repo="o/core",
+                repo="o/core",
+            )
+        )
+        # Positive control: a well-formed marker still matches its parent.
+        self.assertTrue(
+            tur.legacy_in_scope(
+                {"number": 50, "body": "Родитель: o/core#48"},
+                alias="",
+                parent_issue=48,
+                parent_repo="o/core",
+                repo="o/core",
+            )
+        )
+
+    def test_reconcile_skips_non_positive_issue_numbers(self) -> None:
+        valid = marked_issue(
+            48, "[console] Valid", "details",
+            key="console.create_repository", alias="console",
+        )
+        issues = [
+            {"number": "x"}, {"number": None}, {"number": -1},
+            {"number": 0}, valid,
+        ]
+        view = tur.reconcile_request_ledger(
+            issues, repo="o/core", alias="console"
+        )
+        self.assertEqual([record.issue for record in view.comparable], [48])
+
+    def test_reconcile_string_parent_issue_is_symmetric(self) -> None:
+        # The legacy path coerces parent_issue, the marked-record path used
+        # to compare it raw: "48" != 48 dropped an in-scope record.
+        issue = marked_issue(
+            35, "[console] Old marker", "details",
+            key="create_repository", alias="",
+        )
+        issue["body"] += "\nРодитель: o/core#48\n"
+        view = tur.reconcile_request_ledger(
+            [issue], repo="o/core", alias="",
+            parent_issue="48",  # type: ignore[arg-type]
+            parent_repo="o/core",
+        )
+        self.assertEqual([record.issue for record in view.comparable], [35])
+        self.assertEqual(view.comparable[0].parent, 48)
+
+    def test_append_created_request_invalid_number_returns_none(self) -> None:
+        view = tur.LedgerView(repo="o/core", unresolved=[], comparable=[])
+        identity = tur.request_identity(
+            {"key": "console.create_repository", "title": "t", "details": "d"},
+            alias="console", title="[console] t",
+        )
+        for bad in (
+            {"number": "x"}, {"number": 0}, {"number": -3},
+            {"number": None}, {},
+        ):
+            self.assertIsNone(tur.append_created_request(view, bad, identity))
+        record = tur.append_created_request(
+            view, {"number": 51}, identity,
+            parent_issue="x",  # type: ignore[arg-type]
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record.issue, 51)
+        self.assertEqual(record.parent, 0)
+
+
 class RecreateGuardTest(unittest.TestCase):
     """B T40: repeated findings must prove the fix before a recreate.
 

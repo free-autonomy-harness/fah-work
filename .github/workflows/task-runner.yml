@@ -184,17 +184,29 @@ jobs:
           echo "source=$source" >> "$GITHUB_OUTPUT"
           echo "task token source: $source"
 
-      # Immune-list проверяется до создания write-токена: fah-verify и
-      # fah-manage-settings не получают App-токен агента. Пустой элемент
-      # списка = fail-closed (repo_scope.py).
+      # Immune-list проверяется до создания write-токена. Обычный путь
+      # (issue, meta-review, work/agent, test-user, cost-report) остаётся
+      # строгим: fah-verify и fah-manage-settings не получают App-токен
+      # агента. Узкое исключение вариант B (владелец 2026-12-22) -- только
+      # review-fix/pr-fix: kind=pr-fix, exact PR-репо и ровно
+      # contents:write + pull_requests:read. repo_scope.py всё равно не
+      # расширяет обход дальше дефолтных гейт-записей. Пустой элемент
+      # списка = fail-closed.
       - name: Check task repo scope
         if: steps.token_source.outputs.source == 'app'
         env:
           REPO: ${{ steps.validate.outputs.repo }}
           OWNER: ${{ github.repository_owner }}
+          KIND: ${{ steps.validate.outputs.kind }}
+          CONTENTS: ${{ steps.validate.outputs.contents }}
+          PULL_REQUESTS: ${{ steps.validate.outputs.pull_requests }}
         run: |
           set -euo pipefail
-          python3 work/scripts/repo_scope.py --repo "$REPO" --owner "$OWNER"
+          args=(--repo "$REPO" --owner "$OWNER")
+          if [ "$KIND" = "pr-fix" ] && [ "$CONTENTS" = "write" ] && [ "$PULL_REQUESTS" = "read" ]; then
+            args+=(--pr-fix-repo "$REPO")
+          fi
+          python3 work/scripts/repo_scope.py "${args[@]}"
 
       # App-токен строго в пределах token_scope валидированной спеки. Если
       # у App нет запрошенного права, action падает -- fail-closed, без

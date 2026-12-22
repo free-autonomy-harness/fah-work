@@ -28,18 +28,25 @@ run_chain доверяет ему и не пересчитывает. Без ``H
   ``NVIDIA_API_KEY_1/3/5…``: выполнение issue (agent, target-задачи);
 - Q2 ``service`` — только чётные ``NVIDIA_API_KEY_2/4/6…``: test-user,
   meta-review, shell/lessons/assembler. Никакого fallback на Q1.
-- Q4/Q5 ``subq`` — ``SUBQ_API_KEY`` (ключ 1) + ``SUBQ_API_KEY_2..16``
-  (allowlist, ASCII-цифры): прямые SubQ-потоки. Деградация на NVIDIA —
-  только явная, с записью причины в лог (``select_queue_key_with_degradation``).
+- Q4/Q5/Q6 ``subq`` — ``SUBQ_API_KEY`` (ключ 1 = Q4) + ``SUBQ_API_KEY_2..16``
+  (allowlist, ASCII-цифры; ``_2`` = Q5, ``_3`` = Q6): прямые SubQ-потоки.
+  Деградация на NVIDIA — только явная, с записью причины в лог
+  (``select_queue_key_with_degradation``).
 
 Нумерация ключей НЕ обрывается на дыре: живые ключи после пропуска
 сохраняются (``discover_provider_keys``). Лимит задач на ключ не
 хардкодится: источник истины — ``providers.<provider>.limit`` в
 ``fah.config.yml``, env-override ``HARNESS_KEY_LIMIT_<PROVIDER>``
 (NVIDIA 1, SubQ 5 задаёт деплой, не код); слоты = сумма лимитов живых
-ключей (``provider_slot_count``). Слот k → ключ k по кругу; слота/ключа
-нет → fail-closed (``KeySlotError``): отсутствующий ключ НИКОГДА не
-подменяется чужим.
+ключей (``provider_slot_count``). Номер слота → ключ:
+
+- NVIDIA: слот k → k-е имя по кругу упорядоченного списка живых ключей;
+- SubQ: слот k принадлежит КАНОНИЧЕСКОМУ индексу ``(k-1)//limit + 1``
+  (Q4 = 1..limit, Q5 = limit+1..2*limit, Q6 = 2*limit+1..3*limit);
+  ordinal-подмены нет.
+
+Слота/ключа нет → fail-closed (``KeySlotError``): отсутствующий ключ
+НИКОГДА не подменяется чужим.
 
 ``queue_key_names`` / ``select_queue_key_name`` реализуют динамическое
 обнаружение: Python перечисляет имена с непустыми значениями — без
@@ -255,6 +262,111 @@ def provider_key_limit(
     }
 
 
+def _subq_index(name: str) -> int | None:
+    """Канонический индекс SubQ-имени: ``SUBQ_API_KEY`` → 1, ``_N`` → N (2..16)."""
+    if name == SUBQ_SINGLE_KEY:
+        return 1
+    match = _SUBQ_ALIAS_RE.match(name or "")
+    if not match or match.group(1) is None:
+        return None
+    if not _ASCII_INDEX_RE.match(match.group(1)):
+        return None
+    index = int(match.group(1))
+    return index if 2 <= index <= MAX_KEY_INDEX else None
+
+
+def subq_key_priority(
+    purpose: str = "issue", config: Mapping | None = None
+) -> list[int]:
+    """Приоритет SubQ-ключей для назначения: канонические индексы по порядку.
+
+    Источник -- ``providers.subq.priority.<purpose>`` в ``fah.config.yml``
+    (int или список int). Имена ключей (Q4/Q5/Q6) не хардкодятся: значение --
+    канонический индекс, а не env-имя. Нет значения → [] (канонический
+    порядок). Объявленный мусор → :class:`KeySlotError` (fail-closed, без
+    подстановки чужого ключа); значения ключей в ошибку не попадают.
+    """
+    cfg = load_key_config(DEFAULT_CONFIG_PATH) if config is None else config
+    entry = _provider_config_entry(cfg, PROVIDER_SUBQ)
+    priority = entry.get("priority")
+    if isinstance(priority, Mapping):
+        raw = priority.get(purpose)
+    elif purpose == "issue":
+        # Shorthand: ``priority: 3`` / ``priority: [3]`` -- issue-приоритет.
+        raw = priority
+    else:
+        raw = None
+    if raw is None:
+        return []
+    values = raw if isinstance(raw, list) else [raw]
+    parsed: list[int] = []
+    for value in values:
+        index: int | None
+        if isinstance(value, bool):
+            index = None
+        else:
+            try:
+                index = int(str(value).strip())
+            except (TypeError, ValueError):
+                index = None
+        if index is None or not 1 <= index <= MAX_KEY_INDEX:
+            raise KeySlotError(
+                f"providers.subq.priority.{purpose} must contain canonical "
+                f"key indices 1..{MAX_KEY_INDEX}; refusing to guess the key order"
+            )
+        if index not in parsed:
+            parsed.append(index)
+    return parsed
+
+
+def order_subq_key_names(
+    names: list[str], purpose: str, config: Mapping | None = None
+) -> list[str]:
+    """Порядок SubQ-имён: приоритетные индексы первыми, затем канонический остаток.
+
+    Меняется только ПОРЯДОК выбора: имя отсутствующего ключа не подменяется
+    именем другого индекса (см. :func:`resolve_key_for_slot`).
+    """
+    if not names:
+        return []
+    by_index: dict[int, str] = {}
+    for name in names:
+        index = _subq_index(name)
+        if index is not None:
+            by_index[index] = name
+    ordered: list[str] = []
+    for index in subq_key_priority(purpose, config):
+        name = by_index.get(index)
+        if name is not None and name not in ordered:
+            ordered.append(name)
+    ordered.extend(name for name in names if name not in ordered)
+    return ordered
+
+
+def preferred_queue_candidates(
+    kind: str,
+    candidates: list[str],
+    purpose: str | None,
+    config: Mapping | None = None,
+) -> list[str]:
+    """Пул ротации для purpose: приоритетные живые ключи, иначе все кандидаты.
+
+    ``priority`` -- предпочтение, а не просто сортировка: при ``issue: [3]``
+    и живом Q6 весь issue-поток идёт на Q6 (одной очереди достаточно), Q4/Q5
+    становятся fallback'ом только когда Q6 не сконфигурирован. При
+    ``service: [1, 2]`` ротация идёт внутри Q4/Q5, Q6 -- только если Q4/Q5
+    нет. Пустой/неприменимый приоритет → прежняя ротация по всем кандидатам.
+    """
+    if kind != QUEUE_SUBQ or purpose is None:
+        return candidates
+    priority = subq_key_priority(purpose, config)
+    if not priority:
+        return candidates
+    by_index = {_subq_index(name): name for name in candidates}
+    preferred = [by_index[index] for index in priority if index in by_index]
+    return preferred or candidates
+
+
 def provider_slot_count(
     provider: str,
     env: Mapping[str, str] | None = None,
@@ -274,10 +386,20 @@ def resolve_key_for_slot(
     env: Mapping[str, str] | None = None,
     config: Mapping | None = None,
 ) -> dict:
-    """Слот k → ключ k по кругу; нет ключа слота → fail-closed.
+    """Слот k → ключ k по КАНОНИЧЕСКОМУ индексу; нет ключа → fail-closed.
 
-    Отсутствующий ключ никогда не подменяется чужим: слот вне
-    ``1..slots`` или пустой набор ключей → :class:`KeySlotError`.
+    SubQ: слот принадлежит индексу ``(k - 1) // limit + 1``
+    (``SUBQ_API_KEY``=1/Q4, ``_2``=2/Q5, ``_3``=3/Q6, ...). Отсутствующий
+    ключ индекса НЕ подменяется другим живым ключом: ordinal-подмена
+    запрещена каноном. NVIDIA: прежний контракт -- слот указывает на живое
+    имя по порядку (разреженные индексы не дают несуществующий секрет).
+
+    ``slots`` в отчёте -- ЁМКОСТЬ (``живые ключи × limit``), а не максимум
+    канонического номера: при дырявой нумерации канонический слот может быть
+    больше ёмкости и это штатно наблюдаемо (например, жив только Q6:
+    ``slot 12 of 5``). Потребитель обязан брать номера из
+    :func:`canonical_slot_numbers`, а не ``range(1, slots + 1)``.
+
     Отчёт содержит только ИМЯ ключа и счётчики, никогда значение.
     """
     env = os.environ if env is None else env
@@ -294,22 +416,73 @@ def resolve_key_for_slot(
             f"no live {provider} key: slot {slot} has no key; "
             "fail-closed, no substitution"
         )
-    if slot < 1 or slot > total:
+    if slot < 1:
         raise KeySlotError(
-            f"slot {slot} is outside {provider} slots 1..{total} "
-            f"({len(keys)} key(s) x limit {limit['limit']}); "
+            f"slot {slot} is outside {provider} slots (1..); "
             "fail-closed, no substitution"
         )
-    ordered = [keys[index] for index in sorted(keys)]
+    if provider == PROVIDER_SUBQ:
+        index = (slot - 1) // limit["limit"] + 1
+        if index > MAX_KEY_INDEX:
+            raise KeySlotError(
+                f"slot {slot} is outside {provider} allowlist 1..{MAX_KEY_INDEX}; "
+                "fail-closed, no substitution"
+            )
+        if index not in keys:
+            expected = (
+                SUBQ_SINGLE_KEY if index == 1 else f"{SUBQ_KEY_PREFIX}{index}"
+            )
+            raise KeySlotError(
+                f"slot {slot} belongs to {expected} which is not configured "
+                f"({len(keys)} live {provider} key(s), limit {limit['limit']}); "
+                "fail-closed, no substitution"
+            )
+        name = keys[index]
+    else:
+        if slot > total:
+            raise KeySlotError(
+                f"slot {slot} is outside {provider} slots 1..{total} "
+                f"({len(keys)} key(s) x limit {limit['limit']}); "
+                "fail-closed, no substitution"
+            )
+        ordered = [keys[index] for index in sorted(keys)]
+        name = ordered[(slot - 1) % len(ordered)]
     return {
         "provider": provider,
         "slot": slot,
         "slots": total,
-        "keys": len(ordered),
+        "keys": len(keys),
         "limit_per_key": limit["limit"],
         "limit_source": limit["source"],
-        "name": ordered[(slot - 1) % len(ordered)],
+        "name": name,
     }
+
+
+def canonical_slot_numbers(
+    provider: str,
+    env: Mapping[str, str] | None = None,
+    config: Mapping | None = None,
+) -> list[int]:
+    """Живые КАНОНИЧЕСКИЕ номера слотов по возрастанию (для выбора без CI).
+
+    SubQ: блоки по лимиту для каждого живого индекса -- при живом только Q6
+    это 11..15, а не плотные 1..5 (плотный диапазон указывал бы на чужие
+    индексы и падал бы fail-closed). NVIDIA: прежний контракт -- плотный
+    ``1..keys*limit`` (слот -- позиция в упорядоченном списке имён).
+    Пустой список -- живых ключей нет.
+    """
+    env = os.environ if env is None else env
+    keys = discover_provider_keys(provider, env)
+    if not keys:
+        return []
+    limit = provider_key_limit(provider, env, config)["limit"]
+    if provider == PROVIDER_SUBQ:
+        slots: list[int] = []
+        for index in sorted(keys):
+            start = (index - 1) * limit + 1
+            slots.extend(range(start, start + limit))
+        return slots
+    return list(range(1, len(keys) * limit + 1))
 
 
 def apply_provider_key_slot(
@@ -320,7 +493,10 @@ def apply_provider_key_slot(
 ) -> dict:
     """Выбрать слот/ключ провайдера и положить его в base-переменную.
 
-    ``HARNESS_KEY_SLOT`` приоритетен, иначе ``issue % slots`` (0 → N).
+    ``HARNESS_KEY_SLOT`` приоритетен, иначе слот берётся из живых
+    канонических номеров (:func:`canonical_slot_numbers`): при живом только
+    Q6 выпадают 11..15, а не плотные 1..5. Плотный ``issue % slots``
+    остаётся только для случая без живых ключей (как раньше).
     Слот без ключа → :class:`KeySlotError` (никакой подмены чужим ключом).
     """
     target = os.environ if env is None else env  # type: ignore[assignment]
@@ -330,7 +506,14 @@ def apply_provider_key_slot(
     if _ASCII_INDEX_RE.match(forced):
         slot = int(forced)
     else:
-        slot = slot_for_issue(issue, total)
+        issue = int(issue)
+        if issue < 0:
+            raise ValueError("issue must be >= 0")
+        candidates = canonical_slot_numbers(provider, target, config)
+        if candidates:
+            slot = candidates[(issue - 1) % len(candidates)]
+        else:
+            slot = slot_for_issue(issue, total)
     info = resolve_key_for_slot(provider, slot, target, config)
     value = _live(target.get(info["name"]))
     target[spec["single"]] = value
@@ -527,20 +710,30 @@ def _numbered_env_keys(env: Mapping[str, str]) -> dict[int, str]:
     return _numbered_names(PROVIDER_NVIDIA, env)
 
 
-def queue_key_names(queue: str, env: Mapping[str, str] | None = None) -> list[str]:
+def queue_key_names(
+    queue: str,
+    env: Mapping[str, str] | None = None,
+    purpose: str | None = None,
+    config: Mapping | None = None,
+) -> list[str]:
     """Имена ключей очереди с непустыми значениями, по возрастанию номера.
 
     ``issue`` (Q1): нечётные ``NVIDIA_API_KEY_1/3/5…``; одиночный
     ``NVIDIA_API_KEY`` — только если нечётных нет (обратная совместимость
     agent). ``service`` (Q2): только чётные ``NVIDIA_API_KEY_2/4/6…`` —
-    base/нечётные сюда никогда не подмешиваются. Возвращаются только имена,
-    значения не раскрываются.
+    base/нечётные сюда никогда не подмешиваются. ``subq`` (Q4/Q5/Q6):
+    ``purpose`` задаёт декларативный порядок предпочтения
+    (``providers.subq.priority.<purpose>``); без purpose -- канонический.
+    Возвращаются только имена, значения не раскрываются.
     """
     env = os.environ if env is None else env
     kind = _queue_kind(queue)
     if kind == QUEUE_SUBQ:
         subq = discover_provider_keys(PROVIDER_SUBQ, env)
-        return [subq[i] for i in sorted(subq)]
+        names = [subq[i] for i in sorted(subq)]
+        if purpose is None:
+            return names
+        return order_subq_key_names(names, purpose, config)
     numbered = _numbered_env_keys(env)
     if kind == QUEUE_SERVICE:
         return [numbered[i] for i in sorted(numbered) if i % 2 == 0]
@@ -555,9 +748,11 @@ def queue_key_names(queue: str, env: Mapping[str, str] | None = None) -> list[st
 def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
     """Прочитать ``fah.config.yml`` → декларативные имена/очереди/лимиты.
 
-    Структура: ``{"providers": {<name>: {"secret", "queue", "limit"}}}``
-    (плюс legacy flat ``alias``/``queue`` для NVIDIA). В файле только ИМЕНА,
-    очереди и лимиты, никаких значений. Нет файла → ``{}`` (работает чисто
+    Структура: ``{"providers": {<name>: {"secret", "queue", "limit",
+    "priority"}}}`` (плюс legacy flat ``alias``/``queue`` для NVIDIA).
+    ``priority`` -- порядок ключей очереди по назначению (issue/service),
+    каноническими индексами, не именами. В файле только ИМЕНА, очереди,
+    лимиты и индексы, никаких значений. Нет файла → ``{}`` (работает чисто
     динамическое обнаружение). Битый YAML/структура — fail-closed:
     содержимое файла в ошибку не попадает.
     """
@@ -595,6 +790,8 @@ def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
             "secret": str(entry.get("secret") or "").strip(),
             "queue": str(entry.get("queue") or "").strip().lower(),
             "limit": entry.get("limit"),
+            # Порядок очередей по назначению (индексы, не имена ключей).
+            "priority": entry.get("priority"),
         }
     if not declared:
         return {}
@@ -631,6 +828,8 @@ def select_queue_key_name(
     discriminator: int | str,
     env: Mapping[str, str] | None = None,
     alias: str = "",
+    purpose: str | None = None,
+    config: Mapping | None = None,
 ) -> str:
     """Стабильно выбрать ИМЯ ключа очереди по дискриминатору (issue).
 
@@ -638,10 +837,13 @@ def select_queue_key_name(
     канон и принадлежность очереди ДО чтения значения (см.
     :func:`_validate_queue_alias`); если доступен (есть в секретах с непустым
     значением), выбирается ВСЕГДА он; иначе — динамическое обнаружение
-    очереди, ``index = int(discriminator) % len(candidates)``, 0 → первый
-    кандидат. Один и тот же issue всегда попадает на один и тот же ключ;
-    добавление нового ключа очереди автоматически расширяет ротацию — без
-    правок конфига/vars/кода.
+    очереди и ``index = int(discriminator) % len(pool)``, 0 → первый
+    кандидат. ``pool`` для SubQ с ``purpose`` сужен приоритетом
+    (:func:`preferred_queue_candidates`): issue при живом Q6 всегда берёт
+    Q6, service ротирует Q4/Q5 и берёт Q6 только при их отсутствии. Один и
+    тот же issue всегда попадает на один и тот же ключ; добавление нового
+    ключа очереди автоматически расширяет ротацию — без правок
+    конфига/vars/кода.
 
     Fail-closed: пустая очередь → :class:`QueueSelectionError` с явной
     причиной (никакого fallback на другую очередь). Значения ключей никогда
@@ -656,7 +858,7 @@ def select_queue_key_name(
         _validate_queue_alias(alias, kind)
         if (env.get(alias) or "").strip():
             return alias
-    candidates = queue_key_names(kind, env)
+    candidates = queue_key_names(kind, env, purpose=purpose, config=config)
     if not candidates:
         if kind == QUEUE_SERVICE:
             raise QueueSelectionError(
@@ -681,7 +883,8 @@ def select_queue_key_name(
         ) from None
     if disc < 0:
         raise QueueSelectionError(f"discriminator must be >= 0, got {disc}")
-    return candidates[disc % len(candidates)]
+    pool = preferred_queue_candidates(kind, candidates, purpose, config)
+    return pool[disc % len(pool)]
 
 
 def select_queue_key_with_degradation(
@@ -691,12 +894,17 @@ def select_queue_key_with_degradation(
     fallback: str = QUEUE_ISSUE,
     reason: str = "",
     log=None,
+    purpose: str = "service",
+    config: Mapping | None = None,
 ) -> dict:
-    """SubQ (Q4/Q5) первым; при отказе ВСЕХ SubQ-ключей — явная деградация.
+    """SubQ (Q4/Q5/Q6) первым; при отказе ВСЕХ SubQ-ключей — явная деградация.
 
-    Тихого fallback нет: причина деградации всегда пишется в лог
-    (по умолчанию stderr) и возвращается в отчёте. Если и fallback-очередь
-    пуста — fail-closed, без подмены. Значения ключей не логируются.
+    ``purpose`` (по умолчанию ``service``: meta-review/merge) задаёт порядок
+    SubQ-ключей из ``providers.subq.priority.<purpose>``: сервисные контуры
+    предпочитают Q4/Q5 и берут Q6 последним. Тихого fallback нет: причина
+    деградации всегда пишется в лог (по умолчанию stderr) и возвращается в
+    отчёте. Если и fallback-очередь пуста — fail-closed, без подмены.
+    Значения ключей не логируются.
     """
     env = os.environ if env is None else env
     if log is None:
@@ -704,7 +912,9 @@ def select_queue_key_with_degradation(
             print(message, file=sys.stderr)
         log = _log
     try:
-        name = select_queue_key_name(primary, discriminator, env)
+        name = select_queue_key_name(
+            primary, discriminator, env, purpose=purpose, config=config
+        )
         return {"queue": primary, "name": name, "degraded": False, "reason": ""}
     except QueueSelectionError as exc:
         detail = reason or f"all {primary} keys unavailable: {exc}"
@@ -752,9 +962,19 @@ def select_queue_cli(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sel = sub.add_parser("select-queue", help="pick a key name from a queue")
     sel.add_argument(
-        "--queue", required=True, help="issue (Q1) | service (Q2) | subq (Q4/Q5)"
+        "--queue", required=True, help="issue (Q1) | service (Q2) | subq (Q4/Q5/Q6)"
     )
     sel.add_argument("--discriminator", required=True, help="issue number (integer >= 0)")
+    sel.add_argument(
+        "--purpose",
+        choices=("issue", "service"),
+        default=None,
+        help=(
+            "SubQ key pool from providers.subq.priority.<purpose> "
+            "(issue: Q6 only while it is live; service: rotate Q4/Q5, "
+            "Q6 last). Default: canonical rotation over all keys."
+        ),
+    )
     sel.add_argument(
         "--config",
         default=DEFAULT_CONFIG_PATH,
@@ -780,10 +1000,29 @@ def select_queue_cli(argv: list[str] | None = None) -> int:
                 env = os.environ
             else:
                 env = _parse_secrets_json(raw_json)
-            alias = resolve_queue_alias(load_key_config(args.config), args.queue)
-            name = select_queue_key_name(args.queue, args.discriminator, env, alias=alias)
-            size = len(queue_key_names(args.queue, env))
-        except (QueueSelectionError, ValueError) as exc:
+            config = load_key_config(args.config)
+            # resolve_queue_alias валидирует объявленную очередь, но сам alias
+            # при --purpose не передаётся для SubQ: alias-ветка выбора вернула
+            # бы имя основного секрета до учёта priority и отменила бы
+            # приоритет. NVIDIA-очереди (issue/service) purpose не
+            # используют -- их декларативный alias сохраняется.
+            alias = resolve_queue_alias(config, args.queue)
+            if args.purpose is not None and _queue_kind(args.queue) == QUEUE_SUBQ:
+                alias = ""
+            name = select_queue_key_name(
+                args.queue,
+                args.discriminator,
+                env,
+                alias=alias,
+                purpose=args.purpose,
+                config=config,
+            )
+            size = len(
+                queue_key_names(
+                    args.queue, env, purpose=args.purpose, config=config
+                )
+            )
+        except (KeySlotError, QueueSelectionError, ValueError) as exc:
             print(f"select-queue: {exc}", file=sys.stderr)
             return 1
         _emit_outputs([f"name={name}"])
