@@ -1061,14 +1061,21 @@ def _unlink_quiet(path: Path) -> bool:
     except OSError:
         pass
     parent = path.parent
+    parent_fd = -1
     try:
-        # Симлинк-каталог не разыменовываем: chmod ушёл бы в цель.
-        if not parent.is_symlink():
-            parent.chmod(parent.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
-        path.unlink()
+        # Родителя открываем O_NOFOLLOW|O_DIRECTORY и chmod'им через fd:
+        # проверка «не симлинк?» с последующим chmod по пути оставляла
+        # окно подмены (TOCTOU), как и в _unlink_at.
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        mode = stat.S_IMODE(os.fstat(parent_fd).st_mode)
+        os.fchmod(parent_fd, mode | stat.S_IWUSR | stat.S_IXUSR)
+        os.unlink(path.name, dir_fd=parent_fd)
         return True
     except OSError:
         return not path.exists() and not path.is_symlink()
+    finally:
+        if parent_fd >= 0:
+            os.close(parent_fd)
 
 
 def _unlink_at(dir_fd: int, name: str) -> bool:
@@ -1121,12 +1128,15 @@ def _read_text_fd(fd: int) -> str:
         if not chunk:
             break
         chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8", errors="replace")
+    # surrogateescape, а не replace: os.environ тоже декодирует байты
+    # surrogateescape-ом, иначе секрет с не-UTF-8 байтами не совпал бы
+    # никогда; заодно при перезаписи сохраняются исходные байты.
+    return b"".join(chunks).decode("utf-8", errors="surrogateescape")
 
 
 def _write_text_fd(fd: int, text: str) -> None:
     """Перезаписать файл через fd целиком."""
-    data = memoryview(text.encode("utf-8"))
+    data = memoryview(text.encode("utf-8", errors="surrogateescape"))
     os.lseek(fd, 0, os.SEEK_SET)
     os.ftruncate(fd, 0)
     while data:
@@ -1272,56 +1282,101 @@ def _redact_logs_in_dir(
 
 
 def _remove_tree_fd(dir_fd: int) -> None:
-    """Удалить содержимое каталога через fd, не следуя симлинкам."""
-    try:
-        with os.scandir(dir_fd) as it:
-            entries = list(it)
-    except OSError:
-        return
-    for entry in entries:
-        name = entry.name
+    """Удалить содержимое каталога через fd, не следуя симлинкам.
+
+    Обход итеративный (явный стек), а не рекурсивный: глубину дерева задаёт
+    недоверенный контейнер, а RecursionError внутри fail-closed purge
+    подменил бы исходное исключение маршрута.
+    """
+    def list_entries(fd: int) -> list[os.DirEntry[str]]:
         try:
-            if entry.is_dir(follow_symlinks=False):
+            with os.scandir(fd) as it:
+                return list(it)
+        except OSError:
+            return []
+
+    # Кадр: [fd, fd родителя (None у корня), имя в родителе, entries, индекс].
+    # Корневой fd принадлежит вызывающему; fd подкаталогов закрываем сами.
+    stack: list[list] = [[dir_fd, None, "", list_entries(dir_fd), 0]]
+    while stack:
+        frame = stack[-1]
+        fd, parent_fd, name, entries, index = frame
+        if index < len(entries):
+            entry = entries[index]
+            frame[4] = index + 1
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_dir:
+                _unlink_at(fd, entry.name)
+                continue
+            try:
+                child_fd = _open_dir_at(fd, entry.name)
+            except OSError:
+                _unlink_at(fd, entry.name)
+                continue
+            stack.append([child_fd, fd, entry.name, list_entries(child_fd), 0])
+        else:
+            stack.pop()
+            if parent_fd is not None:
+                os.close(fd)
                 try:
-                    child_fd = _open_dir_at(dir_fd, name)
-                except OSError:
-                    _unlink_at(dir_fd, name)
-                    continue
-                try:
-                    _remove_tree_fd(child_fd)
-                finally:
-                    os.close(child_fd)
-                try:
-                    os.rmdir(name, dir_fd=dir_fd)
+                    os.rmdir(name, dir_fd=parent_fd)
                 except OSError:
                     pass
-            else:
-                _unlink_at(dir_fd, name)
-        except OSError:
-            continue
 
 
-def _purge_hermes_logs(out_dir: Path) -> None:
+def _purge_hermes_logs(out_dir: Path) -> bool:
     """Fail-closed: убрать собранные логи Hermes, если редакция упала.
 
-    Best effort и никогда не бросает: сырые логи с секретами не должны
-    уехать в артефакт, но подменять исходное исключение тоже нельзя.
+    Best effort и НИКОГДА не бросает (в том числе MemoryError/RecursionError
+    из самого обхода): сырые логи с секретами не должны уехать в артефакт,
+    но подменять исходное исключение тоже нельзя. Возвращает True, если
+    hermes-logs больше нет: вызывающий не должен врать в логе об успехе.
     """
     logs_dir = out_dir / "hermes-logs"
     root_fd = -1
     try:
-        if not logs_dir.is_symlink():
-            root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         root_fd = -1
     if root_fd < 0:
-        _unlink_quiet(logs_dir)
-        return
+        # Каталог мог быть без прав на чтение: возвращаем доступ тем же
+        # способом, что и редакция, но без следования симлинку.
+        try:
+            mode = stat.S_IMODE(os.stat(logs_dir, follow_symlinks=False).st_mode)
+            os.chmod(
+                logs_dir,
+                mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
+                follow_symlinks=False,
+            )
+            root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except (OSError, NotImplementedError):
+            root_fd = -1
+    if root_fd < 0:
+        try:
+            _unlink_quiet(logs_dir)
+        except BaseException:  # noqa: BLE001 - purge не подменяет исключение
+            pass
+    else:
+        try:
+            _remove_tree_fd(root_fd)
+        except BaseException:  # noqa: BLE001 - purge не подменяет исключение
+            pass
+        finally:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(logs_dir, ignore_errors=True)
+        except BaseException:  # noqa: BLE001
+            pass
     try:
-        _remove_tree_fd(root_fd)
-    finally:
-        os.close(root_fd)
-    shutil.rmtree(logs_dir, ignore_errors=True)
+        return not logs_dir.exists() and not logs_dir.is_symlink()
+    except OSError:
+        return False
 
 
 def _error_entry_name(path: Path, secrets: list[str]) -> str:
@@ -1746,9 +1801,9 @@ def run_route(
             log(f"route {route['name']}: {transcript_error}; retrying with legacy -z")
         assert proc is not None
         duration = round(time.monotonic() - started, 2)
-        # Контейнер уже завершён: логи Hermes больше не пишутся, можно
-        # вырезать секреты перед попаданием в артефакт.
-        hermes_log_errors = redact_hermes_home_logs(out_dir, list(secrets))
+        # Контейнер уже завершён: логи Hermes больше не пишутся. Редакцию
+        # делает finally (единая точка для всех веток выхода), повторный
+        # проход здесь лишь дублировал бы обход, маркер и лог.
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
             failure = str(usage.get("failure") or "").strip()
@@ -1856,8 +1911,12 @@ def run_route(
             # Сбой самой редакции (OOM и т.п.): логи удаляем fail-closed, а
             # исходное исключение маршрута не теряем; если его нет, сбой
             # редакции пробрасываем дальше.
-            _purge_hermes_logs(out_dir)
-            log("hermes-logs: redaction crashed; logs purged (fail-closed)")
+            purged = _purge_hermes_logs(out_dir)
+            log(
+                "hermes-logs: redaction crashed; logs purged (fail-closed)"
+                if purged
+                else "hermes-logs: redaction crashed; purge FAILED (best effort)"
+            )
             if pending is None:
                 raise
         else:
