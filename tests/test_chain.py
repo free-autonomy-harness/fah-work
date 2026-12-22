@@ -1048,6 +1048,39 @@ class ChainTest(unittest.TestCase):
             self.assertNotIn("raw log removed from", errors[0])
             self.assertNotIn("supersecret1", errors[0])
 
+    def test_hermes_home_logs_resolve_outside_entry_is_removed(self) -> None:
+        """F7: запись, резолвящаяся за пределы hermes-logs, убирается из артефакта."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            target = logs / "swapped.log"
+            target.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            outside = root / "outside.txt"
+            outside.write_text("host content\n", encoding="utf-8")
+            original_resolve = Path.resolve
+
+            def flaky_resolve(self, *args, **kwargs):
+                if Path(self) == target:
+                    return outside
+                return original_resolve(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "resolve", flaky_resolve):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertEqual(len(errors), 1)
+            self.assertIn("resolves outside hermes-logs", errors[0])
+            # Запись удалена из артефакта, цель за корнем не тронута.
+            self.assertFalse(target.exists())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "host content\n")
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("supersecret1", marker)
+
     def test_hermes_home_logs_redacts_env_without_extra_secrets(self) -> None:
         """Пустой secrets: redact всё равно вызывается и сканирует env."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1227,6 +1260,68 @@ class ChainTest(unittest.TestCase):
                         out_dir=out, timeout=10, image="img",
                     )
             self.assertNotIn("supersecret1", log_file.read_text(encoding="utf-8"))
+
+    def test_run_route_finally_crash_reraises_and_purges_logs(self) -> None:
+        """F8: сбой finally-redact не глотается и не оставляет сырые логи."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            (logs / "x.log").write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+
+            def raise_timeout(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, 10, output="", stderr="partial")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "kill_container", return_value=True), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=raise_timeout), \
+                    mock.patch.object(
+                        run_chain, "redact_hermes_home_logs",
+                        side_effect=MemoryError("simulated OOM"),
+                    ):
+                with self.assertRaises(MemoryError):
+                    run_chain.run_route(
+                        route, prompt="p", base=root / "base", workspace=root / "ws",
+                        out_dir=out, timeout=10, image="img",
+                    )
+            # Fail-closed: каталог с потенциально сырыми логами удалён.
+            self.assertFalse(logs.exists())
+
+    def test_run_route_finally_crash_keeps_unexpected_error(self) -> None:
+        """F8: сбой finally-redact не подменяет непойманное исключение маршрута."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            (logs / "x.log").write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+
+            def boom(cmd, **kwargs):
+                raise RuntimeError("unexpected")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=boom), \
+                    mock.patch.object(
+                        run_chain, "redact_hermes_home_logs",
+                        side_effect=MemoryError("simulated OOM"),
+                    ):
+                with self.assertRaises(RuntimeError):
+                    run_chain.run_route(
+                        route, prompt="p", base=root / "base", workspace=root / "ws",
+                        out_dir=out, timeout=10, image="img",
+                    )
+            self.assertFalse(logs.exists())
 
     def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()

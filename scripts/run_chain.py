@@ -1125,6 +1125,25 @@ def _hermes_log_files(logs_dir: Path) -> tuple[list[Path], list[Path]]:
     return files, unreadable
 
 
+def _purge_hermes_logs(out_dir: Path) -> None:
+    """Fail-closed: убрать собранные логи Hermes, если редакция упала.
+
+    Best effort и никогда не бросает: сырые логи с секретами не должны
+    уехать в артефакт, но подменять исходное исключение тоже нельзя.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    try:
+        if logs_dir.is_symlink() or not logs_dir.is_dir():
+            _unlink_quiet(logs_dir)
+            return
+        files, _unreadable = _hermes_log_files(logs_dir)
+        for path in files:
+            _unlink_quiet(path)
+        shutil.rmtree(logs_dir, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _error_entry_name(path: Path, secrets: list[str]) -> str:
     """Имя записи для сообщений об ошибке: без секретов и управляющих символов.
 
@@ -1216,6 +1235,10 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     for path in log_files:
         try:
             if not path.resolve().is_relative_to(logs_root):
+                # Запись резолвится за пределы каталога (контейнер мог
+                # подменить каталог симлинком): из артефакта её убираем, но
+                # цель за корнем не читаем и не перезаписываем.
+                _unlink_quiet(path)
                 errors.append(
                     f"{_error_entry_name(path, secrets)}: resolves outside hermes-logs"
                 )
@@ -1640,15 +1663,32 @@ def run_route(
             "hermes_logs_errors": hermes_log_errors,
         }
     finally:
+        # Состояние исключения, уже летящего из try: сбой редакции ниже не
+        # должен его подменить.
+        pending = sys.exc_info()[1]
         heartbeat_stop.set()
-        env_file.unlink(missing_ok=True)
+        try:
+            env_file.unlink(missing_ok=True)
+        except OSError:
+            pass
         # Последний рубеж для ЛЮБОЙ ветки выхода, включая неожиданное
         # исключение: artifact upload в agent.yml идёт if: always(), и сырые
         # логи Hermes с секретами не должны уехать в артефакт. Список
         # мутируется на месте, поэтому возвращаемый attempt тоже его увидит.
-        for message in redact_hermes_home_logs(out_dir, list(secrets)):
-            if message not in hermes_log_errors:
-                hermes_log_errors.append(message)
+        try:
+            messages = redact_hermes_home_logs(out_dir, list(secrets))
+        except BaseException:
+            # Сбой самой редакции (OOM и т.п.): логи удаляем fail-closed, а
+            # исходное исключение маршрута не теряем; если его нет, сбой
+            # редакции пробрасываем дальше.
+            _purge_hermes_logs(out_dir)
+            log("hermes-logs: redaction crashed; logs purged (fail-closed)")
+            if pending is None:
+                raise
+        else:
+            for message in messages:
+                if message not in hermes_log_errors:
+                    hermes_log_errors.append(message)
 
 
 def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int = 30000) -> str:
