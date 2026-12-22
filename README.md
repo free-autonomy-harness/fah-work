@@ -47,8 +47,9 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   на `fah-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
   переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
-- **`CHEAPLLM_API_KEY`** — ключ cheapllm.shop для прямого deepseek-маршрута
-  (org secret). Нет секрета → маршрут молча пропускается preflight'ом, цепочка
+- **`CHEAPLLM_API_KEY_1`** — ключ cheapllm.shop для прямого deepseek-маршрута
+  (org secret; то же имя, что у provider-smoke). Нет секрета → маршрут молча
+  пропускается preflight'ом, цепочка
   не падает. Лимиты бесплатного тира маленькие — deepseek стоит первым и
   надолго кредитов не хватит.
 - **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
@@ -76,7 +77,8 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 1. `deepseek-v4.1-flash-cheapllm` — deepseek-v4.1-flash-1017 через
    `https://cheapllm.shop/v1` (прямой OpenAI-compatible endpoint, не роутер),
-   ключ `CHEAPLLM_API_KEY`. Бесплатный тир с жёсткими лимитами — первого
+   ключ `CHEAPLLM_API_KEY_1` (то же имя, что у provider-smoke). Бесплатный
+   тир с жёсткими лимитами — первого
    шанса достаточно, надолго его не хватит.
 2. `minimax-m3.1-flash-nvidia` (NVIDIA_API_KEY).
 3. `inkling-2-small-nvidia` (NVIDIA_API_KEY).

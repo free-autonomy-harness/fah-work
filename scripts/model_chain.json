@@ -3,7 +3,7 @@
     "name": "deepseek-v4.1-flash-cheapllm",
     "provider": "cheapllm",
     "model": "deepseek-v4.1-flash-1017",
-    "key_env": "CHEAPLLM_API_KEY",
+    "key_env": "CHEAPLLM_API_KEY_1",
     "timeout_seconds": 1800,
     "preflight_params": {
       "max_tokens": 1024,

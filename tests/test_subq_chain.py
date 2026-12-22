@@ -74,7 +74,7 @@ class RepositoryChainTest(unittest.TestCase):
         self.assertEqual(first["name"], "deepseek-v4.1-flash-cheapllm")
         self.assertEqual(first["provider"], "cheapllm")
         self.assertEqual(first["model"], "deepseek-v4.1-flash-1017")
-        self.assertEqual(first["key_env"], "CHEAPLLM_API_KEY")
+        self.assertEqual(first["key_env"], "CHEAPLLM_API_KEY_1")
         self.assertEqual(self.chain[-1]["name"], "glm-5.3-flash-nvidia")
         self.assertEqual([r["provider"] for r in self.chain].count("subq"), 0)
 

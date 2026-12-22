@@ -55,7 +55,7 @@ class ChainTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["key_env"] for r in chain],
-            ["CHEAPLLM_API_KEY", "NVIDIA_API_KEY", "NVIDIA_API_KEY", "MISTRAL_API_KEY_1", "NVIDIA_API_KEY"],
+            ["CHEAPLLM_API_KEY_1", "NVIDIA_API_KEY", "NVIDIA_API_KEY", "MISTRAL_API_KEY_1", "NVIDIA_API_KEY"],
         )
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
         self.assertEqual(len(nvidia_routes), 3)

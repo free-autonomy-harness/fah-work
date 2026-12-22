@@ -161,8 +161,10 @@ DIRECT_PROVIDER_ENDPOINTS = {
 }
 # Единственное допустимое имя key_env для прямого провайдера: чужая подмена
 # (например, NVIDIA_API_KEY в маршруте cheapllm) отклоняется на валидации.
+# Имена совпадают с provider-smoke (`*_API_KEY_1`): один и тот же org-секрет
+# на слот, без дублей вида CHEAPLLM_API_KEY vs CHEAPLLM_API_KEY_1.
 DIRECT_PROVIDER_KEY_ENVS = {
-    "cheapllm": "CHEAPLLM_API_KEY",
+    "cheapllm": "CHEAPLLM_API_KEY_1",
     "mistral": "MISTRAL_API_KEY_1",
 }
 
@@ -278,7 +280,13 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
             # Прямой провайдер: endpoint фиксирован в коде (DIRECT_PROVIDER_ENDPOINTS),
             # ключ — только свой key_env. Чужой ключ (например NVIDIA_API_KEY)
             # на этот маршрут не попадёт.
-            expected_key = DIRECT_PROVIDER_KEY_ENVS[provider]
+            expected_key = DIRECT_PROVIDER_KEY_ENVS.get(provider)
+            if expected_key is None:
+                # Endpoint объявлен, а key_env для него нет: ошибка конфигурации
+                # (fail-closed), а не KeyError посреди прогона.
+                raise ChainError(
+                    f"{name}: direct provider {provider!r} has no key_env declared"
+                )
             if key_env != expected_key:
                 raise ChainError(f"{name}: {provider} route must use {expected_key}")
             route_base_url(route)
