@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1685,6 +1686,325 @@ class ChainTest(unittest.TestCase):
             self.assertTrue(opened[0] & os.O_DIRECTORY)
             self.assertEqual(len(fchmod_fds), 1)
             self.assertTrue(parent.stat().st_mode & 0o200)
+
+    def test_unlink_quiet_does_not_unlink_through_symlinked_parent(self) -> None:
+        """minor 2: удаление не идёт по пути через подменённого родителя-симлинк."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            entry = target / "entry.log"
+            entry.write_text("host\n", encoding="utf-8")
+            link = root / "link"
+            link.symlink_to(target, target_is_directory=True)
+
+            # Родитель-симлинк: удалять по пути нельзя (удалили бы entry в цели).
+            self.assertFalse(run_chain._unlink_quiet(link / "entry.log"))
+
+            self.assertTrue(entry.exists())
+
+    def test_hermes_home_logs_redacts_bytes_exactly(self) -> None:
+        """6(a): после редакции изменился только секрет, байт в байт."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            first = logs / "gateway-stdio.log"
+            first.write_bytes(b"Authorization: Bearer supersecret1\n")
+            second = logs / "tail.log"
+            # Секрет в самом конце файла, без перевода строки.
+            second.write_bytes(b"trace line\nsupersecret1")
+
+            run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertEqual(first.read_bytes(), b"Authorization: Bearer ***\n")
+            self.assertEqual(second.read_bytes(), b"trace line\n***")
+
+    def test_write_text_fd_truncates_old_tail(self) -> None:
+        """6(d): перезапись через fd усекает файл, хвост старого секрета не остаётся."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "log"
+            path.write_bytes(b"Authorization: Bearer supersecret1\n")
+            fd = os.open(path, os.O_RDWR)
+            try:
+                run_chain._write_text_fd(fd, "Authorization: Bearer ***\n")
+            finally:
+                os.close(fd)
+            self.assertEqual(path.read_bytes(), b"Authorization: Bearer ***\n")
+
+    def test_hermes_home_logs_regular_to_symlink_swap_before_read(self) -> None:
+        """6(b): подмена regular→symlink перед read-open не читает файл хоста."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            victim = root / "host-secret.txt"
+            victim.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            entry = logs / "gateway-stdio.log"
+            entry.write_text("own supersecret1\n", encoding="utf-8")
+            real_open = os.open
+            swapped = False
+
+            def racing_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                if (
+                    not swapped
+                    and kwargs.get("dir_fd") is not None
+                    and os.fspath(path) == "gateway-stdio.log"
+                ):
+                    swapped = True
+                    entry.unlink()
+                    entry.symlink_to(victim)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(run_chain.os, "open", side_effect=racing_open):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertTrue(swapped)
+            # Цель не прочитана и не перезаписана, ссылка убрана, инцидент виден.
+            self.assertIn("supersecret1", victim.read_text(encoding="utf-8"))
+            self.assertFalse(entry.is_symlink())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("redaction failed", errors[0])
+
+    def test_hermes_home_logs_inode_swap_before_write(self) -> None:
+        """6(c): подмена inode перед write-open не перезаписывает чужой файл."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            entry = logs / "gateway-stdio.log"
+            entry.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            holder = root / "swapped-in.log"
+            real_open = os.open
+            swapped = False
+
+            def racing_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                if (
+                    not swapped
+                    and kwargs.get("dir_fd") is not None
+                    and flags & os.O_WRONLY
+                    and os.fspath(path) == "gateway-stdio.log"
+                ):
+                    swapped = True
+                    entry.unlink()
+                    holder.write_text("host content\n", encoding="utf-8")
+                    os.link(holder, entry)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(run_chain.os, "open", side_effect=racing_open):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertTrue(swapped)
+            # Чужой inode не перезаписан, подменённая запись убрана (fail closed).
+            self.assertEqual(holder.read_text(encoding="utf-8"), "host content\n")
+            self.assertFalse(entry.exists())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("redaction failed", errors[0])
+
+    def test_hermes_home_logs_deep_tree_hits_depth_limit(self) -> None:
+        """minor 1: глубина 1000 не даёт RecursionError/EMFILE, обход продолжается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            top_log = logs / "gateway-stdio.log"
+            top_log.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            deep = logs
+            hidden: Path | None = None
+            try:
+                for _ in range(1000):
+                    deep = deep / "d"
+                    deep.mkdir()
+                hidden = deep / "hidden.log"
+                hidden.write_text(
+                    "Authorization: Bearer supersecret1\n", encoding="utf-8"
+                )
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+            finally:
+                if hidden is not None:
+                    hidden.unlink(missing_ok=True)
+                # Cleanup итеративно: shutil.rmtree на такой глубине сам упрётся
+                # в рекурсию.
+                while deep != logs:
+                    try:
+                        deep.rmdir()
+                    except OSError:
+                        pass
+                    deep = deep.parent
+            self.assertTrue(any("depth limit" in e for e in errors), errors)
+            # Обход не оборван: соседний лог на верхнем уровне отредактирован.
+            self.assertNotIn("supersecret1", top_log.read_text(encoding="utf-8"))
+
+    def test_hermes_home_logs_oversized_log_removed_and_reported(self) -> None:
+        """minor 3: лог больше HERMES_LOG_MAX_BYTES не читается в память."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            huge = logs / "gateway-stdio.log"
+            # Sparse-файл: размер сверх лимита без записи мегабайт на диск.
+            with open(huge, "wb") as fh:
+                fh.truncate(run_chain.HERMES_LOG_MAX_BYTES + 1)
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, [])
+
+            self.assertFalse(huge.exists())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("redaction failed", errors[0])
+
+    def test_hermes_home_logs_root_open_emfile_is_reported(self) -> None:
+        """minor 5: неожиданный errno при open корня не пропускается молча."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            real_open = os.open
+
+            def failing_open(path, flags, *args, **kwargs):
+                if (
+                    flags & os.O_DIRECTORY
+                    and kwargs.get("dir_fd") is None
+                    and os.fspath(path) == os.fspath(logs)
+                ):
+                    raise OSError(errno.EMFILE, "Too many open files")
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(run_chain.os, "open", side_effect=failing_open):
+                errors = run_chain.redact_hermes_home_logs(out_dir, [])
+
+            self.assertEqual(len(errors), 1)
+            self.assertIn("EMFILE", errors[0])
+            self.assertIn("logs inside were not redacted", errors[0])
+
+    def test_hermes_home_logs_root_retry_success_not_reported(self) -> None:
+        """minor 5: успешный retry после chmod не оставляет сообщения об ошибке."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            log_file = logs / "gateway-stdio.log"
+            log_file.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            logs.chmod(0)
+            try:
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+            finally:
+                logs.chmod(0o755)
+            self.assertEqual(errors, [])
+            self.assertNotIn("supersecret1", log_file.read_text(encoding="utf-8"))
+
+    def test_hermes_home_logs_dir_swapped_for_file_is_reported(self) -> None:
+        """minor 5: ENOTDIR от подмены каталога файлом называется точнее."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            sub = logs / "sub"
+            sub.mkdir(parents=True)
+            (sub / "inner.log").write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            own_log = logs / "z-own.log"
+            own_log.write_text("plain supersecret1 tail\n", encoding="utf-8")
+            moved = logs / "sub-moved"
+            original_open_dir_at = run_chain._open_dir_at
+            swapped = False
+
+            def racing_open_dir_at(parent_fd, name):
+                nonlocal swapped
+                if name == "sub" and not swapped:
+                    swapped = True
+                    sub.rename(moved)
+                    sub.write_text("not a directory\n", encoding="utf-8")
+                return original_open_dir_at(parent_fd, name)
+
+            with mock.patch.object(run_chain, "_open_dir_at", racing_open_dir_at):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertTrue(swapped)
+            self.assertTrue(
+                any("entry is no longer a directory" in error for error in errors),
+                errors,
+            )
+            # Подменённый файл убран, свой лог отредактирован.
+            self.assertFalse(sub.exists())
+            self.assertNotIn("supersecret1", own_log.read_text(encoding="utf-8"))
+
+    def test_hermes_logs_reports_failed_symlink_removal(self) -> None:
+        """minor 4: неудачное удаление симлинка/FIFO не проглатывается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "link.log").symlink_to(logs / "missing")
+            os.mkfifo(logs / "fifo.log")
+
+            with mock.patch.object(run_chain, "_unlink_at", return_value=False):
+                errors = run_chain.redact_hermes_home_logs(out_dir, [])
+
+            self.assertEqual(len(errors), 2, errors)
+            for error in errors:
+                self.assertIn("removal failed", error)
+
+    def test_hermes_worker_log_tail_regular_to_symlink_swap(self) -> None:
+        """minor 2: подмена worker-лога симлинком перед open не читает файл хоста."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            victim = root / "host-secret.txt"
+            victim.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            entry = logs / "managed-worker.log"
+            entry.write_text("own line\n", encoding="utf-8")
+            real_open = os.open
+            swapped = False
+
+            def racing_open(path, flags, *args, **kwargs):
+                nonlocal swapped
+                if (
+                    not swapped
+                    and kwargs.get("dir_fd") is not None
+                    and os.fspath(path) == "managed-worker.log"
+                ):
+                    swapped = True
+                    entry.unlink()
+                    entry.symlink_to(victim)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(run_chain.os, "open", side_effect=racing_open):
+                tail = run_chain.hermes_worker_log_tail(out_dir)
+
+            self.assertTrue(swapped)
+            self.assertEqual(tail, "")
+            self.assertIn("supersecret1", victim.read_text(encoding="utf-8"))
+            self.assertFalse(entry.is_symlink())
+
+    def test_hermes_worker_log_tail_decodes_surrogateescape(self) -> None:
+        """minor 5: хвост декодируется surrogateescape, а не replace."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            secret = b"secr\xffet".decode("utf-8", "surrogateescape")
+            (logs / "managed-worker.log").write_bytes(
+                b"Traceback\n"
+                + secret.encode("utf-8", "surrogateescape")
+                + b" tail\n"
+            )
+
+            tail = run_chain.hermes_worker_log_tail(out_dir, secrets=[secret])
+
+            self.assertNotIn("\ufffd", tail)
+            self.assertNotIn("secr", tail)
+            self.assertIn("Traceback", tail)
+            self.assertIn("tail", tail)
 
     def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()
