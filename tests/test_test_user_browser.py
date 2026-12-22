@@ -556,6 +556,153 @@ class RedactionTest(unittest.TestCase):
             self.assertNotIn("?", steps[-1]["observation"]["url"])
 
 
+class BrowserEvidenceTest(unittest.TestCase):
+    """T125 / T40-c: evidence[] из реальных browser-шагов T39."""
+
+    def _run(self, decisions, *, driver=None, max_steps=8):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name)
+        manifest = tub.run_browser_session(
+            driver or FakeDriver(),
+            FakeModel(decisions),
+            out_dir,
+            live_url=FAIN_URL,
+            allowed_prefixes=[FAIN_URL],
+            max_steps=max_steps,
+        )
+        return manifest, out_dir
+
+    def test_full_loop_produces_evidence_per_real_step(self) -> None:
+        """Позитив: click→scroll→back→stop = 4 записи, каждая со step/screenshot/trace."""
+        manifest, out_dir = self._run(
+            [
+                {"action": "click", "target": "text=Settings", "reason": "open settings"},
+                {"action": "scroll", "target": "400", "reason": "look below"},
+                {"action": "back", "reason": "return to feed"},
+                {"action": "stop", "reason": "done"},
+            ]
+        )
+        self.assertTrue(manifest["ok"])
+        evidence = manifest["evidence"]
+        # Стартовый goto не свидетель: только реальные шаги пользователя.
+        self.assertEqual([e["action"] for e in evidence], ["click", "scroll", "back", "stop"])
+        self.assertEqual([e["step"] for e in evidence], ["1", "2", "3", "4"])
+        trace_lines = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8").splitlines()
+        trace_by_step = {
+            int(json.loads(line)["step"]): json.loads(line)
+            for line in trace_lines
+            if line.strip()
+        }
+        for item in evidence:
+            self.assertEqual(item["checked_via"], "browser")
+            # trace-ref указывает на реальную строку трассы того же шага.
+            name, line_no = item["trace"].rsplit(":", 1)
+            self.assertEqual(name, tub.TRACE_NAME)
+            self.assertEqual(line_no, item["step"])
+            record = trace_by_step[int(line_no)]
+            self.assertEqual(str(record["step"]), item["step"])
+            self.assertEqual(record["action"], item["action"])
+            self.assertEqual(record["result"], "ok")
+            # screenshot-ref указывает на живой артефакт шага.
+            self.assertTrue(item["screenshot"])
+            self.assertTrue((out_dir / item["screenshot"]).exists(), item["screenshot"])
+            self.assertTrue(item["url"].startswith(FAIN_URL))
+        # Evidence попадает и в manifest-артефакт на диске.
+        saved = json.loads((out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(saved["evidence"], evidence)
+
+    def test_evidence_entries_are_flat_string_dicts(self) -> None:
+        """Структура: ровно ожидаемые ключи, только str-значения, JSON-ready."""
+        manifest, _ = self._run([{"action": "stop", "reason": "done"}])
+        entries = manifest["evidence"]
+        self.assertEqual(len(entries), 1)
+        expected_keys = {
+            "checked_via",
+            "step",
+            "action",
+            "target",
+            "url",
+            "screenshot",
+            "trace",
+        }
+        for item in entries:
+            self.assertEqual(set(item), expected_keys)
+            for key, value in item.items():
+                self.assertIsInstance(key, str)
+                self.assertIsInstance(value, str, key)
+        # Форма совместима с Disposition.evidence / test-user-dedup.json.
+        self.assertEqual(json.loads(json.dumps(entries)), entries)
+
+    def test_error_step_is_not_evidence(self) -> None:
+        """Негатив: шаг с ошибкой ничего не доказывает и в evidence не попадает."""
+        manifest, _ = self._run(
+            [tub.BrowserUserError("transport", "provider HTTP 502", source="provider")]
+        )
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "error")
+        self.assertEqual(manifest["evidence"], [])
+
+    def test_empty_evidence_when_no_witness_step_ran(self) -> None:
+        """Пустой evidence: только бутстрап-goto; поле присутствует всегда."""
+        manifest, out_dir = self._run([], max_steps=1)
+        self.assertTrue(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "max_steps_reached")
+        self.assertEqual(manifest["evidence"], [])
+        saved = json.loads((out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(saved["evidence"], [])
+
+    def test_step_evidence_rejects_non_witness_records(self) -> None:
+        """Юнит-негатив: goto/ошибка/неизвестное/без номера шага → None."""
+        base = {
+            "step": 2,
+            "action": "click",
+            "target": "text=Settings",
+            "result": "ok",
+            "observation": {"url": FAIN_URL},
+            "screenshot": "browser-steps/step-002.png",
+        }
+        self.assertIsNotNone(tub.step_evidence(base))
+        for bad in (
+            {**base, "action": "goto"},  # бутстрап, не свидетель
+            {**base, "action": None},
+            {**base, "action": "submit"},
+            {**base, "result": "error"},  # шаг не исполнился
+            {**base, "step": None},
+            {**base, "step": "not-a-number"},
+            "not-a-record",
+        ):
+            self.assertIsNone(tub.step_evidence(bad), bad)
+
+    def test_target_and_url_are_scrubbed(self) -> None:
+        """Секрет в target маскируется, query из URL не попадает в evidence."""
+        driver = FakeDriver()
+
+        def click_with_query(selector: str) -> dict:
+            FakeDriver.click(driver, selector)
+            driver.state["url"] = FAIN_URL + "settings.html?token=supersecret"
+            return driver._snap()
+
+        driver.click = click_with_query  # type: ignore[method-assign]
+        manifest, _ = self._run(
+            [
+                {"action": "click", "target": f"text=Project {SECRET}", "reason": "open"},
+                {"action": "stop", "reason": "done"},
+            ],
+            driver=driver,
+        )
+        self.assertTrue(manifest["ok"])
+        blob = json.dumps(manifest["evidence"])
+        self.assertNotIn(SECRET, blob)
+        self.assertNotIn("supersecret", blob)
+        click_entry = manifest["evidence"][0]
+        self.assertIn("***", click_entry["target"])
+        for item in manifest["evidence"]:
+            self.assertNotIn("?", item["url"])
+
+
 class ModuleBoundariesTest(unittest.TestCase):
     def test_module_has_no_github_write_surface(self) -> None:
         """Модуль — только browser evidence: никаких GitHub-мутаций."""
