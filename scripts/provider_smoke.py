@@ -423,7 +423,7 @@ def main(argv: list[str] | None = None) -> int:
         "--provider",
         action="append",
         default=[],
-        help="имя из allowlist (можно CSV, опция повторяемая); пусто = все пятнадцать",
+        help="имя из allowlist (можно CSV, опция повторяемая); пусто = все провайдеры allowlist",
     )
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="HTTP-таймаут одной пробы, сек")
     parser.add_argument("--json-out", default=None, help="путь для machine-readable результата")

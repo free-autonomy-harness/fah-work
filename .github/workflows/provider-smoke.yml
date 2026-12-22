@@ -22,7 +22,7 @@ on:
           - all
         default: matrix
       providers:
-        description: "CSV-подмножество из allowlist (пусто = все пятнадцать)"
+        description: "CSV-подмножество из allowlist (пусто = все провайдеры allowlist)"
         type: string
         default: ""
 
