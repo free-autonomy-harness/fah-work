@@ -2282,6 +2282,40 @@ class NumberCoercionTest(unittest.TestCase):
             )
         )
 
+    def test_legacy_in_scope_zero_parent_never_matches_garbage_marker(self) -> None:
+        # parent_issue=0 is "no parent constraint": a huge marker whose
+        # number overflows int() coerces to ("o/core", 0) and must not be
+        # accepted as matching "parent 0" (with or without an alias).
+        garbage = {
+            "number": 49,
+            "body": "Родитель: o/core#" + "9" * 5000,
+            "labels": [{"name": "target:console"}],
+        }
+        self.assertFalse(
+            tur.legacy_in_scope(
+                garbage, alias="", parent_issue=0, parent_repo="o/core", repo="o/core"
+            )
+        )
+        self.assertFalse(
+            tur.legacy_in_scope(
+                garbage,
+                alias="console",
+                parent_issue=0,
+                parent_repo="o/core",
+                repo="o/core",
+            )
+        )
+        # Positive control: a well-formed marker still matches its parent.
+        self.assertTrue(
+            tur.legacy_in_scope(
+                {"number": 50, "body": "Родитель: o/core#48"},
+                alias="",
+                parent_issue=48,
+                parent_repo="o/core",
+                repo="o/core",
+            )
+        )
+
     def test_reconcile_skips_non_positive_issue_numbers(self) -> None:
         valid = marked_issue(
             48, "[console] Valid", "details",

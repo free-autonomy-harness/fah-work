@@ -646,6 +646,10 @@ def legacy_in_scope(
     parent = issue_parent(str(issue.get("body") or ""))
     parent_matches = (
         parent is not None
+        # ``parent_number`` 0 means no parent constraint for this run: a
+        # malformed marker coerces to ``("repo", 0)`` and must not count as
+        # matching "parent 0" (fail closed instead).
+        and parent_number > 0
         and same_repo(parent[0], parent_repo, current=parent_repo)
         and parent[1] == parent_number
     )
