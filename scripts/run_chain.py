@@ -1403,8 +1403,10 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     try:
         root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            # Корень подменили симлинком после проверки: не следуем.
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            # Корень подменили симлинком (или не-каталогом) после проверки:
+            # не следуем. На Linux O_NOFOLLOW|O_DIRECTORY на симлинке даёт
+            # ENOTDIR, а не ELOOP, поэтому оба errno — один инцидент.
             _unlink_quiet(logs_dir)
             errors.append("hermes-logs: root is a symlink; not followed")
             _report_hermes_log_errors(out_dir, errors)

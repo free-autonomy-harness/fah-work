@@ -822,6 +822,61 @@ class ChainTest(unittest.TestCase):
             self.assertIn("symlink", marker)
             self.assertNotIn("supersecret1", marker)
 
+    def test_hermes_home_logs_root_swap_race_reports_incident(self) -> None:
+        """F1: подмена корня между is_dir() и open() даёт ENOTDIR, не ELOOP.
+
+        На Linux O_NOFOLLOW|O_DIRECTORY на симлинке возвращает ENOTDIR:
+        инцидент должен быть зарепорчен, ссылка удалена, обход продолжен
+        без исключения и без разыменования цели.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            host_dir = root / "host-logs"
+            host_dir.mkdir()
+            host_log = host_dir / "gateway-stdio.log"
+            host_log.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+
+            real_open = os.open
+            swapped = False
+
+            def racing_open(path, flags, *args, **kwargs):
+                # Гонка: ровно перед root-open подменяем каталог ссылкой.
+                nonlocal swapped
+                if (
+                    not swapped
+                    and flags & os.O_DIRECTORY
+                    and os.fspath(path) == os.fspath(logs)
+                ):
+                    swapped = True
+                    logs.rmdir()
+                    logs.symlink_to(host_dir, target_is_directory=True)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(
+                run_chain.os, "open", side_effect=racing_open
+            ):
+                errors = run_chain.redact_hermes_home_logs(
+                    out_dir, ["supersecret1"]
+                )
+
+            self.assertTrue(swapped)
+            # Инцидент зарепорчен, ссылка удалена, цель не прочитана.
+            self.assertEqual(len(errors), 1)
+            self.assertIn("symlink", errors[0])
+            self.assertFalse(logs.is_symlink())
+            self.assertFalse(logs.exists())
+            self.assertIn("supersecret1", host_log.read_text(encoding="utf-8"))
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("symlink", marker)
+            self.assertNotIn("supersecret1", marker)
+
     def test_hermes_home_logs_symlink_loop_is_not_fatal(self) -> None:
         """F1: цикл loop -> . не зацикливает обход каталога и удаляется."""
         with tempfile.TemporaryDirectory() as tmp:
