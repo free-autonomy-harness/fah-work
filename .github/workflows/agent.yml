@@ -484,7 +484,6 @@ jobs:
         timeout-minutes: 15
         env:
           ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
-          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
           KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
           TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
           TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}
@@ -532,7 +531,6 @@ jobs:
           import os
           mapping = [
               ("ANYAPI_API_KEY_1", "anyapi"),
-              ("CHEAPLLM_API_KEY_1", "cheapllm"),
               ("KIWI_API_KEY_1", "llmkiwi"),
               ("TOKENREPLY_API_KEY_1", "tokenreply"),
               ("TAVILY_API_KEY_1", "tavily"),

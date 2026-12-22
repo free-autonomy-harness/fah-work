@@ -92,7 +92,6 @@ PROVIDERS: dict[str, ProviderProbe] = {
     p.name: p
     for p in (
         ProviderProbe("anyapi", "ANYAPI_API_KEY_1", "GET", "https://api.anyapi.ai/v1/models", "bearer", PROBE_MODELS),
-        ProviderProbe("cheapllm", "CHEAPLLM_API_KEY_1", "GET", "https://cheapllm.shop/v1/models", "bearer", PROBE_MODELS),
         ProviderProbe(
             "kiwi", "KIWI_API_KEY_1", "POST", "https://api.llm.kiwi/v1/chat/completions", "bearer", PROBE_EMPTY_BODY, "{}"
         ),

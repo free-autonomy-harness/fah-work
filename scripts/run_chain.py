@@ -154,11 +154,11 @@ SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
 # ключа — маршрут пропускается на preflight (ChainError → skip), без подмены
 # чужим ключом.
 #
-# cheapllm здесь НЕТ и не будет отдельным провайдером (факт владельца
-# 2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; cheapllm можно
-# подключить только как upstream внутри FreeLLMAPI, отдельного endpoint'а
-# cheapllm.shop у харнеса нет. deepseek-v4.1-flash доступен через
-# FreeLLMAPI-роутер (model auto) в scripts/model_chain.freellmapi.json.
+# Отдельных сторонних агрегаторов-провайдеров здесь НЕТ (факт владельца
+# 2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; внешние
+# upstream'ы подключаются только внутри FreeLLMAPI, своего endpoint'а у
+# харнеса для них нет. deepseek-v4.1-flash доступен через FreeLLMAPI-роутер
+# (model auto) в scripts/model_chain.freellmapi.json.
 #
 # Kilo (nemotron-3.5-super-vl:free) сюда НЕ добавлен намеренно: в контуре нет
 # endpoint'а kilo — маршрут не заводится, пока endpoint не будет заведён и

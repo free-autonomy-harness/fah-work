@@ -4,9 +4,8 @@
 целевой стек владельца: minimax → inkling → mistral → glm,
 SubQ в цепочке нет):
 - в ``model_chain.json`` SubQ-маршрута нет (убран 2026-12-21);
-  прямой mistral использует тот же OpenAI-compatible механизм;
-  cheapllm отдельным провайдером не является (факт владельца 2026-12-22):
-  deepseek доступен только через FreeLLMAPI-агрегатор (model auto);
+  прямой mistral использует тот же OpenAI-compatible механизм; сторонние
+  upstream-провайдеры в цепочку не заводятся (только внутри FreeLLMAPI);
 - provider ``subq`` не требует ``HERMES_BASE_URL``: endpoint свой
   (``HARNESS_SUBQ_BASE_URL`` или ``https://api.subq.ai/v1``) и не подменяется
   роутером;
@@ -71,15 +70,14 @@ class RepositoryChainTest(unittest.TestCase):
     def test_repository_chain_matches_owner_stack(self) -> None:
         # Целевой стек владельца (2026-12-21): minimax → inkling → mistral →
         # glm (glm — последний, «пока не используем», резерв).
-        # SubQ/Savant-маршрута в цепочке нет; cheapllm не провайдер харнеса
-        # (факт владельца 2026-12-22) — deepseek только через FreeLLMAPI.
+        # SubQ/Savant-маршрута в цепочке нет; direct-провайдеры ограничены
+        # реально существующими (mistral), выдуманных не заводим.
         first = self.chain[0]
         self.assertEqual(first["name"], "minimax-m3.1-flash-nvidia")
         self.assertEqual(first["provider"], "nvidia")
         self.assertEqual(first["key_env"], "NVIDIA_API_KEY")
         self.assertEqual(self.chain[-1]["name"], "glm-5.3-flash-nvidia")
         self.assertEqual([r["provider"] for r in self.chain].count("subq"), 0)
-        self.assertEqual([r["provider"] for r in self.chain].count("cheapllm"), 0)
 
     def test_chain_order(self) -> None:
         self.assertEqual(

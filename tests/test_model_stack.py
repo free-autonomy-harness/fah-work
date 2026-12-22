@@ -1,10 +1,10 @@
 """Целевой стек владельца (2026-12-22): minimax → inkling → mistral → glm.
 
 Контракт:
-- cheapllm НЕ провайдер харнеса (факт владельца 2026-12-22): в харнесе два
-  агрегатора — NVIDIA и FreeLLMAPI; cheapllm подключается только upstream'ом
-  внутри FreeLLMAPI. deepseek через FreeLLMAPI (model auto) — отдельное
-  решение: scripts/model_chain.freellmapi.json при llm: freellmapi;
+- в харнесе два агрегатора, NVIDIA и FreeLLMAPI; сторонние upstream'ы
+  подключаются только внутри FreeLLMAPI, отдельными провайдерами харнеса не
+  бывают. deepseek через FreeLLMAPI (model auto) — отдельное решение:
+  scripts/model_chain.freellmapi.json при llm: freellmapi;
 - порядок цепочки закреплён владельцем: minimax → inkling-2-small →
   mistral-large-4 → glm (glm — последний, «пока не используем», резерв);
   kilo не подключён (см. ниже);
@@ -84,13 +84,17 @@ class OwnerStackOrderTest(unittest.TestCase):
         self.assertNotIn("nemotron-3.5-super-vl:free", blob)
         self.assertNotIn("kilo", {k.lower() for k in run_chain.DIRECT_PROVIDER_ENDPOINTS})
 
-    def test_cheapllm_not_a_harness_provider(self) -> None:
-        """cheapllm — не отдельный провайдер: только upstream внутри FreeLLMAPI."""
-        self.assertNotIn("cheapllm", run_chain.DIRECT_PROVIDER_ENDPOINTS)
-        self.assertNotIn("cheapllm", run_chain.DIRECT_PROVIDER_KEY_ENVS)
-        blob = json.dumps(CHAIN, ensure_ascii=False).lower()
-        self.assertNotIn("cheapllm", blob)
-        self.assertNotIn("cheapllm.shop", blob)
+    def test_direct_provider_allowlist_is_exactly_mistral(self) -> None:
+        """Никаких выдуманных direct-провайдеров: только реальный mistral."""
+        self.assertEqual(
+            run_chain.DIRECT_PROVIDER_ENDPOINTS,
+            {"mistral": "https://api.mistral.ai/v1"},
+        )
+        self.assertEqual(
+            run_chain.DIRECT_PROVIDER_KEY_ENVS,
+            {"mistral": "MISTRAL_API_KEY_1"},
+        )
+        self.assertLessEqual({r["provider"] for r in CHAIN}, {"nvidia", "mistral"})
 
     def test_router_models_go_through_freellmapi_chain(self) -> None:
         """deepseek через FreeLLMAPI (model auto) — отдельное решение, не direct-маршрут."""

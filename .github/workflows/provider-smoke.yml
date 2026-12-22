@@ -144,7 +144,6 @@ jobs:
         env:
           PROVIDERS: ${{ needs.plan.outputs.list }}
           ANYAPI_API_KEY_1: ${{ secrets.ANYAPI_API_KEY_1 }}
-          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
           KIWI_API_KEY_1: ${{ secrets.KIWI_API_KEY_1 }}
           TOKENREPLY_API_KEY_1: ${{ secrets.TOKENREPLY_API_KEY_1 }}
           TAVILY_API_KEY_1: ${{ secrets.TAVILY_API_KEY_1 }}

@@ -36,10 +36,9 @@ class ChainTest(unittest.TestCase):
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
         # Целевой стек владельца (2026-12-21): minimax → inkling → mistral →
-        # glm (glm — последний, «пока не используем», резерв). cheapllm не
-        # провайдер харнеса (факт владельца 2026-12-22): deepseek — только
-        # через FreeLLMAPI отдельным решением (model auto). Kilo
-        # (nemotron-3.5-super-vl:free) не подключён: нет endpoint'а.
+        # glm (glm — последний, «пока не используем», резерв). Сторонние
+        # upstream'ы идут только через FreeLLMAPI отдельным решением (model
+        # auto). Kilo (nemotron-3.5-super-vl:free) не подключён: нет endpoint'а.
         self.assertEqual(len(chain), 4)
         self.assertEqual(
             [r["name"] for r in chain],
