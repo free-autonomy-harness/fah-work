@@ -27,7 +27,6 @@ class FetchIssueTest(unittest.TestCase):
         )
         for route in chain:
             self.assertIn(route["model"], text, route["name"])
-        self.assertIn("deepseek-v4.1-flash-1017", text)
         self.assertIn("thinkingmachines/inkling-2-small", text)
         self.assertIn("z-ai/glm-5.3-flash", text)
         self.assertIn("minimaxai/minimax-m3.1-flash", text)

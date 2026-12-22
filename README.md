@@ -47,14 +47,13 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   на `fah-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
   переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
-- **`CHEAPLLM_API_KEY_1`** — ключ cheapllm.shop для прямого deepseek-маршрута
-  (org secret; то же имя, что у provider-smoke). Нет секрета → маршрут молча
-  пропускается preflight'ом, цепочка
-  не падает. Лимиты бесплатного тира маленькие — deepseek стоит первым и
-  надолго кредитов не хватит.
 - **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
   mistral для FreeLLMAPI-роутера); прямой маршрут `mistral-large-4` ходит
   напрямую на `api.mistral.ai`.
+- **`FREELLMAPI_KEY`** — ключ агрегатора FreeLLMAPI (роутер
+  `scripts/model_chain.freellmapi.json`, model `auto`). cheapllm отдельным
+  провайдером харнеса не является: его можно подключить только как upstream
+  внутри FreeLLMAPI (факт владельца 2026-12-22).
 - **Provider-smoke (`work / provider-smoke`, #232)** — 15 секретов
   `*_API_KEY_1`, по одному на провайдера: `ANYAPI_API_KEY_1`,
   `CHEAPLLM_API_KEY_1`, `KIWI_API_KEY_1`, `TOKENREPLY_API_KEY_1`,
@@ -75,22 +74,26 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 Порядок в `scripts/model_chain.json` (закреплён тестом `tests/test_model_stack.py`):
 
-1. `deepseek-v4.1-flash-cheapllm` — deepseek-v4.1-flash-1017 через
-   `https://cheapllm.shop/v1` (прямой OpenAI-compatible endpoint, не роутер),
-   ключ `CHEAPLLM_API_KEY_1` (то же имя, что у provider-smoke). Бесплатный
-   тир с жёсткими лимитами — первого
-   шанса достаточно, надолго его не хватит.
-2. `minimax-m3.1-flash-nvidia` (NVIDIA_API_KEY).
-3. `inkling-2-small-nvidia` (NVIDIA_API_KEY).
-4. `mistral-large-4` — прямой `https://api.mistral.ai/v1`, ключ
+1. `minimax-m3.1-flash-nvidia` (NVIDIA_API_KEY).
+2. `inkling-2-small-nvidia` (NVIDIA_API_KEY).
+3. `mistral-large-4` — прямой `https://api.mistral.ai/v1`, ключ
    `MISTRAL_API_KEY_1` (тот же, что слот mistral в FreeLLMAPI; NVIDIA-вариант
    mistral-large-4 отдал 410 Gone и удалён).
-5. `glm-5.3-flash-nvidia` — **только последний резерв** («пока не используем»,
-   решение владельца); вызывается, только если 1–4 упали. Запрет glm касался
+4. `glm-5.3-flash-nvidia` — **только последний резерв** («пока не используем»,
+   решение владельца); вызывается, только если 1–3 упали. Запрет glm касался
    только OpenCode-субагентов: в харнес-цепочке fah-work он допустим (решение
    владельца 2026-12-22), в том числе на вершине лестницы сложности.
 
-- Прямые провайдеры (cheapllm/mistral) ходят на свои endpoint'ы
+- **cheapllm не провайдер харнеса** (факт владельца 2026-12-22): в харнесе два
+  агрегатора — NVIDIA и FreeLLMAPI; cheapllm можно подключить только как
+  upstream внутри FreeLLMAPI, отдельного endpoint'а `cheapllm.shop` нет
+  (выдуманный маршрут `deepseek-v4.1-flash-cheapllm` удалён). deepseek через
+  FreeLLMAPI — отдельное решение: роутер работает с model `auto`, поэтому
+  конкретную модель за ним не идентифицировать, и deepseek-маршрут не заведён
+  в основной цепочке; при `llm: freellmapi` используется
+  `scripts/model_chain.freellmapi.json` (provider `freellmapi`, model `auto`,
+  ключ `FREELLMAPI_KEY`).
+- Прямой провайдер mistral ходит на свой endpoint
   (`DIRECT_PROVIDER_ENDPOINTS` в `scripts/run_chain.py`), не через
   `HERMES_BASE_URL`; нет ключа → preflight пропускает маршрут, цепочка не
   падает и чужой ключ не подставляется (key_env зафиксирован в валидаторе).

@@ -162,7 +162,6 @@ class SubagentStatsTest(unittest.TestCase):
         self.assertEqual(
             load_chain_models(),
             [
-                "deepseek-v4.1-flash-1017",
                 "minimaxai/minimax-m3.1-flash",
                 "thinkingmachines/inkling-2-small",
                 "mistral-large-4",

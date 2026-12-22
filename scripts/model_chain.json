@@ -1,16 +1,5 @@
 [
   {
-    "name": "deepseek-v4.1-flash-cheapllm",
-    "provider": "cheapllm",
-    "model": "deepseek-v4.1-flash-1017",
-    "key_env": "CHEAPLLM_API_KEY_1",
-    "timeout_seconds": 1800,
-    "preflight_params": {
-      "max_tokens": 1024,
-      "temperature": 0.6
-    }
-  },
-  {
     "name": "minimax-m3.1-flash-nvidia",
     "provider": "nvidia",
     "model": "minimaxai/minimax-m3.1-flash",

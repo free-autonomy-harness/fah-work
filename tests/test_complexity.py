@@ -27,7 +27,7 @@ import run_chain  # noqa: E402
 
 
 def full_chain() -> list[dict]:
-    """Baseline-цепочка из репозитория (deepseek → minimax → inkling → mistral → glm)."""
+    """Baseline-цепочка из репозитория (minimax → inkling → mistral → glm)."""
     return json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
 
@@ -266,7 +266,7 @@ class GradedChainTest(unittest.TestCase):
 
     def test_repository_chain_covers_all_routes(self) -> None:
         graded = complexity.graded_chain(full_chain(), 1)
-        # 3 NVIDIA-уровня (deepseek/mistral/cheapllm не градируются — не NVIDIA);
+        # 3 NVIDIA-уровня (mistral не градируется — не NVIDIA);
         # SubQ-маршрута нет (убран 2026-12-21).
         self.assertEqual(len(graded), len(complexity.MODEL_CAPABILITY_LEVELS))
         for level in range(1, 7):
@@ -343,8 +343,8 @@ class RunChainComplexityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), [])
             self.assertEqual(code, 0)
-            # Baseline-цепочка стартует с deepseek (целевой стек 2026-12-21).
-            self.assertEqual(tried, ["deepseek-v4.1-flash-cheapllm"])
+            # Baseline-цепочка стартует с minimax (целевой стек 2026-12-21).
+            self.assertEqual(tried, ["minimax-m3.1-flash-nvidia"])
             self.assertNotIn("complexity_level", meta)
 
     def test_complexity_selects_start_route_and_falls_forward(self) -> None:

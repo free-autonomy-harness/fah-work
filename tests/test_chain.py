@@ -35,14 +35,15 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        # Целевой стек владельца (2026-12-21): deepseek → minimax → inkling →
-        # mistral → glm (glm — последний, «пока не используем», резерв).
-        # Kilo (nemotron-3.5-super-vl:free) не подключён: нет endpoint'а.
-        self.assertEqual(len(chain), 5)
+        # Целевой стек владельца (2026-12-21): minimax → inkling → mistral →
+        # glm (glm — последний, «пока не используем», резерв). cheapllm не
+        # провайдер харнеса (факт владельца 2026-12-22): deepseek — только
+        # через FreeLLMAPI отдельным решением (model auto). Kilo
+        # (nemotron-3.5-super-vl:free) не подключён: нет endpoint'а.
+        self.assertEqual(len(chain), 4)
         self.assertEqual(
             [r["name"] for r in chain],
             [
-                "deepseek-v4.1-flash-cheapllm",
                 "minimax-m3.1-flash-nvidia",
                 "inkling-2-small-nvidia",
                 "mistral-large-4",
@@ -51,18 +52,17 @@ class ChainTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["provider"] for r in chain],
-            ["cheapllm", "nvidia", "nvidia", "mistral", "nvidia"],
+            ["nvidia", "nvidia", "mistral", "nvidia"],
         )
         self.assertEqual(
             [r["key_env"] for r in chain],
-            ["CHEAPLLM_API_KEY_1", "NVIDIA_API_KEY", "NVIDIA_API_KEY", "MISTRAL_API_KEY_1", "NVIDIA_API_KEY"],
+            ["NVIDIA_API_KEY", "NVIDIA_API_KEY", "MISTRAL_API_KEY_1", "NVIDIA_API_KEY"],
         )
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
         self.assertEqual(len(nvidia_routes), 3)
         self.assertEqual(
             [r["model"] for r in chain],
             [
-                "deepseek-v4.1-flash-1017",
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
                 run_chain.NVIDIA_INKLING_2_SMALL,
                 "mistral-large-4",
@@ -74,17 +74,17 @@ class ChainTest(unittest.TestCase):
         self.assertNotEqual(chain[0]["name"], "glm-5.3-flash-nvidia")
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            [1800, 3300, 3300, 2400, 3300],
+            [3300, 3300, 2400, 3300],
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
         """Сумма бюджетов маршрутов должна влезать в лимит job'а.
 
         Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
-        выполняется, и вся работа пропадает без артефакта. 5 маршрутов
-        (deepseek 30 мин + minimax 55 + inkling 55 + mistral 40 + glm 55 =
-        235 мин) влезают в 360-мин job и в бюджет цепочки (лимит минус
-        20 мин запаса): последний fallback не теряется даже в худшем случае.
+        выполняется, и вся работа пропадает без артефакта. 4 маршрута
+        (minimax 55 мин + inkling 55 + mistral 40 + glm 55 = 205 мин)
+        влезают в 360-мин job и в бюджет цепочки (лимит минус 20 мин
+        запаса): последний fallback не теряется даже в худшем случае.
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")

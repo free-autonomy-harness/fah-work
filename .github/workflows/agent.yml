@@ -740,13 +740,11 @@ jobs:
           # только когда шаг роутера пропущен из-за внешнего не-loopback URL.
           HERMES_BASE_URL: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.base_url || vars.HARNESS_FREELLMAPI_BASE_URL) || '' }}
           FREELLMAPI_KEY: ${{ inputs.llm == 'freellmapi' && (steps.router.outputs.unified_key || secrets.FREELLMAPI_KEY) || '' }}
-          # Прямые маршруты model_chain.json (решение владельца 2026-12-21):
-          # deepseek-v4.1-flash из cheapllm.shop и mistral-large-4 с
-          # api.mistral.ai ходят своими endpoint'ами мимо роутера. Имена
-          # секретов те же, что у provider-smoke (`*_API_KEY_1`). Пустой
-          # секрет = маршрут тихо пропускается preflight'ом (failover на
-          # следующий), без падения цепочки.
-          CHEAPLLM_API_KEY_1: ${{ secrets.CHEAPLLM_API_KEY_1 }}
+          # Прямой маршрут model_chain.json (решение владельца 2026-12-21):
+          # mistral-large-4 ходит своим endpoint'ом api.mistral.ai мимо
+          # роутера. Имя секрета то же, что у provider-smoke
+          # (`MISTRAL_API_KEY_1`). Пустой секрет = маршрут тихо пропускается
+          # preflight'ом (failover на следующий), без падения цепочки.
           MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
           HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
           LLM_MODE: ${{ inputs.llm || 'default' }}

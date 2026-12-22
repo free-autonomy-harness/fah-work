@@ -50,7 +50,7 @@ def log(message: str) -> None:
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 # Kimi и nemotron-3.5-super-vl-120b убраны из allowlist 2026-12-21: владелец
-# вернул целевой стек deepseek → minimax → inkling-2-small → mistral → glm
+# вернул целевой стек minimax → inkling-2-small → mistral → glm
 # (роль аварийного nemotron-резерва отдана kilo-маршруту, который пока
 # не подключён — endpoint не заведён в контуре).
 NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
@@ -148,23 +148,29 @@ SUBQ_KEY_ENV = "SUBQ_API_KEY"
 SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
 SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
 # Прямые OpenAI-compatible провайдеры целевого стека владельца (2026-12-21):
-# deepseek-v4.1-flash из cheapllm.shop и mistral-large-4 с api.mistral.ai.
-# Endpoint у провайдера фиксирован здесь (а не в HERMES_BASE_URL): внешний
-# провайдер не должен теряться при выключенном FreeLLMAPI-роутере. Ключ —
-# только из key_env маршрута; нет ключа — маршрут пропускается на preflight
-# (ChainError → skip), без подмены чужим ключом. Kilo (nemotron-3.5-super-vl:free)
-# сюда НЕ добавлен намеренно: в контуре нет endpoint'а kilo — маршрут не
-# заводится, пока endpoint не будет заведён и проверен (см. README).
+# mistral-large-4 с api.mistral.ai. Endpoint у провайдера фиксирован здесь
+# (а не в HERMES_BASE_URL): внешний провайдер не должен теряться при
+# выключенном FreeLLMAPI-роутере. Ключ — только из key_env маршрута; нет
+# ключа — маршрут пропускается на preflight (ChainError → skip), без подмены
+# чужим ключом.
+#
+# cheapllm здесь НЕТ и не будет отдельным провайдером (факт владельца
+# 2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; cheapllm можно
+# подключить только как upstream внутри FreeLLMAPI, отдельного endpoint'а
+# cheapllm.shop у харнеса нет. deepseek-v4.1-flash доступен через
+# FreeLLMAPI-роутер (model auto) в scripts/model_chain.freellmapi.json.
+#
+# Kilo (nemotron-3.5-super-vl:free) сюда НЕ добавлен намеренно: в контуре нет
+# endpoint'а kilo — маршрут не заводится, пока endpoint не будет заведён и
+# проверен (см. README).
 DIRECT_PROVIDER_ENDPOINTS = {
-    "cheapllm": "https://cheapllm.shop/v1",
     "mistral": "https://api.mistral.ai/v1",
 }
 # Единственное допустимое имя key_env для прямого провайдера: чужая подмена
-# (например, NVIDIA_API_KEY в маршруте cheapllm) отклоняется на валидации.
+# (например, NVIDIA_API_KEY в mistral-маршруте) отклоняется на валидации.
 # Имена совпадают с provider-smoke (`*_API_KEY_1`): один и тот же org-секрет
-# на слот, без дублей вида CHEAPLLM_API_KEY vs CHEAPLLM_API_KEY_1.
+# на слот, без дублей.
 DIRECT_PROVIDER_KEY_ENVS = {
-    "cheapllm": "CHEAPLLM_API_KEY_1",
     "mistral": "MISTRAL_API_KEY_1",
 }
 
@@ -1191,7 +1197,7 @@ def docker_command(
     # прямых провайдеров (DIRECT_PROVIDER_ENDPOINTS), у остальных — HERMES_BASE_URL.
     base_url = route_base_url(route)
     # Hermes знает только --provider custom для произвольного OpenAI-compatible
-    # endpoint'а; "freellmapi"/"openai"/"subq"/"cheapllm"/"mistral" из манифеста — ярлыки для
+    # endpoint'а; "freellmapi"/"openai"/"subq"/"mistral" из манифеста — ярлыки для
     # chain/preflight, на CLI отдаём custom + --base-url. nvidia-маршруты идут
     # как раньше.
     hermes_provider = provider
