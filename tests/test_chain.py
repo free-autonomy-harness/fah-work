@@ -18,6 +18,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
+import model_chains  # noqa: E402
 import run_chain  # noqa: E402
 import smoke_model  # noqa: E402
 
@@ -996,6 +997,55 @@ class ChainTest(unittest.TestCase):
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(result_path.read_text())["exit"], 0)
+
+    def test_smoke_model_selects_chain_by_route(self) -> None:
+        # Маршрут может жить не в основном model_chain.json: smoke обязан
+        # найти его по всем chain-файлам, а не падать «unknown route»
+        # (живой run 50862221779). HERMES_BASE_URL задан тестом: freellmapi-
+        # маршруту нужен endpoint роутера, а preflight здесь замокан.
+        primary = [
+            r["name"]
+            for r in json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
+        ]
+        secondary = [r for r in model_chains.route_names() if r not in primary]
+        if not secondary:
+            self.skipTest("нет маршрутов вне основного chain-файла")
+        with tempfile.TemporaryDirectory() as tmp:
+            result_path = Path(tmp) / "result.json"
+            with mock.patch.dict(
+                os.environ, {"HERMES_BASE_URL": "http://localhost:3001/v1"}, clear=False
+            ), mock.patch.object(
+                smoke_model, "preflight_route", return_value={"exit": 0, "error": None}
+            ) as preflight:
+                rc = smoke_model.main([
+                    "--route", secondary[0], "--preflight",
+                    "--json-out", str(result_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(preflight.call_args.args[0]["name"], secondary[0])
+
+    def test_smoke_model_explicit_chain_is_used(self) -> None:
+        route = dict(
+            json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))[0]
+        )
+        route["name"] = "custom-route"
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_path = Path(tmp) / "chain.json"
+            chain_path.write_text(json.dumps([route]), encoding="utf-8")
+            with mock.patch.object(
+                smoke_model, "preflight_route", return_value={"exit": 0, "error": None}
+            ) as preflight:
+                rc = smoke_model.main([
+                    "--route", "custom-route", "--chain", str(chain_path), "--preflight",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(preflight.call_args.args[0]["name"], "custom-route")
+
+    def test_smoke_model_unknown_route_fails_before_call(self) -> None:
+        with mock.patch.object(smoke_model, "preflight_route") as preflight:
+            rc = smoke_model.main(["--route", "definitely-not-a-route", "--preflight"])
+        self.assertEqual(rc, 1)
+        preflight.assert_not_called()
 
     def test_preflight_route_hard_timeout_and_skip(self) -> None:
         route = {

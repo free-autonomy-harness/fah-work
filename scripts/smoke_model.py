@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.model_chains import resolve_chain_for_route  # noqa: E402
 from scripts.run_chain import (  # noqa: E402
     DEFAULT_IMAGE,
     preflight_route,
@@ -60,7 +61,14 @@ def deep_smoke_check(workspace: Path) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--route", required=True)
-    parser.add_argument("--chain", default=str(Path(__file__).with_name("model_chain.json")))
+    parser.add_argument(
+        "--chain",
+        default=None,
+        help=(
+            "chain-файл; по умолчанию выбирается по --route среди "
+            "scripts/model_chain*.json (основной model_chain.json первым)"
+        ),
+    )
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--image", default=os.environ.get("HERMES_IMAGE", DEFAULT_IMAGE))
     parser.add_argument("--json-out", default=None, help="write machine-readable result here")
@@ -78,7 +86,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.preflight and args.deep:
         parser.error("--preflight and --deep are mutually exclusive")
 
-    chain = json.loads(Path(args.chain).read_text(encoding="utf-8"))
+    if args.chain:
+        chain_path = Path(args.chain)
+        chain = json.loads(chain_path.read_text(encoding="utf-8"))
+    else:
+        # Маршрут может жить не в основном model_chain.json (freellmapi и
+        # другие дополнительные цепочки): ищем его по всем chain-файлам,
+        # а не дефолтим молча на основной.
+        resolved = resolve_chain_for_route(
+            args.route,
+            warn=lambda message: print(f"warning: {message}", file=sys.stderr),
+        )
+        if resolved is None:
+            print(f"error: unknown route {args.route}", file=sys.stderr)
+            return 1
+        chain_path, chain = resolved
+        print(f"[smoke] route {args.route}: chain {chain_path.name}", file=sys.stderr)
     validate_chain(chain)
     route = next((r for r in chain if r["name"] == args.route), None)
     if route is None:
