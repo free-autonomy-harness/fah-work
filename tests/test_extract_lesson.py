@@ -444,6 +444,71 @@ class ProvenanceStampTest(unittest.TestCase):
         self.assertEqual(len(payloads), 1)
         self.assertIn("provenance.issue must match source_issue", payloads[0]["error"])
 
+    def test_legacy_schema_draft_is_valid_without_provenance(self) -> None:
+        """Старая схема: provenance модели снимается и не стампится обратно.
+
+        Поле, которого схема валидации не знает, не должно попадать в
+        черновик в обход ревалидации: итог обязан проходить ту же схему.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            legacy_dir = _legacy_memory_dir(root / "legacy")
+            memory = extractor.load_structured_memory(legacy_dir)
+            self.assertNotIn("provenance", memory.ALLOWED)
+            self._extract(
+                root,
+                artifact,
+                lesson=valid_lesson(provenance={"run": f"run-{RUN_ID}"}),
+                run_id=RUN_ID,
+                structured_memory_dir=legacy_dir,
+            )
+            draft = json.loads(
+                (root / "draft.json").read_text(encoding="utf-8")
+            )["lessons"][0]
+        self.assertNotIn("provenance", draft)
+        validated, error = extractor.validate_lesson(
+            draft, run_id=RUN_ID, issue=ISSUE, target=TARGET, memory=memory
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(validated)
+
+    def test_legacy_schema_never_stamps_unvalidated_provenance(self) -> None:
+        """Старая схема: даже испорченный FACTS-провенанс не стампится молча.
+
+        Стамп без ревалидации протащил бы в черновик поле, которое схема
+        отвергла бы; при старой схеме провенанс не проставляется вовсе.
+        """
+        original = extractor.provenance_from_facts
+
+        def broken(facts):
+            provenance = original(facts)
+            if provenance is not None:
+                provenance["issue"] = ISSUE + 1
+            return provenance
+
+        extractor.provenance_from_facts = broken
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                legacy_dir = _legacy_memory_dir(root / "legacy")
+                memory = extractor.load_structured_memory(legacy_dir)
+                self._extract(
+                    root, artifact, run_id=RUN_ID, structured_memory_dir=legacy_dir
+                )
+                draft = json.loads(
+                    (root / "draft.json").read_text(encoding="utf-8")
+                )["lessons"][0]
+        finally:
+            extractor.provenance_from_facts = original
+        self.assertNotIn("provenance", draft)
+        validated, error = extractor.validate_lesson(
+            draft, run_id=RUN_ID, issue=ISSUE, target=TARGET, memory=memory
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(validated)
+
     def test_draft_without_run_facts_has_no_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -750,6 +815,20 @@ def _provenance_memory_dir(root: Path) -> Path:
     if patched == source:
         raise AssertionError("ALLOWED не найден в structured_memory для патча")
     (scripts / "structured_memory.py").write_text(patched, encoding="utf-8")
+    return scripts
+
+
+def _legacy_memory_dir(root: Path) -> Path:
+    """Копия structured_memory без provenance в ALLOWED (схема до fah-work#67)."""
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    source = (SCRIPTS / "structured_memory.py").read_text(encoding="utf-8")
+    (scripts / "structured_memory.py").write_text(
+        source
+        + "\n\n# legacy-схема: provenance появился только в fah-work#67\n"
+        + 'ALLOWED = ALLOWED - {"provenance"}\n',
+        encoding="utf-8",
+    )
     return scripts
 
 

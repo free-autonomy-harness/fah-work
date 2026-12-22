@@ -771,7 +771,8 @@ def extract_lesson(
         provenance = provenance_from_facts(facts)
         # Схема до fah-work#67 не знает provenance: такое поле из ответа
         # модели снимаем перед валидацией (иначе каждый урок уйдёт в карантин)
-        # и проставляем провенанс детерминированно после неё.
+        # и не стампим обратно: поле, которого валидатор не знает, не должно
+        # попадать в черновик без ревалидации.
         schema_has_provenance = "provenance" in getattr(memory, "ALLOWED", set())
         valid: list[dict[str, Any]] = []
         quarantined: list[str] = []
@@ -791,7 +792,7 @@ def extract_lesson(
             # (run/issue сверены с source_* выше), а не из ответа модели:
             # выдуманный pr не должен подменять issue в require_provenance.
             lesson.pop("provenance", None)
-            if provenance is not None:
+            if provenance is not None and schema_has_provenance:
                 # FACTS — источник правды: схема #67 принимает provenance.issue
                 # только вместе с совпадающим source_issue. Модель могла не
                 # вернуть опциональный source_issue — синхронизируем, иначе
@@ -800,26 +801,25 @@ def extract_lesson(
                 if issue is not None:
                     lesson["source_issue"] = issue
                 lesson["provenance"] = dict(provenance)
-                if schema_has_provenance:
-                    # Стамп тоже валидируется: схема проверяет связку
-                    # provenance.run/issue ↔ source_run/source_issue.
-                    stamped, stamp_error = validate_lesson(
-                        lesson,
-                        run_id=run_id,
-                        issue=issue,
-                        target=target,
-                        memory=memory,
-                    )
-                    if stamped is None:
-                        quarantined.append(
-                            quarantine_lesson(
-                                raw,
-                                stamp_error or "invalid stamped provenance",
-                                quarantine_dir,
-                            )
+                # Стамп тоже валидируется: схема проверяет связку
+                # provenance.run/issue ↔ source_run/source_issue.
+                stamped, stamp_error = validate_lesson(
+                    lesson,
+                    run_id=run_id,
+                    issue=issue,
+                    target=target,
+                    memory=memory,
+                )
+                if stamped is None:
+                    quarantined.append(
+                        quarantine_lesson(
+                            raw,
+                            stamp_error or "invalid stamped provenance",
+                            quarantine_dir,
                         )
-                        continue
-                    lesson = stamped
+                    )
+                    continue
+                lesson = stamped
             valid.append(lesson)
 
         if not valid:
