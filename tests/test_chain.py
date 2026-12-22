@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import resource
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1421,6 +1423,268 @@ class ChainTest(unittest.TestCase):
                         out_dir=out, timeout=10, image="img",
                     )
             self.assertFalse(logs.exists())
+
+    def test_purge_deep_tree_is_iterative(self) -> None:
+        """A: purge дерева глубиной 1500 не падает RecursionError.
+
+        Глубину задаёт недоверенный контейнер: рекурсивный обход упирался в
+        лимит Python (~1000), а RecursionError из fail-closed purge подменял
+        исходное исключение маршрута.
+        """
+        depth = 1500
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            # Дерево строим через dir_fd: путь из 1500 компонентов не влезает
+            # в PATH_MAX, а один открытый fd за раз не упирается в лимит.
+            fd = os.open(logs, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for _ in range(depth):
+                    os.mkdir("d", dir_fd=fd)
+                    child = os.open("d", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                leaf = os.open("leaf.log", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)
+                try:
+                    os.write(leaf, b"Authorization: Bearer supersecret1\n")
+                finally:
+                    os.close(leaf)
+            finally:
+                os.close(fd)
+
+            # Обход держит по fd на уровень: на время теста поднимаем soft-лимит.
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            needed = depth + 128
+            raised = soft < needed
+            if raised:
+                target = needed if hard == resource.RLIM_INFINITY else min(needed, hard)
+                try:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                except (OSError, ValueError):
+                    self.skipTest(f"RLIMIT_NOFILE too low ({soft}) for depth {depth}")
+            try:
+                self.assertTrue(run_chain._purge_hermes_logs(out_dir))
+            finally:
+                if raised:
+                    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            self.assertFalse(logs.exists())
+
+    def test_purge_unreadable_root_is_chmodded_and_removed(self) -> None:
+        """A: корень без прав открывается после chmod-fallback и purge'ится."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "x.log").write_text("secret\n", encoding="utf-8")
+            logs.chmod(0)
+            try:
+                self.assertTrue(run_chain._purge_hermes_logs(out_dir))
+            finally:
+                if logs.exists():
+                    logs.chmod(0o755)
+            self.assertFalse(logs.exists())
+
+    def test_purge_never_raises_on_faults(self) -> None:
+        """A: purge глотает сбои обхода и возвращает честный bool."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            (logs / "x.log").write_text("secret\n", encoding="utf-8")
+            with mock.patch.object(
+                run_chain, "_remove_tree_fd", side_effect=RuntimeError("purge fault")
+            ), mock.patch.object(
+                run_chain.shutil, "rmtree", side_effect=RuntimeError("rmtree fault")
+            ):
+                self.assertFalse(run_chain._purge_hermes_logs(out_dir))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            # Нет hermes-logs: open и chmod-fallback падают, _unlink_quiet бросает.
+            with mock.patch.object(
+                run_chain, "_unlink_quiet", side_effect=RuntimeError("unlink fault")
+            ):
+                self.assertTrue(run_chain._purge_hermes_logs(out_dir))
+
+    def test_run_route_purge_fault_keeps_pending_error(self) -> None:
+        """A: сбой purge не подменяет исключение маршрута, уже летящее из try."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            (logs / "x.log").write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+
+            def boom(cmd, **kwargs):
+                raise RuntimeError("route boom")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=boom), \
+                    mock.patch.object(
+                        run_chain, "redact_hermes_home_logs",
+                        side_effect=MemoryError("simulated OOM"),
+                    ), \
+                    mock.patch.object(
+                        run_chain, "_remove_tree_fd",
+                        side_effect=RuntimeError("purge fault"),
+                    ):
+                with self.assertRaisesRegex(RuntimeError, "route boom"):
+                    run_chain.run_route(
+                        route, prompt="p", base=root / "base", workspace=root / "ws",
+                        out_dir=out, timeout=10, image="img",
+                    )
+            # Fail-closed: purge всё равно убрал каталог с сырыми логами.
+            self.assertFalse(logs.exists())
+
+    def test_run_route_redacts_hermes_logs_once_marker_single_line(self) -> None:
+        """B: одна редакция за выход — один инцидент в маркере, без дублей."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            bad = logs / "gateway-stdio.log"
+            bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+            calls: list[int] = []
+            original = run_chain.redact_hermes_home_logs
+
+            def counting_redact(out_dir, secrets):
+                calls.append(1)
+                return original(out_dir, secrets)
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=stdout, stderr="boom",
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run), \
+                    mock.patch.object(
+                        run_chain, "_read_text_fd",
+                        side_effect=OSError(13, "permission denied"),
+                    ), \
+                    mock.patch.object(run_chain, "_unlink_at", return_value=False), \
+                    mock.patch.object(
+                        run_chain, "redact_hermes_home_logs", side_effect=counting_redact
+                    ):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+
+            # Один сбой — один обход, одна ошибка, одна строка маркера.
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(attempt["hermes_logs_errors"]), 1)
+            marker = (out / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertEqual(marker.splitlines(), [attempt["hermes_logs_errors"][0]])
+            self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_redacts_non_utf8_secret(self) -> None:
+        """D: секрет с не-UTF-8 байтами редактируется (surrogateescape)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            log_file = logs / "gateway-stdio.log"
+            log_file.write_bytes(
+                b"Authorization: Bearer secr\xffet\nplain tail\n"
+            )
+            # os.environ декодирует байты surrogateescape-ом: секрет приходит
+            # как строка с суррогатом, а не как U+FFFD.
+            secret = b"secr\xffet".decode("utf-8", "surrogateescape")
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, [secret])
+
+            self.assertEqual(errors, [])
+            data = log_file.read_bytes()
+            self.assertNotIn(b"secr\xffet", data)
+            self.assertIn(b"***", data)
+            self.assertIn(b"plain tail", data)
+
+    def test_unlink_quiet_chmod_does_not_follow_symlinked_parent(self) -> None:
+        """minor 5: подмена родителя ссылкой между проверкой и chmod не chmod'ит цель."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            target.mkdir()
+            entry = target / "entry.log"
+            entry.write_text("host\n", encoding="utf-8")
+            target.chmod(0o555)
+            link = root / "link"
+            link.symlink_to(target, target_is_directory=True)
+            real_is_symlink = Path.is_symlink
+
+            def lied_is_symlink(self):
+                # Гонка: проверка «не симлинк?» прошла до подмены каталога.
+                if self == link:
+                    return False
+                return real_is_symlink(self)
+
+            try:
+                with mock.patch.object(Path, "is_symlink", lied_is_symlink):
+                    result = run_chain._unlink_quiet(link / "entry.log")
+                mode_after = stat.S_IMODE(target.stat().st_mode)
+            finally:
+                target.chmod(0o755)
+
+            # Цель не получила право записи, запись в ней не удалена.
+            self.assertFalse(result)
+            self.assertTrue(entry.exists())
+            self.assertEqual(mode_after, 0o555)
+
+    def test_unlink_quiet_chmods_parent_via_nofollow_fd(self) -> None:
+        """minor 5: chmod-fallback идёт по fd O_NOFOLLOW|O_DIRECTORY родителя."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "locked"
+            parent.mkdir()
+            entry = parent / "entry.log"
+            entry.write_text("x\n", encoding="utf-8")
+            parent.chmod(0o555)
+            opened: list[int] = []
+            fchmod_fds: list[int] = []
+            real_open = os.open
+            real_fchmod = os.fchmod
+
+            def spy_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if os.fspath(path) == os.fspath(parent):
+                    opened.append(flags)
+                return fd
+
+            def spy_fchmod(fd, mode):
+                fchmod_fds.append(fd)
+                return real_fchmod(fd, mode)
+
+            try:
+                with mock.patch.object(run_chain.os, "open", side_effect=spy_open), \
+                        mock.patch.object(run_chain.os, "fchmod", side_effect=spy_fchmod):
+                    self.assertTrue(run_chain._unlink_quiet(entry))
+            finally:
+                parent.chmod(0o755)
+
+            self.assertFalse(entry.exists())
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(opened[0] & os.O_NOFOLLOW)
+            self.assertTrue(opened[0] & os.O_DIRECTORY)
+            self.assertEqual(len(fchmod_fds), 1)
+            self.assertTrue(parent.stat().st_mode & 0o200)
 
     def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()
