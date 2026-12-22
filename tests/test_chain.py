@@ -848,6 +848,206 @@ class ChainTest(unittest.TestCase):
             self.assertFalse(loop.is_symlink())
             self.assertNotIn("supersecret1", own_log.read_text(encoding="utf-8"))
 
+    def test_hermes_log_marker_symlink_is_not_followed(self) -> None:
+        """F1: маркер-симлинк в out_dir не пишет в цель на хосте.
+
+        out_dir монтируется в контейнер rw: недоверенный контейнер может
+        подсунуть симлинк под именем маркера и увести запись в любой файл
+        хоста. Маркер открывается с O_NOFOLLOW, цель остаётся нетронутой.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            victim = root / "victim.txt"
+            victim.write_text("VICTIM\n", encoding="utf-8")
+            (out_dir / "hermes-logs-redaction-errors.txt").symlink_to(victim)
+            host = root / "host"
+            host.mkdir()
+            host_log = host / "x.log"
+            host_log.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            (out_dir / "hermes-logs").symlink_to(host, target_is_directory=True)
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "VICTIM\n")
+            # Цель hermes-logs-ссылки тоже не прочитана и не перезаписана.
+            self.assertIn("supersecret1", host_log.read_text(encoding="utf-8"))
+
+    def test_hermes_log_marker_fifo_does_not_hang(self) -> None:
+        """F2 (DoS): маркер-FIFO не блокирует запись навсегда.
+
+        open() FIFO на запись без читателя повис бы навсегда; O_NONBLOCK
+        даёт ENXIO. Поток-сторож с таймаутом, чтобы регрессия не подвесила
+        весь suite.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            os.mkfifo(out_dir / "hermes-logs-redaction-errors.txt")
+            host = root / "host"
+            host.mkdir()
+            (host / "x.log").write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            (out_dir / "hermes-logs").symlink_to(host, target_is_directory=True)
+            result: list[list[str]] = []
+
+            def run() -> None:
+                result.append(run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"]))
+
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            worker.join(5)
+
+            self.assertFalse(worker.is_alive(), "marker FIFO blocked the writer")
+            self.assertEqual(len(result), 1)
+            self.assertEqual(len(result[0]), 1)
+
+    def test_hermes_log_error_name_cannot_inject_marker_lines(self) -> None:
+        """F6: перевод строки в имени файла не подделывает строки маркера."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            bad = logs / "evil\n[agent] injected line.log"
+            bad.write_text("x\n", encoding="utf-8")
+            original_read_text = Path.read_text
+
+            def flaky_read(self, *args, **kwargs):
+                if Path(self) == bad:
+                    raise OSError(13, "permission denied")
+                return original_read_text(self, *args, **kwargs)
+
+            stdout = io.StringIO()
+            with mock.patch.object(Path, "read_text", flaky_read), \
+                    contextlib.redirect_stdout(stdout):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertEqual(len(errors), 1)
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            # Ровно одна строка маркера: перевод строки экранирован (\x0a).
+            self.assertEqual(marker.count("\n"), 1)
+            self.assertNotIn("\n[agent] injected", marker)
+            self.assertNotIn("\n[agent] injected", stdout.getvalue())
+            self.assertIn("\\x0a", marker)
+
+    def test_hermes_log_error_name_redacts_secret(self) -> None:
+        """F5: секрет в имени файла не утекает в errors/маркер/stdout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            secret = "FZ-SECRET-9f3a-0123456789"
+            bad = logs / f"{secret}.log"
+            bad.write_text("x\n", encoding="utf-8")
+            original_read_text = Path.read_text
+
+            def flaky_read(self, *args, **kwargs):
+                if Path(self) == bad:
+                    raise OSError(13, "permission denied")
+                return original_read_text(self, *args, **kwargs)
+
+            stdout = io.StringIO()
+            with mock.patch.object(Path, "read_text", flaky_read), \
+                    contextlib.redirect_stdout(stdout):
+                errors = run_chain.redact_hermes_home_logs(out_dir, [secret])
+
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertEqual(len(errors), 1)
+            for text in ("\n".join(errors), marker, stdout.getvalue()):
+                self.assertNotIn(secret, text)
+
+    def test_hermes_home_logs_readonly_dir_still_removes_raw(self) -> None:
+        """F3: каталог 0555 не оставляет сырой лог с секретом в артефакте."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            raw = logs / "gateway-stdio.log"
+            raw.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            raw.chmod(0o444)
+            logs.chmod(0o555)
+            try:
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+            finally:
+                logs.chmod(0o755)
+                if raw.exists():
+                    raw.chmod(0o644)
+
+            self.assertFalse(raw.exists())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("raw log removed from hermes-logs", errors[0])
+            self.assertNotIn("supersecret1", errors[0])
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_unreadable_subdir_is_reported(self) -> None:
+        """F4: нечитаемый подкаталог репортится, а логи внутри редактируются."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            sub = logs / "sub"
+            sub.mkdir(parents=True)
+            hidden = sub / "gateway.log"
+            hidden.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            sub.chmod(0)
+            try:
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+            finally:
+                sub.chmod(0o755)
+
+            self.assertEqual(len(errors), 1)
+            self.assertIn("unreadable directory", errors[0])
+            self.assertNotIn("supersecret1", errors[0])
+            # Скрытый лог не пропущен молча: его содержимое отредактировано.
+            self.assertNotIn("supersecret1", hidden.read_text(encoding="utf-8"))
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("unreadable directory", marker)
+            self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_reports_failed_removal(self) -> None:
+        """F3: если удалить сырой лог не удалось, сообщение не врёт."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            bad = logs / "gateway-stdio.log"
+            bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            original_read_text = Path.read_text
+
+            def flaky_read(self, *args, **kwargs):
+                if Path(self) == bad:
+                    raise OSError(13, "permission denied")
+                return original_read_text(self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", flaky_read), \
+                    mock.patch.object(run_chain, "_unlink_quiet", return_value=False):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertEqual(len(errors), 1)
+            self.assertIn("raw log removal failed", errors[0])
+            self.assertNotIn("raw log removed from", errors[0])
+            self.assertNotIn("supersecret1", errors[0])
+
     def test_hermes_home_logs_redacts_env_without_extra_secrets(self) -> None:
         """Пустой secrets: redact всё равно вызывается и сканирует env."""
         with tempfile.TemporaryDirectory() as tmp:

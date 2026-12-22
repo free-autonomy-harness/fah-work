@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1044,23 +1045,46 @@ def hermes_home_logs_dir(out_dir: Path) -> Path:
     return logs_dir
 
 
-def _unlink_quiet(path: Path) -> None:
-    """Удалить запись из hermes-logs, не падая на гонках/правах."""
+def _unlink_quiet(path: Path) -> bool:
+    """Удалить запись из hermes-logs, не падая на гонках/правах.
+
+    Контейнер может оставить каталог без права записи (0555): тогда
+    возвращаем владельцу право записи и повторяем. Возвращает True, если
+    записи больше нет (для честного сообщения в маркере).
+    """
     try:
         path.unlink()
+        return True
+    except FileNotFoundError:
+        return True
     except OSError:
         pass
+    parent = path.parent
+    try:
+        # Симлинк-каталог не разыменовываем: chmod ушёл бы в цель.
+        if not parent.is_symlink():
+            parent.chmod(parent.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        path.unlink()
+        return True
+    except OSError:
+        return not path.exists() and not path.is_symlink()
 
 
-def _hermes_log_files(logs_dir: Path) -> list[Path]:
+def _hermes_log_files(logs_dir: Path) -> tuple[list[Path], list[Path]]:
     """Регулярные файлы внутри hermes-logs; симлинки и FIFO удаляются.
 
     Каталог монтируется в контейнер, поэтому дерево обходим через os.scandir
     БЕЗ следования симлинкам: запись-симлинк (файл или каталог) и любые
     не-регулярные файлы (FIFO, сокеты, устройства) удаляем из каталога сразу,
     чтобы упаковка артефакта не разыменовала их и не зависла на FIFO.
+
+    Возвращает (регулярные файлы, нечитаемые каталоги). Нечитаемый каталог
+    сначала пробуем открыть, вернув владельцу доступ (контейнер мог снять
+    права), но вызывающему репортим его в любом случае: молча пропущенные
+    логи с секретами уехали бы в артефакт.
     """
     files: list[Path] = []
+    unreadable: list[Path] = []
     stack = [logs_dir]
     while stack:
         current = stack.pop()
@@ -1068,7 +1092,21 @@ def _hermes_log_files(logs_dir: Path) -> list[Path]:
             with os.scandir(current) as it:
                 entries = sorted(it, key=lambda entry: entry.name)
         except OSError:
-            continue
+            unreadable.append(current)
+            try:
+                # Симлинк-каталог не разыменовываем: chmod ушёл бы в цель.
+                if current.is_symlink():
+                    continue
+                current.chmod(
+                    current.stat().st_mode
+                    | stat.S_IRUSR
+                    | stat.S_IWUSR
+                    | stat.S_IXUSR
+                )
+                with os.scandir(current) as it:
+                    entries = sorted(it, key=lambda entry: entry.name)
+            except OSError:
+                continue
         for entry in entries:
             path = Path(entry.path)
             try:
@@ -1084,21 +1122,47 @@ def _hermes_log_files(logs_dir: Path) -> list[Path]:
                     _unlink_quiet(path)
             except OSError:
                 continue
-    return files
+    return files, unreadable
+
+
+def _error_entry_name(path: Path, secrets: list[str]) -> str:
+    """Имя записи для сообщений об ошибке: без секретов и управляющих символов.
+
+    Имя файла создаёт контейнер: перевод строки подделал бы строку лога, а
+    секрет в имени утёк бы в маркер и stdout (redact вырезает известные
+    секреты, остальное экранируется).
+    """
+    name = redact(path.name, extra_secrets=secrets or None)
+    return "".join(
+        ch if ch.isprintable() else f"\\x{ord(ch):02x}" for ch in name
+    )
 
 
 def _report_hermes_log_errors(out_dir: Path, errors: list[str]) -> None:
     """Продублировать ошибки редакции в лог и маркер-файл рядом с артефактом."""
     if not errors:
         return
+    marker = out_dir / "hermes-logs-redaction-errors.txt"
+    # Маркер пишется на хосте после недоверенного контейнера: в out_dir он
+    # мог оставить симлинк (запись ушла бы в произвольный файл хоста) или
+    # FIFO (open() повис бы навсегда). O_NOFOLLOW/O_NONBLOCK закрывают оба
+    # случая; обычный файл открывается как раньше.
+    fd = -1
     try:
-        with (out_dir / "hermes-logs-redaction-errors.txt").open(
-            "a", encoding="utf-8"
-        ) as fh:
-            for message in errors:
-                fh.write(message + "\n")
+        fd = os.open(
+            marker,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o644,
+        )
     except OSError:
-        pass
+        fd = -1
+    if fd >= 0:
+        try:
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                for message in errors:
+                    fh.write(message + "\n")
+        except OSError:
+            pass
     for message in errors:
         log(f"hermes-logs: {message}")
 
@@ -1120,8 +1184,9 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     (docker смонтировал бы его цель, и resolve()-сверка стала бы фиктивной),
     а путь дополнительно сверяем по resolve(). Если файл не удалось
     прочитать/перезаписать, сырой лог с секретами НЕ остаётся в каталоге:
-    удаляем его и фиксируем ошибку в возвращаемом списке, логе и
-    hermes-logs-redaction-errors.txt.
+    удаляем его (best effort: каталогу при необходимости возвращаем право
+    записи) и фиксируем ошибку в возвращаемом списке, логе и
+    hermes-logs-redaction-errors.txt. Нечитаемые каталоги репортятся там же.
     """
     errors: list[str] = []
     logs_dir = out_dir / "hermes-logs"
@@ -1140,10 +1205,20 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     except (OSError, RuntimeError):
         # 3.12 бросает RuntimeError на symlink-loop в resolve().
         return errors
-    for path in _hermes_log_files(logs_dir):
+    log_files, unreadable_dirs = _hermes_log_files(logs_dir)
+    for directory in unreadable_dirs:
+        # Каталог остался нечитаемым даже после chmod-retry: логи внутри
+        # могли содержать секреты и уехать в артефакт как есть.
+        errors.append(
+            f"{_error_entry_name(directory, secrets)}: unreadable directory; "
+            "logs inside were not redacted"
+        )
+    for path in log_files:
         try:
             if not path.resolve().is_relative_to(logs_root):
-                errors.append(f"{path.name}: resolves outside hermes-logs")
+                errors.append(
+                    f"{_error_entry_name(path, secrets)}: resolves outside hermes-logs"
+                )
                 continue
             raw = path.read_text(encoding="utf-8", errors="replace")
             redacted = redact(raw, extra_secrets=secrets or None)
@@ -1152,10 +1227,15 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
         except (OSError, RuntimeError) as exc:
             # Fail closed: сырой лог мог содержать секреты — в артефакт он
             # не попадёт, а вызывающий узнает об ошибке из маркера.
-            _unlink_quiet(path)
-            errors.append(
-                f"{path.name}: redaction failed ({exc.__class__.__name__}); "
+            removed = _unlink_quiet(path)
+            detail = (
                 "raw log removed from hermes-logs"
+                if removed
+                else "raw log removal failed; raw log may remain in hermes-logs"
+            )
+            errors.append(
+                f"{_error_entry_name(path, secrets)}: redaction failed "
+                f"({exc.__class__.__name__}); {detail}"
             )
     _report_hermes_log_errors(out_dir, errors)
     return errors
