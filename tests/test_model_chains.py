@@ -53,6 +53,28 @@ class ModelChainsTest(unittest.TestCase):
             ["model_chain.json", "model_chain.freellmapi.json", "model_chain.z-extra.json"],
         )
 
+    def test_only_primary_chain_is_ok(self) -> None:
+        """Дополнительных файлов может не быть: основной один — штатно."""
+        primary = self.write("model_chain.json", "route-a")
+
+        self.assertEqual(chain_files(self.dir), [primary])
+        self.assertEqual(route_names(self.dir), ["route-a"])
+
+    def test_empty_directory_is_an_error(self) -> None:
+        """Не тихий пустой набор: нечем проверять результаты smoke."""
+        with self.assertRaises(FileNotFoundError):
+            chain_files(self.dir)
+        with self.assertRaises(FileNotFoundError):
+            route_names(self.dir)
+
+    def test_missing_primary_with_secondary_is_an_error(self) -> None:
+        self.write("model_chain.freellmapi.json", "route-b")
+
+        with self.assertRaises(FileNotFoundError):
+            chain_files(self.dir)
+        with self.assertRaises(FileNotFoundError):
+            route_names(self.dir)
+
     def test_route_names_union_without_duplicates(self) -> None:
         self.write("model_chain.json", "route-a", "route-b")
         self.write("model_chain.freellmapi.json", "route-c", "route-a")
@@ -96,7 +118,8 @@ class ModelChainsTest(unittest.TestCase):
         self.assertIn("model_chain.freellmapi.json", warnings[0])
         self.assertIn("model_chain.json", warnings[0])
 
-    def test_duplicate_without_primary_is_alphabetical_and_warns(self) -> None:
+    def test_duplicate_among_secondary_files_is_alphabetical_and_warns(self) -> None:
+        self.write("model_chain.json", "route-x")
         first = self.write("model_chain.a.json", "route-a")
         self.write("model_chain.b.json", "route-a")
         warnings: list[str] = []

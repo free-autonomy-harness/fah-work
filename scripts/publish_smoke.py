@@ -71,7 +71,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     results_dir = Path(args.results_dir)
-    expected = route_names()
+    try:
+        expected = route_names()
+    except (OSError, ValueError) as exc:
+        # Нет основного chain-файла или он битый: явная ошибка, а не пустой
+        # набор, после которого цикл ниже молча выставил бы none.
+        print(f"error: cannot load model chain files: {exc}", file=sys.stderr)
+        return 1
+    if not expected:
+        print(
+            "error: model chain files contain no routes: refusing to publish",
+            file=sys.stderr,
+        )
+        return 1
     all_ok = True
     for route in expected:
         path = results_dir / f"result-{route}.json"

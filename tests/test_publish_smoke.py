@@ -86,6 +86,22 @@ class PublishSmokeTest(unittest.TestCase):
         self.assertEqual(code, 1)
         set_variable.assert_not_called()
 
+    def test_missing_chain_files_keep_variable_untouched(self) -> None:
+        """Нет основного chain-файла: exit!=0, none не выставляется."""
+        with mock.patch.object(
+            publish_smoke, "route_names", side_effect=FileNotFoundError("no chain")
+        ):
+            code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_empty_chain_set_keeps_variable_untouched(self) -> None:
+        """Пустой набор маршрутов не должен превращаться в none."""
+        with mock.patch.object(publish_smoke, "route_names", return_value=[]):
+            code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
     def test_malformed_result_keeps_variable_untouched(self) -> None:
         self.write_all()
         (self.results / f"result-{ROUTES[0]}.json").write_text("{ не json", encoding="utf-8")

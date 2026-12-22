@@ -24,9 +24,19 @@ def chain_files(chain_dir: Path | None = None) -> list[Path]:
 
     ``glob`` не гарантирует порядок, поэтому список сортируется явно:
     ``model_chain.json`` всегда первый, остальные — по имени.
+
+    Основной ``model_chain.json`` обязан существовать: молчаливый пустой
+    список маршрутов раньше приводил к тому, что publish_smoke выставлял
+    ``HERMES_DISABLED_ROUTES=none`` без единой проверки (на main отсутствие
+    файла падало ``FileNotFoundError``). Дополнительных chain-файлов может
+    не быть — это штатно.
     """
     directory = CHAIN_DIR if chain_dir is None else chain_dir
     files = sorted(directory.glob(CHAIN_GLOB))
+    if not any(path.name == PRIMARY_CHAIN_NAME for path in files):
+        raise FileNotFoundError(
+            f"primary chain file {PRIMARY_CHAIN_NAME} not found in {directory}"
+        )
     return sorted(files, key=lambda path: (path.name != PRIMARY_CHAIN_NAME, path.name))
 
 
