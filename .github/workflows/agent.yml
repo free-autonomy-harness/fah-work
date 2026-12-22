@@ -13,30 +13,32 @@ on:
         type: string
         default: ""
       base_sha:
-        description: "target commit SHA to build the patch on (task mode: exact reviewed head SHA)"
-        required: true
+        description: "target commit SHA to build the patch on (issue mode; task mode reads base/head from the task spec -- when passed it still keys the concurrency group)"
+        required: false
         type: string
+        default: ""
       issue_repo:
         description: owner/fah-core (issues live there; issue mode only)
         required: false
         type: string
         default: ""
       target_repo:
-        description: owner/target-repo (например owner/fain)
-        required: true
+        description: "owner/target-repo (например owner/fain); issue mode -- в task-режиме репозиторий берётся из task-spec"
+        required: false
         type: string
+        default: ""
       task_spec:
         description: "issue-less mode: JSON task-spec (inline only; путь к файлу этот workflow не поддерживает -- прогон делегируется в task-runner с inline JSON); взаимоисключимо с issue"
         required: false
         type: string
         default: ""
       verify_json:
-        description: JSON array of target verify checks
+        description: "JSON array of target verify checks (issue mode only; ignored in task mode)"
         required: false
         type: string
         default: "[]"
       memory_mode:
-        description: "P1.3 A/B: shadow (обычная очередь), baseline, playbook, retrieved, full (playbook + retrieved)"
+        description: "P1.3 A/B: shadow (обычная очередь), baseline, playbook, retrieved, full (playbook + retrieved); issue mode only -- ignored in task mode"
         required: false
         type: choice
         options:
@@ -52,7 +54,7 @@ on:
         type: string
         default: ""
       llm:
-        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = OpenAI-compatible роутер: job сам поднимает FreeLLMAPI в docker, если HARNESS_FREELLMAPI_BASE_URL пуст/loopback (внешний не-loopback URL приоритетнее); адрес и ключ берутся из outputs шага роутера (fallback ключа — секрет FREELLMAPI_KEY); цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json. Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue."
+        description: "LLM endpoint: свободная строка, '' = обычный путь (NVIDIA), 'freellmapi' = OpenAI-compatible роутер: job сам поднимает FreeLLMAPI в docker, если HARNESS_FREELLMAPI_BASE_URL пуст/loopback (внешний не-loopback URL приоритетнее); адрес и ключ берутся из outputs шага роутера (fallback ключа — секрет FREELLMAPI_KEY); цепочка — HERMES_CHAIN_FILE/vars.HARNESS_FREELLMAPI_CHAIN_FILE, по умолчанию scripts/model_chain.freellmapi.json. Ставится core/dispatch по маркеру `llm: freellmapi` в теле issue. Issue mode only: task-runner не поднимает роутер, в task-режиме значение игнорируется."
         required: false
         type: string
         default: ""
@@ -64,8 +66,9 @@ concurrency:
   # Два прогона одной задачи не должны идти параллельно: ручной запуск без
   # key_slot и dispatch от core иначе оказались бы в разных группах.
   # Issue-режим ключуется по issue, issue-less (task_spec) -- по exact head
-  # SHA в base_sha (PR/head, не issue). Сериализация по слоту ключа живёт на
-  # уровне job'а agent (см. ниже): слот считается в plan, а expressions
+  # SHA в base_sha (PR/head, не issue), если вызывающий его передал; иначе
+  # остаётся уникальный run_id. Сериализация по слоту ключа живёт на уровне
+  # job'ов agent/task (см. ниже): слот считается в plan, а expressions
   # workflow-уровня видят только inputs.
   group: work-agent-${{ inputs.target }}-${{ inputs.issue || inputs.base_sha || github.run_id }}
   cancel-in-progress: false
@@ -108,10 +111,6 @@ jobs:
             echo "::error::no task: pass issue (issue mode) or task_spec (issue-less mode)" >&2
             exit 1
           fi
-          if [ -z "$TARGET_REPO" ] || [ -z "$BASE_SHA" ]; then
-            echo "::error::target_repo and base_sha are required in both modes" >&2
-            exit 1
-          fi
           if [ -n "$issue" ]; then
             if ! [[ "$issue" =~ ^[0-9]+$ ]]; then
               echo "::error::issue must be a number: '$issue'" >&2
@@ -121,12 +120,37 @@ jobs:
               echo "::error::issue_repo is required in issue mode" >&2
               exit 1
             fi
+            # Issue-путь читает target и base из этих input'ов; task-режим
+            # берёт и то и другое из task-spec, поэтому проверка только здесь.
+            if [ -z "$TARGET_REPO" ] || [ -z "$BASE_SHA" ]; then
+              echo "::error::target_repo and base_sha are required in issue mode" >&2
+              exit 1
+            fi
             echo "mode=issue" >> "$GITHUB_OUTPUT"
             echo "mode: issue (${ISSUE_REPO}#${issue})"
           else
             echo "mode=task" >> "$GITHUB_OUTPUT"
-            echo "mode: task-spec (${TARGET_REPO} @ ${BASE_SHA})"
+            echo "mode: task-spec (repo/base from the task spec)"
           fi
+
+      # Task-режим не читает issue-only входы: job agent не запускается, а
+      # task-runner не поднимает freellmapi-роутер и не строит prompt из
+      # issue. Непустые значения не роняют прогон (dispatch может передавать
+      # их всегда), но и не теряются молча.
+      - name: Warn ignored task-mode inputs
+        if: steps.mode.outputs.mode == 'task'
+        env:
+          LLM: ${{ inputs.llm }}
+          VERIFY_JSON: ${{ inputs.verify_json }}
+          MEMORY_MODE: ${{ inputs.memory_mode }}
+        run: |
+          set -euo pipefail
+          warn() {
+            echo "::warning::input $1 is ignored in task mode (issue path only)"
+          }
+          if [ -n "${LLM:-}" ]; then warn llm; fi
+          if [ -n "${VERIFY_JSON:-}" ] && [ "${VERIFY_JSON}" != "[]" ]; then warn verify_json; fi
+          if [ -n "${MEMORY_MODE:-}" ] && [ "${MEMORY_MODE}" != "shadow" ]; then warn memory_mode; fi
 
       - name: Resolve key slot
         id: key-slot
@@ -187,7 +211,10 @@ jobs:
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      # P5.1: тот же выбор ключа по слоту, что у issue-пути ниже:
+      # NVIDIA_API_KEY_<slot>; одиночный NVIDIA_API_KEY -- только при одном
+      # слоте (legacy). Только имена секретов, значения не печатаются.
+      NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] || (needs.plan.outputs.slots == '1' && secrets.NVIDIA_API_KEY) || '' }}
       SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
 
   agent:

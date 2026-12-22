@@ -371,6 +371,16 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
         self.assertNotIn("runs-on", job)
         self.assertNotIn("steps", job)
 
+    def test_task_job_passes_slot_key_like_issue_path(self) -> None:
+        """Task-режим берёт ключ своего слота, а не один общий NVIDIA_API_KEY."""
+        key = self.task_job["secrets"]["NVIDIA_API_KEY"]
+        slot = "secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)]"
+        self.assertIn(slot, key)
+        # Legacy-одиночка допустим только при одном слоте -- как в agent job.
+        self.assertIn("needs.plan.outputs.slots == '1'", key)
+        self.assertIn("secrets.NVIDIA_API_KEY", key)
+        self.assertLess(key.index(slot), key.index("secrets.NVIDIA_API_KEY"))
+
     def test_task_job_never_passes_token_or_raw_secrets(self) -> None:
         job = self.task_job
         self.assertNotIn("TASK_TOKEN", job.get("secrets") or {})
@@ -459,11 +469,12 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
             code, _ = self.resolve_mode(root, "", "  ")
             self.assertNotEqual(code, 0)
 
-    def test_mode_step_requires_target_and_base(self) -> None:
+    def test_mode_step_requires_target_and_base_only_for_issue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             output = root / "mode.out"
             output.write_text("", encoding="utf-8")
+            # Task-режим: repo/base живут в task-spec, plan их не требует.
             result = self.run_step(
                 self.plan_steps["Resolve run mode"],
                 root,
@@ -476,8 +487,60 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
                     "GITHUB_OUTPUT": str(output),
                 },
             )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("mode=task", output.read_text(encoding="utf-8"))
+            # Issue-режим: прежний fail-closed до токенов и checkout'а.
+            output.write_text("", encoding="utf-8")
+            result = self.run_step(
+                self.plan_steps["Resolve run mode"],
+                root,
+                {
+                    "ISSUE": "13",
+                    "TASK_SPEC": "",
+                    "TARGET_REPO": "",
+                    "BASE_SHA": "",
+                    "ISSUE_REPO": "free-autonomy-harness/fah-core",
+                    "GITHUB_OUTPUT": str(output),
+                },
+            )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("target_repo and base_sha are required", result.stderr)
+            self.assertIn(
+                "target_repo and base_sha are required in issue mode", result.stderr
+            )
+
+    def test_target_and_base_are_optional_inputs(self) -> None:
+        inputs = self.on["workflow_dispatch"]["inputs"]
+        for name in ("target_repo", "base_sha"):
+            with self.subTest(input=name):
+                self.assertFalse(inputs[name]["required"])
+                self.assertEqual(inputs[name].get("default"), "")
+                self.assertIn("issue mode", inputs[name]["description"])
+
+    def test_task_mode_warns_about_ignored_inputs(self) -> None:
+        step = self.plan_steps["Warn ignored task-mode inputs"]
+        self.assertIn("steps.mode.outputs.mode == 'task'", step["if"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = self.run_step(
+                step,
+                root,
+                {
+                    "LLM": "freellmapi",
+                    "VERIFY_JSON": '[{"check": "pytest"}]',
+                    "MEMORY_MODE": "playbook",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("llm", "verify_json", "memory_mode"):
+                self.assertIn(f"::warning::input {name}", result.stdout)
+            # Дефолты issue-only входов предупреждений не дают.
+            result = self.run_step(
+                step,
+                root,
+                {"LLM": "", "VERIFY_JSON": "[]", "MEMORY_MODE": "shadow"},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("::warning::", result.stdout)
 
 
 if __name__ == "__main__":

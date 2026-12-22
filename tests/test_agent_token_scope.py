@@ -178,11 +178,23 @@ class AgentTokenScopeTest(unittest.TestCase):
         self.assertIsInstance(missing, dict)
         self.assertFalse(str(missing.get("repo") or "").strip())
 
-        # Manifest без repo не может быть dispatch'нут: input обязателен и не
-        # имеет default, а scope не пустой и не превращается в all/*.
+        # Manifest без repo не доходит до токенов: input не имеет непустого
+        # default, а plan валит issue-режим до checkout'а, поэтому scope не
+        # может превратиться в all/*. Dispatch-level required снят ради
+        # task-режима (там repo приходит из task-spec и проверяется
+        # task-runner'ом).
         target_input = self.on["workflow_dispatch"]["inputs"]["target_repo"]
-        self.assertTrue(target_input["required"])
-        self.assertNotIn("default", target_input)
+        self.assertFalse(target_input["required"])
+        self.assertFalse(str(target_input.get("default") or "").strip())
+        plan_mode = next(
+            step
+            for step in self.doc["jobs"]["plan"]["steps"]
+            if step.get("name") == "Resolve run mode"
+        )
+        self.assertIn(
+            "target_repo and base_sha are required in issue mode",
+            plan_mode["run"],
+        )
 
         repositories = str(
             self.target_token["with"].get("repositories") or ""
