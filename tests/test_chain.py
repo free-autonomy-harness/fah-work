@@ -798,6 +798,56 @@ class ChainTest(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn("redaction failed", errors[0])
 
+    def test_hermes_home_logs_root_symlink_is_not_followed(self) -> None:
+        """F1(a): сам hermes-logs-симлинк не разыменовывается.
+
+        Docker смонтировал бы цель ссылки, а resolve()-containment сравнил бы
+        путь с той же целью и пропустил бы любой файл цели.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            host_dir = root / "host-logs"
+            host_dir.mkdir()
+            host_log = host_dir / "gateway-stdio.log"
+            host_log.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            logs_link = out_dir / "hermes-logs"
+            logs_link.symlink_to(host_dir, target_is_directory=True)
+
+            # Хвост worker-лога тоже не идёт через корень-ссылку.
+            self.assertEqual(run_chain.hermes_worker_log_tail(out_dir), "")
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            # Цель не прочитана и не перезаписана; ссылка удалена из артефакта.
+            self.assertIn("supersecret1", host_log.read_text(encoding="utf-8"))
+            self.assertFalse(logs_link.is_symlink())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("symlink", errors[0])
+            marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("symlink", marker)
+            self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_symlink_loop_is_not_fatal(self) -> None:
+        """F1: цикл loop -> . не зацикливает обход каталога и удаляется."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            logs = out_dir / "hermes-logs"
+            logs.mkdir(parents=True)
+            loop = logs / "loop"
+            loop.symlink_to(logs, target_is_directory=True)
+            own_log = logs / "gateway-stdio.log"
+            own_log.write_text("plain supersecret1 tail\n", encoding="utf-8")
+
+            errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertEqual(errors, [])
+            self.assertFalse(loop.is_symlink())
+            self.assertNotIn("supersecret1", own_log.read_text(encoding="utf-8"))
+
     def test_hermes_home_logs_redacts_env_without_extra_secrets(self) -> None:
         """Пустой secrets: redact всё равно вызывается и сканирует env."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -918,6 +968,65 @@ class ChainTest(unittest.TestCase):
             self.assertIn("timeout after 10s", attempt["error"])
             # Логи Hermes отредактированы и на пути таймаута.
             self.assertNotIn("supersecret1", worker_log.read_text(encoding="utf-8"))
+
+    def test_run_route_timeout_write_error_still_redacts(self) -> None:
+        """F2(d): исключение из write_route_outputs в ветке таймаута не
+        пропускает редакцию логов Hermes: её делает finally."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            log_file = logs / "gateway-stdio.log"
+            log_file.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+
+            def raise_timeout(cmd, **kwargs):
+                raise subprocess.TimeoutExpired(cmd, 10, output="", stderr="partial")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "kill_container", return_value=True), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=raise_timeout), \
+                    mock.patch.object(
+                        run_chain, "write_route_outputs", side_effect=RuntimeError("disk full")
+                    ):
+                with self.assertRaises(RuntimeError):
+                    run_chain.run_route(
+                        route, prompt="p", base=root / "base", workspace=root / "ws",
+                        out_dir=out, timeout=10, image="img",
+                    )
+            self.assertNotIn("supersecret1", log_file.read_text(encoding="utf-8"))
+
+    def test_run_route_unexpected_error_still_redacts(self) -> None:
+        """F2(d): неожиданное исключение тоже редактирует логи Hermes.
+
+        Upload артефакта в agent.yml идёт if: always(): сырой лог с секретом
+        не должен пережить любую ветку выхода.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            log_file = logs / "gateway-stdio.log"
+            log_file.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+
+            def boom(cmd, **kwargs):
+                raise RuntimeError("unexpected")
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=boom):
+                with self.assertRaises(RuntimeError):
+                    run_chain.run_route(
+                        route, prompt="p", base=root / "base", workspace=root / "ws",
+                        out_dir=out, timeout=10, image="img",
+                    )
+            self.assertNotIn("supersecret1", log_file.read_text(encoding="utf-8"))
 
     def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()

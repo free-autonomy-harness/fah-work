@@ -1087,6 +1087,22 @@ def _hermes_log_files(logs_dir: Path) -> list[Path]:
     return files
 
 
+def _report_hermes_log_errors(out_dir: Path, errors: list[str]) -> None:
+    """Продублировать ошибки редакции в лог и маркер-файл рядом с артефактом."""
+    if not errors:
+        return
+    try:
+        with (out_dir / "hermes-logs-redaction-errors.txt").open(
+            "a", encoding="utf-8"
+        ) as fh:
+            for message in errors:
+                fh.write(message + "\n")
+    except OSError:
+        pass
+    for message in errors:
+        log(f"hermes-logs: {message}")
+
+
 def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     """Прогнать собранные логи Hermes через общий redact-пайплайн (fail-closed).
 
@@ -1100,18 +1116,29 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
 
     hermes-logs монтируется в контейнер, поэтому обрабатываем только
     регулярные файлы внутри самого каталога (симлинки и не-регулярные файлы
-    удаляются, см. _hermes_log_files), а путь дополнительно сверяем по
-    resolve(). Если файл не удалось прочитать/перезаписать, сырой лог с
-    секретами НЕ остаётся в каталоге: удаляем его и фиксируем ошибку в
-    возвращаемом списке, логе и hermes-logs-redaction-errors.txt.
+    удаляются, см. _hermes_log_files), сам корень-симлинк не разыменовываем
+    (docker смонтировал бы его цель, и resolve()-сверка стала бы фиктивной),
+    а путь дополнительно сверяем по resolve(). Если файл не удалось
+    прочитать/перезаписать, сырой лог с секретами НЕ остаётся в каталоге:
+    удаляем его и фиксируем ошибку в возвращаемом списке, логе и
+    hermes-logs-redaction-errors.txt.
     """
     errors: list[str] = []
     logs_dir = out_dir / "hermes-logs"
+    if logs_dir.is_symlink():
+        # Корень подменён симлинком: docker смонтирует цель, а resolve()
+        # ниже сравнивал бы путь с той же целью и пропускал любой файл.
+        # Ссылку удаляем (цель не трогаем), об инциденте сообщаем.
+        _unlink_quiet(logs_dir)
+        errors.append("hermes-logs: root is a symlink; not followed")
+        _report_hermes_log_errors(out_dir, errors)
+        return errors
     if not logs_dir.is_dir():
         return errors
     try:
         logs_root = logs_dir.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
+        # 3.12 бросает RuntimeError на symlink-loop в resolve().
         return errors
     for path in _hermes_log_files(logs_dir):
         try:
@@ -1122,7 +1149,7 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
             redacted = redact(raw, extra_secrets=secrets or None)
             if redacted != raw:
                 path.write_text(redacted, encoding="utf-8")
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             # Fail closed: сырой лог мог содержать секреты — в артефакт он
             # не попадёт, а вызывающий узнает об ошибке из маркера.
             _unlink_quiet(path)
@@ -1130,17 +1157,7 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
                 f"{path.name}: redaction failed ({exc.__class__.__name__}); "
                 "raw log removed from hermes-logs"
             )
-    if errors:
-        try:
-            with (out_dir / "hermes-logs-redaction-errors.txt").open(
-                "a", encoding="utf-8"
-            ) as fh:
-                for message in errors:
-                    fh.write(message + "\n")
-        except OSError:
-            pass
-        for message in errors:
-            log(f"hermes-logs: {message}")
+    _report_hermes_log_errors(out_dir, errors)
     return errors
 
 
@@ -1158,19 +1175,24 @@ def hermes_worker_log_tail(
     без загрузки всего лога в память.
     """
     logs_dir = out_dir / "hermes-logs"
+    if logs_dir.is_symlink():
+        # Корень-симлинк: path.resolve() и logs_dir.resolve() дали бы одну
+        # и ту же цель, и проверка вложенности ничего бы не проверяла.
+        return ""
     path = logs_dir / "managed-worker.log"
     if path.is_symlink() or not path.is_file():
         _unlink_quiet(path)
         return ""
     try:
-        if not path.resolve().is_relative_to(logs_dir.resolve()):
+        logs_root = logs_dir.resolve()
+        if not path.resolve().is_relative_to(logs_root):
             return ""
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - max(chars * 4, HERMES_LOG_READ_CAP)))
             raw = fh.read().decode("utf-8", errors="replace")
-    except OSError:
+    except (OSError, RuntimeError):
         return ""
     text = redact(raw, extra_secrets=list(secrets) if secrets else None)
     return text[-chars:]
@@ -1386,6 +1408,7 @@ def run_route(
         idle_state=idle_state,
         activity_state=activity_state,
     )
+    hermes_log_errors: list[str] = []
     try:
         proc = None
         events: list[dict[str, Any]] = []
@@ -1514,8 +1537,7 @@ def run_route(
         )
         # Путь таймаута не доходит до redact_hermes_home_logs после цикла
         # попыток, а логи Hermes успели появиться (контейнер жил до kill):
-        # редактируем их здесь, иначе секреты уедут в артефакт.
-        hermes_log_errors = redact_hermes_home_logs(out_dir, list(secrets))
+        # их редактирует finally, общий для всех веток выхода.
         return {
             **route_activity_snapshot(),
             "route": route["name"],
@@ -1527,9 +1549,8 @@ def run_route(
         }
     except OSError as exc:
         # Docker не стартовал, но hermes_home_logs_dir уже мог создать каталог:
-        # на всякий случай прогоняем redact и здесь (no-op без логов), чтобы
-        # ни одна ветка выхода не пропускала редактирование.
-        hermes_log_errors = redact_hermes_home_logs(out_dir, list(secrets))
+        # finally прогонит redact и здесь (no-op без логов), чтобы ни одна
+        # ветка выхода не пропускала редактирование.
         return {
             **route_activity_snapshot(),
             "route": route["name"],
@@ -1541,6 +1562,13 @@ def run_route(
     finally:
         heartbeat_stop.set()
         env_file.unlink(missing_ok=True)
+        # Последний рубеж для ЛЮБОЙ ветки выхода, включая неожиданное
+        # исключение: artifact upload в agent.yml идёт if: always(), и сырые
+        # логи Hermes с секретами не должны уехать в артефакт. Список
+        # мутируется на месте, поэтому возвращаемый attempt тоже его увидит.
+        for message in redact_hermes_home_logs(out_dir, list(secrets)):
+            if message not in hermes_log_errors:
+                hermes_log_errors.append(message)
 
 
 def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int = 30000) -> str:
