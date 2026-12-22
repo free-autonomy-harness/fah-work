@@ -751,16 +751,11 @@ class ChainTest(unittest.TestCase):
             logs.mkdir(parents=True)
             bad = logs / "gateway-stdio.log"
             bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
-            original_read_text = Path.read_text
-
-            def flaky_read(self, *args, **kwargs):
-                if Path(self) == bad:
-                    raise OSError(13, "permission denied")
-                return original_read_text(self, *args, **kwargs)
 
             stdout = io.StringIO()
-            with mock.patch.object(Path, "read_text", flaky_read), \
-                    contextlib.redirect_stdout(stdout):
+            with mock.patch.object(
+                run_chain, "_read_text_fd", side_effect=OSError(13, "permission denied")
+            ), contextlib.redirect_stdout(stdout):
                 errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
 
             # Неотредактированный файл НЕ остался в артефактном каталоге.
@@ -784,14 +779,10 @@ class ChainTest(unittest.TestCase):
             logs.mkdir(parents=True)
             bad = logs / "gateway-stdio.log"
             bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
-            original_write_text = Path.write_text
 
-            def flaky_write(self, *args, **kwargs):
-                if Path(self) == bad:
-                    raise OSError(28, "no space left on device")
-                return original_write_text(self, *args, **kwargs)
-
-            with mock.patch.object(Path, "write_text", flaky_write):
+            with mock.patch.object(
+                run_chain, "_write_text_fd", side_effect=OSError(28, "no space left on device")
+            ):
                 errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
 
             self.assertFalse(bad.exists())
@@ -916,16 +907,11 @@ class ChainTest(unittest.TestCase):
             logs.mkdir(parents=True)
             bad = logs / "evil\n[agent] injected line.log"
             bad.write_text("x\n", encoding="utf-8")
-            original_read_text = Path.read_text
-
-            def flaky_read(self, *args, **kwargs):
-                if Path(self) == bad:
-                    raise OSError(13, "permission denied")
-                return original_read_text(self, *args, **kwargs)
 
             stdout = io.StringIO()
-            with mock.patch.object(Path, "read_text", flaky_read), \
-                    contextlib.redirect_stdout(stdout):
+            with mock.patch.object(
+                run_chain, "_read_text_fd", side_effect=OSError(13, "permission denied")
+            ), contextlib.redirect_stdout(stdout):
                 errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
 
             self.assertEqual(len(errors), 1)
@@ -947,16 +933,11 @@ class ChainTest(unittest.TestCase):
             secret = "FZ-SECRET-9f3a-0123456789"
             bad = logs / f"{secret}.log"
             bad.write_text("x\n", encoding="utf-8")
-            original_read_text = Path.read_text
-
-            def flaky_read(self, *args, **kwargs):
-                if Path(self) == bad:
-                    raise OSError(13, "permission denied")
-                return original_read_text(self, *args, **kwargs)
 
             stdout = io.StringIO()
-            with mock.patch.object(Path, "read_text", flaky_read), \
-                    contextlib.redirect_stdout(stdout):
+            with mock.patch.object(
+                run_chain, "_read_text_fd", side_effect=OSError(13, "permission denied")
+            ), contextlib.redirect_stdout(stdout):
                 errors = run_chain.redact_hermes_home_logs(out_dir, [secret])
 
             marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
@@ -1032,15 +1013,10 @@ class ChainTest(unittest.TestCase):
             logs.mkdir(parents=True)
             bad = logs / "gateway-stdio.log"
             bad.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
-            original_read_text = Path.read_text
 
-            def flaky_read(self, *args, **kwargs):
-                if Path(self) == bad:
-                    raise OSError(13, "permission denied")
-                return original_read_text(self, *args, **kwargs)
-
-            with mock.patch.object(Path, "read_text", flaky_read), \
-                    mock.patch.object(run_chain, "_unlink_quiet", return_value=False):
+            with mock.patch.object(
+                run_chain, "_read_text_fd", side_effect=OSError(13, "permission denied")
+            ), mock.patch.object(run_chain, "_unlink_at", return_value=False):
                 errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
 
             self.assertEqual(len(errors), 1)
@@ -1048,38 +1024,109 @@ class ChainTest(unittest.TestCase):
             self.assertNotIn("raw log removed from", errors[0])
             self.assertNotIn("supersecret1", errors[0])
 
-    def test_hermes_home_logs_resolve_outside_entry_is_removed(self) -> None:
-        """F7: запись, резолвящаяся за пределы hermes-logs, убирается из артефакта."""
+    def test_hermes_home_logs_subdir_swap_cannot_delete_outside(self) -> None:
+        """F7 (TOCTOU): подмена подкаталога симлинком не уводит удаление наружу.
+
+        Между листингом и открытием подкаталога его подменяют симлинком на
+        внешний каталог. Обход по путям в такой гонке удалял файлы ВНЕШНЕЙ
+        цели (примитив удаления произвольных файлов). Обход через fd с
+        O_NOFOLLOW не входит в ссылку, а удаление через dir_fd не может
+        выйти за открытый каталог.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_dir = root / "out"
             logs = out_dir / "hermes-logs"
-            logs.mkdir(parents=True)
-            target = logs / "swapped.log"
-            target.write_text(
+            sub = logs / "sub"
+            sub.mkdir(parents=True)
+            (sub / "inner.log").write_text(
                 "Authorization: Bearer supersecret1\n", encoding="utf-8"
             )
-            outside = root / "outside.txt"
-            outside.write_text("host content\n", encoding="utf-8")
-            original_resolve = Path.resolve
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "victim.log"
+            victim.write_text("host content\n", encoding="utf-8")
+            own_log = logs / "z-own.log"
+            own_log.write_text("plain supersecret1 tail\n", encoding="utf-8")
+            moved = root / "sub-moved"
+            original_open_dir_at = run_chain._open_dir_at
+            swapped = False
 
-            def flaky_resolve(self, *args, **kwargs):
-                if Path(self) == target:
-                    return outside
-                return original_resolve(self, *args, **kwargs)
+            def racing_open_dir_at(parent_fd, name):
+                nonlocal swapped
+                if name == "sub" and not swapped:
+                    swapped = True
+                    sub.rename(moved)
+                    sub.symlink_to(outside, target_is_directory=True)
+                return original_open_dir_at(parent_fd, name)
 
-            with mock.patch.object(Path, "resolve", flaky_resolve):
+            with mock.patch.object(run_chain, "_open_dir_at", racing_open_dir_at):
                 errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
 
-            self.assertEqual(len(errors), 1)
-            self.assertIn("resolves outside hermes-logs", errors[0])
-            # Запись удалена из артефакта, цель за корнем не тронута.
-            self.assertFalse(target.exists())
-            self.assertEqual(outside.read_text(encoding="utf-8"), "host content\n")
+            self.assertTrue(swapped)
+            # Файлы внешней цели не удалены и не перезаписаны.
+            self.assertEqual(victim.read_text(encoding="utf-8"), "host content\n")
+            # Инцидент зарепорчен, а не проглочен.
+            self.assertTrue(
+                any("symlink component" in error for error in errors), errors
+            )
+            # Ссылка убрана из артефакта, свой лог отредактирован.
+            self.assertFalse(sub.is_symlink())
+            self.assertNotIn("supersecret1", own_log.read_text(encoding="utf-8"))
             marker = (out_dir / "hermes-logs-redaction-errors.txt").read_text(
                 encoding="utf-8"
             )
+            self.assertIn("symlink component", marker)
             self.assertNotIn("supersecret1", marker)
+
+    def test_hermes_home_logs_swap_after_open_unlinks_via_dir_fd(self) -> None:
+        """F7 (TOCTOU): после открытия каталога удаление идёт через его fd.
+
+        Каталог подменяют симлинком уже после того, как он открыт: удаление
+        записи через dir_fd обязано попасть в исходный каталог, а не в цель
+        ссылки.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            logs = out_dir / "hermes-logs"
+            sub = logs / "sub"
+            sub.mkdir(parents=True)
+            inner = sub / "inner.log"
+            inner.write_text(
+                "Authorization: Bearer supersecret1\n", encoding="utf-8"
+            )
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "victim.log"
+            victim.write_text("host content\n", encoding="utf-8")
+            moved = root / "sub-moved"
+            original_read_text_fd = run_chain._read_text_fd
+            swapped = False
+
+            def racing_read_text_fd(fd):
+                nonlocal swapped
+                if not swapped:
+                    swapped = True
+                    sub.rename(moved)
+                    sub.symlink_to(outside, target_is_directory=True)
+                return original_read_text_fd(fd)
+
+            with mock.patch.object(
+                run_chain, "_read_text_fd", racing_read_text_fd
+            ), mock.patch.object(
+                run_chain,
+                "_write_text_fd",
+                side_effect=OSError(28, "no space left on device"),
+            ):
+                errors = run_chain.redact_hermes_home_logs(out_dir, ["supersecret1"])
+
+            self.assertTrue(swapped)
+            # Внешняя цель не тронута, сырой лог удалён из СВОЕГО каталога.
+            self.assertEqual(victim.read_text(encoding="utf-8"), "host content\n")
+            self.assertFalse((moved / "inner.log").exists())
+            self.assertEqual(len(errors), 1)
+            self.assertIn("raw log removed from hermes-logs", errors[0])
 
     def test_hermes_home_logs_redacts_env_without_extra_secrets(self) -> None:
         """Пустой secrets: redact всё равно вызывается и сканирует env."""
@@ -1132,17 +1179,14 @@ class ChainTest(unittest.TestCase):
                     args=cmd, returncode=1, stdout=stdout, stderr="boom",
                 )
 
-            original_read_text = Path.read_text
-
-            def flaky_read(self, *args, **kwargs):
-                if Path(self) == raw_log:
-                    raise OSError(13, "permission denied")
-                return original_read_text(self, *args, **kwargs)
-
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
                     mock.patch.object(run_chain, "reset_workspace"), \
                     mock.patch.object(run_chain, "run_streaming", side_effect=fake_run), \
-                    mock.patch.object(Path, "read_text", flaky_read):
+                    mock.patch.object(
+                        run_chain,
+                        "_read_text_fd",
+                        side_effect=OSError(13, "permission denied"),
+                    ):
                 attempt = run_chain.run_route(
                     route, prompt="p", base=root / "base", workspace=root / "ws",
                     out_dir=out, timeout=10, image="img",
