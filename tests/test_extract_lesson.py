@@ -265,6 +265,289 @@ class SchemaValidationTest(unittest.TestCase):
         self.assertIsNone(lesson)
         self.assertIn("target", error or "")
 
+        # F2: подстрочное совпадение не считается ссылкой на прогон:
+        # run-1<RUN_ID> содержит RUN_ID, но относится к другому прогону.
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(source_run=f"run-1{RUN_ID}"),
+            run_id=RUN_ID,
+            issue=ISSUE,
+            target=TARGET,
+        )
+        self.assertIsNone(lesson)
+        self.assertIn("source_run", error or "")
+
+        # Нормализация run-<id> ≡ <id>: голый id принимается.
+        lesson, error = extractor.validate_lesson(
+            valid_lesson(source_run=RUN_ID),
+            run_id=RUN_ID,
+            issue=ISSUE,
+            target=TARGET,
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(lesson)
+
+
+class ProvenanceStampTest(unittest.TestCase):
+    """T123: провенанс урока проставляется из FACTS (fah-work#67, fah-shell#45)."""
+
+    def _extract(self, root: Path, artifact: Path, lesson: dict | None = None, **kwargs):
+        stub = NIMStub(
+            json.dumps({"lessons": [lesson if lesson is not None else valid_lesson()]})
+        )
+        original = extractor.post_json
+        extractor.post_json = stub
+        try:
+            return extractor.extract_lesson(
+                artifact_dir=artifact,
+                out_path=root / "draft.json",
+                quarantine_dir=root / "quarantine",
+                api_key="test-key",
+                **kwargs,
+            )
+        finally:
+            extractor.post_json = original
+
+    def test_provenance_from_facts_has_run_and_issue(self) -> None:
+        self.assertEqual(
+            extractor.provenance_from_facts({"run_id": RUN_ID, "issue": ISSUE}),
+            {"run": f"run-{RUN_ID}", "issue": ISSUE},
+        )
+
+    def test_run_reference_is_normalized(self) -> None:
+        prefixed = extractor.provenance_from_facts(
+            {"run_id": f"run-{RUN_ID}", "issue": ISSUE}
+        )
+        plain = extractor.provenance_from_facts({"run_id": RUN_ID, "issue": ISSUE})
+        self.assertEqual(prefixed, plain)
+        self.assertEqual(plain["run"], f"run-{RUN_ID}")
+        self.assertEqual(
+            extractor._run_ref(f"run-{RUN_ID}"), extractor._run_ref(RUN_ID)
+        )
+
+    def test_no_facts_data_means_no_provenance(self) -> None:
+        for facts in ({}, {"run_id": None, "issue": ISSUE}, {"run_id": "  "}):
+            with self.subTest(facts=facts):
+                self.assertIsNone(extractor.provenance_from_facts(facts))
+
+    def test_issue_omitted_when_not_in_facts(self) -> None:
+        self.assertEqual(
+            extractor.provenance_from_facts({"run_id": RUN_ID}),
+            {"run": f"run-{RUN_ID}"},
+        )
+        for issue in (True, "13", 0, -1):
+            with self.subTest(issue=issue):
+                self.assertNotIn(
+                    "issue",
+                    extractor.provenance_from_facts(
+                        {"run_id": RUN_ID, "issue": issue}
+                    ),
+                )
+
+    def test_draft_lesson_gets_provenance_from_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(root, artifact, run_id=RUN_ID)
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        lesson = data["lessons"][0]
+        self.assertEqual(lesson["source_run"], f"run-{RUN_ID}")
+        self.assertEqual(
+            lesson["provenance"], {"run": f"run-{RUN_ID}", "issue": ISSUE}
+        )
+
+    def test_model_provenance_is_not_stamped(self) -> None:
+        """F1: схема #67 пропускает provenance модели, но в черновик идёт
+        только провенанс из FACTS: выдуманный pr не подменяет issue."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(
+                root,
+                artifact,
+                lesson=valid_lesson(provenance={"run": f"run-{RUN_ID}", "pr": 999}),
+                run_id=RUN_ID,
+                structured_memory_dir=_provenance_memory_dir(root / "schema"),
+            )
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["lessons"][0]["provenance"],
+            {"run": f"run-{RUN_ID}", "issue": ISSUE},
+        )
+
+    def test_model_provenance_is_dropped_without_run_facts(self) -> None:
+        """F1: без run-данных в FACTS провенанс модели не сохраняется.
+
+        Stub согласован со схемой #67 (run совпадает с source_run), поэтому
+        урок проходит валидацию и проверяется именно отбрасывание провенанса.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(
+                root,
+                artifact,
+                lesson=valid_lesson(provenance={"run": f"run-{RUN_ID}"}),
+                structured_memory_dir=_provenance_memory_dir(root / "schema"),
+            )
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertNotIn("provenance", data["lessons"][0])
+
+    def test_final_draft_is_valid_under_provenance_schema(self) -> None:
+        """F2: стамп из FACTS даёт черновик, валидный под схемой #67, даже
+        если модель не вернула опциональный source_issue."""
+        without_issue = valid_lesson()
+        without_issue.pop("source_issue")
+        cases = {
+            "model with source_issue": valid_lesson(),
+            "model without source_issue": without_issue,
+        }
+        for name, lesson in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                self._extract(root, artifact, lesson=lesson, run_id=RUN_ID)
+                data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+                draft = data["lessons"][0]
+                self.assertEqual(draft["source_issue"], ISSUE)
+                self.assertEqual(
+                    draft["provenance"], {"run": f"run-{RUN_ID}", "issue": ISSUE}
+                )
+                validated, error = extractor.validate_lesson(
+                    draft, run_id=RUN_ID, issue=ISSUE, target=TARGET
+                )
+                self.assertIsNone(error)
+                self.assertIsNotNone(validated)
+
+    def test_stamped_provenance_is_validated(self) -> None:
+        """F2: провенанс из FACTS тоже проверяется схемой после стампа."""
+        original = extractor.provenance_from_facts
+
+        def broken(facts):
+            provenance = original(facts)
+            if provenance is not None:
+                provenance["issue"] = ISSUE + 1
+            return provenance
+
+        extractor.provenance_from_facts = broken
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                with self.assertRaises(extractor.ExtractError):
+                    self._extract(root, artifact, run_id=RUN_ID)
+                payloads = [
+                    json.loads(path.read_text(encoding="utf-8"))
+                    for path in (root / "quarantine").glob("*.json")
+                ]
+        finally:
+            extractor.provenance_from_facts = original
+        self.assertEqual(len(payloads), 1)
+        self.assertIn("provenance.issue must match source_issue", payloads[0]["error"])
+
+    def test_legacy_schema_draft_is_valid_without_provenance(self) -> None:
+        """Старая схема: provenance модели снимается и не стампится обратно.
+
+        Поле, которого схема валидации не знает, не должно попадать в
+        черновик в обход ревалидации: итог обязан проходить ту же схему.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            legacy_dir = _legacy_memory_dir(root / "legacy")
+            memory = extractor.load_structured_memory(legacy_dir)
+            self.assertNotIn("provenance", memory.ALLOWED)
+            self._extract(
+                root,
+                artifact,
+                lesson=valid_lesson(provenance={"run": f"run-{RUN_ID}"}),
+                run_id=RUN_ID,
+                structured_memory_dir=legacy_dir,
+            )
+            draft = json.loads(
+                (root / "draft.json").read_text(encoding="utf-8")
+            )["lessons"][0]
+        self.assertNotIn("provenance", draft)
+        validated, error = extractor.validate_lesson(
+            draft, run_id=RUN_ID, issue=ISSUE, target=TARGET, memory=memory
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(validated)
+
+    def test_legacy_schema_never_stamps_unvalidated_provenance(self) -> None:
+        """Старая схема: даже испорченный FACTS-провенанс не стампится молча.
+
+        Стамп без ревалидации протащил бы в черновик поле, которое схема
+        отвергла бы; при старой схеме провенанс не проставляется вовсе.
+        """
+        original = extractor.provenance_from_facts
+
+        def broken(facts):
+            provenance = original(facts)
+            if provenance is not None:
+                provenance["issue"] = ISSUE + 1
+            return provenance
+
+        extractor.provenance_from_facts = broken
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                legacy_dir = _legacy_memory_dir(root / "legacy")
+                memory = extractor.load_structured_memory(legacy_dir)
+                self._extract(
+                    root, artifact, run_id=RUN_ID, structured_memory_dir=legacy_dir
+                )
+                draft = json.loads(
+                    (root / "draft.json").read_text(encoding="utf-8")
+                )["lessons"][0]
+        finally:
+            extractor.provenance_from_facts = original
+        self.assertNotIn("provenance", draft)
+        validated, error = extractor.validate_lesson(
+            draft, run_id=RUN_ID, issue=ISSUE, target=TARGET, memory=memory
+        )
+        self.assertIsNone(error)
+        self.assertIsNotNone(validated)
+
+    def test_draft_without_run_facts_has_no_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(root, artifact)  # без run_id: run-данных в FACTS нет
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertNotIn("provenance", data["lessons"][0])
+
+    def test_provenance_numeric_strings_are_coerced(self) -> None:
+        coerced = extractor._coerce_ints(
+            valid_lesson(provenance={"run": f"run-{RUN_ID}", "issue": str(ISSUE)})
+        )
+        self.assertEqual(coerced["provenance"]["issue"], ISSUE)
+
+    def test_validator_rejects_bad_provenance(self) -> None:
+        """Не вакуумный: work-копия схемы знает provenance (fah-work#67)."""
+        self.assertIn("provenance", extractor.structured_memory.ALLOWED)
+        cases = {
+            "unknown key": {"run": f"run-{RUN_ID}", "unknown": 1},
+            "missing run": {"issue": ISSUE},
+            "empty run": {"run": ""},
+            "non-int issue": {"run": f"run-{RUN_ID}", "issue": "тринадцать"},
+            "zero issue": {"run": f"run-{RUN_ID}", "issue": 0},
+            "bool pr": {"run": f"run-{RUN_ID}", "pr": True},
+            "run mismatch": {"run": "run-999"},
+            "issue mismatch": {"run": f"run-{RUN_ID}", "issue": ISSUE + 1},
+            "not an object": "run-1",
+        }
+        for name, provenance in cases.items():
+            with self.subTest(case=name):
+                lesson, error = extractor.validate_lesson(
+                    valid_lesson(provenance=provenance),
+                    run_id=RUN_ID,
+                    issue=ISSUE,
+                    target=TARGET,
+                )
+                self.assertIsNone(lesson)
+                self.assertTrue(error)
+
 
 class SecretsAndUrlsTest(unittest.TestCase):
     def test_url_in_lesson_text_is_rejected(self) -> None:
@@ -521,6 +804,34 @@ def validate_lesson(data, strict=True):
     return scripts
 
 
+def _provenance_memory_dir(root: Path) -> Path:
+    """Копия structured_memory с provenance в ALLOWED (схема fah-work#67)."""
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    source = (SCRIPTS / "structured_memory.py").read_text(encoding="utf-8")
+    patched = source.replace(
+        "ALLOWED = REQUIRED | {", 'ALLOWED = REQUIRED | {"provenance",', 1
+    )
+    if patched == source:
+        raise AssertionError("ALLOWED не найден в structured_memory для патча")
+    (scripts / "structured_memory.py").write_text(patched, encoding="utf-8")
+    return scripts
+
+
+def _legacy_memory_dir(root: Path) -> Path:
+    """Копия structured_memory без provenance в ALLOWED (схема до fah-work#67)."""
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    source = (SCRIPTS / "structured_memory.py").read_text(encoding="utf-8")
+    (scripts / "structured_memory.py").write_text(
+        source
+        + "\n\n# legacy-схема: provenance появился только в fah-work#67\n"
+        + 'ALLOWED = ALLOWED - {"provenance"}\n',
+        encoding="utf-8",
+    )
+    return scripts
+
+
 class ExternalStructuredMemoryTest(unittest.TestCase):
     """Repoint на fah-shell: схема валидации может браться из явного каталога."""
 
@@ -574,7 +885,9 @@ class ExternalStructuredMemoryTest(unittest.TestCase):
             calls = (root / "fah-shell" / "external-calls.log").read_text(
                 encoding="utf-8"
             )
-            self.assertEqual(calls, "1\n")
+            # Две валидации: базовый урок и финальный черновик после стампа
+            # провенанса из FACTS (F2).
+            self.assertEqual(calls, "1\n1\n")
 
 
 if __name__ == "__main__":
