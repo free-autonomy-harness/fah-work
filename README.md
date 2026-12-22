@@ -47,14 +47,22 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   на `fah-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
   переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
-- **Provider-smoke (`work / provider-smoke`, #232)** — 15 секретов
+- **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
+  mistral для FreeLLMAPI-роутера); прямой маршрут `mistral-large-4` ходит
+  напрямую на `api.mistral.ai`.
+- **`FREELLMAPI_KEY`** — ключ агрегатора FreeLLMAPI (роутер
+  `scripts/model_chain.freellmapi.json`, model `auto`). В харнесе два
+  агрегатора — NVIDIA и FreeLLMAPI; сторонние upstream'ы подключаются только
+  внутри FreeLLMAPI, отдельным провайдером харнеса не бывают (факт владельца
+  2026-12-22).
+- **Provider-smoke (`work / provider-smoke`, #232)** — 14 секретов
   `*_API_KEY_1`, по одному на провайдера: `ANYAPI_API_KEY_1`,
-  `CHEAPLLM_API_KEY_1`, `KIWI_API_KEY_1`, `TOKENREPLY_API_KEY_1`,
+  `KIWI_API_KEY_1`, `TOKENREPLY_API_KEY_1`,
   `TAVILY_API_KEY_1`, `EXA_API_KEY_1`, `COHERE_API_KEY_1`, `GROQ_API_KEY_1`,
   `MISTRAL_API_KEY_1`, `ZAI_API_KEY_1`, `FIRECRAWL_API_KEY_1`,
   `OPENCODE_API_KEY_1`, `AGNES_API_KEY_1`, `ROUTEWAY_API_KEY_1`,
   `BAZAARLINK_API_KEY_1`. Провайдеры (allowlist в
-  `scripts/provider_smoke.py`): anyapi, cheapllm, kiwi, tokenreply, tavily,
+  `scripts/provider_smoke.py`): anyapi, kiwi, tokenreply, tavily,
   exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway,
   bazaarlink. Smoke только проверяет auth (GET models/usage или POST `{}`),
   без chat/generation; отсутствующий секрет — fail-closed (job падает).
@@ -62,6 +70,41 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   секреты, доступ ко всем репо). Права выдаются только в UI GitHub.
 - Доступ к целевому репо для бота настраивается владельцем (UI GitHub);
   артефакт патча доставляется через `repository_dispatch` от `fah-core`.
+
+## Цепочка моделей агента (2026-12-21)
+
+Порядок в `scripts/model_chain.json` (закреплён тестом `tests/test_model_stack.py`):
+
+1. `minimax-m3.1-flash-nvidia` (NVIDIA_API_KEY).
+2. `inkling-2-small-nvidia` (NVIDIA_API_KEY).
+3. `mistral-large-4` — прямой `https://api.mistral.ai/v1`, ключ
+   `MISTRAL_API_KEY_1` (тот же, что слот mistral в FreeLLMAPI; NVIDIA-вариант
+   mistral-large-4 отдал 410 Gone и удалён).
+4. `glm-5.3-flash-nvidia` — **только последний резерв** («пока не используем»,
+   решение владельца); вызывается, только если 1–3 упали. Запрет glm касался
+   только OpenCode-субагентов: в харнес-цепочке fah-work он допустим (решение
+   владельца 2026-12-22), в том числе на вершине лестницы сложности.
+
+- **Выдуманные прямые маршруты сторонних агрегаторов удалены** (факт владельца
+  2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; внешние
+  upstream'ы подключаются только внутри FreeLLMAPI, отдельного провайдера и
+  endpoint'а у харнеса для них нет. deepseek через FreeLLMAPI — отдельное
+  решение: роутер работает с model `auto`, поэтому конкретную модель за ним
+  не идентифицировать, и deepseek-маршрут не заведён в основной цепочке; при
+  `llm: freellmapi` используется `scripts/model_chain.freellmapi.json`
+  (provider `freellmapi`, model `auto`, ключ `FREELLMAPI_KEY`).
+- Прямой провайдер mistral ходит на свой endpoint
+  (`DIRECT_PROVIDER_ENDPOINTS` в `scripts/run_chain.py`), не через
+  `HERMES_BASE_URL`; нет ключа → preflight пропускает маршрут, цепочка не
+  падает и чужой ключ не подставляется (key_env зафиксирован в валидаторе).
+- `kimi-k3.1-pro` и `nvidia/nemotron-3.5-super-vl-120b-a12b` убраны из
+  цепочки и из allowlist (решение владельца); лестница сложности
+  `scripts/complexity.py` пересобрана: inkling=1 → minimax=3 → glm=6.
+- Kilo `kilo/nvidia/nemotron-3.5-super-vl:free` — **осознанно отключён**:
+  в контуре нет endpoint'а kilo (нет провайдера в `provider_smoke.py`,
+  workflow и секретах). Когда endpoint будет заведён, kilo подключается
+  ПОСЛЕДНИМ аварийным резервом (после glm), секрет — `KILO_API_KEY`.
+  Endpoint не выдумываем: до явного подключения цепочка его не содержит.
 
 ## Что здесь лежит (кратко)
 
@@ -74,7 +117,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 | `scripts/fetch_issue.py` | промпт из issue + state + команды verify |
 | `scripts/notify.py` | dispatch `core/publish`, structured-диагностика |
 | `scripts/smoke_model.py` | smoke одного маршрута (`--preflight`, `--deep`) |
-| `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 15 провайдеров: anyapi, cheapllm, kiwi, tokenreply, tavily, exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway, bazaarlink; секреты `*_API_KEY_1`): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
+| `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 14 провайдеров: anyapi, kiwi, tokenreply, tavily, exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway, bazaarlink; секреты `*_API_KEY_1`): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
 | `scripts/egress-allowlist.sh` | iptables-белый список исходящих соединений контейнера |
 | `scripts/subagent_*.py` | субагенты: explore/review, atomic queue, route deadline; router endpoint через `HERMES_BASE_URL` (роль coding — только NVIDIA, fail-closed) |
 | `scripts/structured_memory.py`, `memory/playbook.md` | память агента (shadow / playbook / retrieved) |

@@ -20,11 +20,19 @@ from issue_summary import SUMMARY_END, SUMMARY_START  # noqa: E402
 class FetchIssueTest(unittest.TestCase):
     def test_known_models_uses_exact_chain_ids(self) -> None:
         text = fetch_issue.known_models()
-        self.assertIn("moonshotai/kimi-k3.1-pro", text)
+        # Все модели из scripts/model_chain.json обязаны быть в списке
+        # (единственный источник — сам chain).
+        chain = json.loads(
+            (Path(fetch_issue.__file__).with_name("model_chain.json")).read_text(encoding="utf-8")
+        )
+        for route in chain:
+            self.assertIn(route["model"], text, route["name"])
         self.assertIn("thinkingmachines/inkling-2-small", text)
         self.assertIn("z-ai/glm-5.3-flash", text)
         self.assertIn("minimaxai/minimax-m3.1-flash", text)
-        self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
+        self.assertIn("mistral-large-4", text)
+        self.assertNotIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
+        self.assertNotIn("moonshotai/kimi-k3.1-pro", text)
         self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b", text)
 
     def test_verify_checks_renders_commands(self) -> None:

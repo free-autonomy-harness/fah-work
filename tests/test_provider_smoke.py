@@ -1,7 +1,7 @@
 """Регрессии provider-smoke (issue #232): auth-only пробы, allowlist, fail-closed.
 
 Контракт:
-- allowlist зашит в scripts/provider_smoke.py: 15 провайдеров, точные
+- allowlist зашит в scripts/provider_smoke.py: 14 провайдеров, точные
   URL/метод/авторизация из issue; из input выбирается только имя;
 - отсутствующий секрет — fail-closed (missing_secret), БЕЗ сетевого вызова;
 - raw body не читается (кроме безопасных GET models) и не попадает в
@@ -44,7 +44,6 @@ WF = ROOT / ".github" / "workflows" / "provider-smoke.yml"
 
 EXPECTED = {
     "anyapi": ("ANYAPI_API_KEY_1", "GET", "https://api.anyapi.ai/v1/models", "bearer", "models"),
-    "cheapllm": ("CHEAPLLM_API_KEY_1", "GET", "https://cheapllm.shop/v1/models", "bearer", "models"),
     "kiwi": ("KIWI_API_KEY_1", "POST", "https://api.llm.kiwi/v1/chat/completions", "bearer", "empty_body"),
     "tokenreply": ("TOKENREPLY_API_KEY_1", "GET", "https://api.tokenreply.com/v1/models", "bearer", "models"),
     "tavily": ("TAVILY_API_KEY_1", "GET", "https://api.tavily.com/usage", "bearer", "usage"),
@@ -62,7 +61,6 @@ EXPECTED = {
 
 SECRET_NAMES = [
     "ANYAPI_API_KEY_1",
-    "CHEAPLLM_API_KEY_1",
     "KIWI_API_KEY_1",
     "TOKENREPLY_API_KEY_1",
     "TAVILY_API_KEY_1",
@@ -567,7 +565,7 @@ class PlanScriptTest(unittest.TestCase):
         finally:
             os.unlink(out_path)
 
-    def test_empty_input_selects_all_fifteen(self) -> None:
+    def test_empty_input_selects_all_fourteen(self) -> None:
         code, outputs, err = self._run("")
         self.assertEqual(code, 0, err)
         matrix = json.loads(outputs["matrix"])
@@ -576,7 +574,7 @@ class PlanScriptTest(unittest.TestCase):
         for item in matrix:
             with self.subTest(provider=item["provider"]):
                 self.assertEqual(item["secret"], provider_smoke.PROVIDERS[item["provider"]].secret_env)
-        self.assertEqual(len(matrix), 15)
+        self.assertEqual(len(matrix), 14)
         self.assertEqual(outputs["list"].split(","), list(EXPECTED))
 
     def test_subset_is_accepted(self) -> None:

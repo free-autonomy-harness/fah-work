@@ -35,38 +35,55 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        # Срочная замена 2026-12-21: SubQ/Savant убран, первым идёт glm на
-        # NVIDIA_API_KEY. Mistral Large 4 снят (410 Gone) → NVIDIA-маршрутов 5.
-        self.assertEqual(len(chain), 5)
-        self.assertEqual(chain[0]["name"], "glm-5.3-flash-nvidia")
-        self.assertEqual(chain[0]["provider"], "nvidia")
-        self.assertEqual(chain[0]["key_env"], "NVIDIA_API_KEY")
-        nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
-        self.assertEqual(len(nvidia_routes), 5)
-        self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY"})
+        # Целевой стек владельца (2026-12-21): minimax → inkling → mistral →
+        # glm (glm — последний, «пока не используем», резерв). Сторонние
+        # upstream'ы идут только через FreeLLMAPI отдельным решением (model
+        # auto). Kilo (nemotron-3.5-super-vl:free) не подключён: нет endpoint'а.
+        self.assertEqual(len(chain), 4)
         self.assertEqual(
-            [r["model"] for r in chain],
+            [r["name"] for r in chain],
             [
-                run_chain.NVIDIA_GLM53_FLASH,
-                run_chain.NVIDIA_KIMI_K31_PRO,
-                run_chain.NVIDIA_MINIMAX_M31_FLASH,
-                run_chain.NVIDIA_INKLING_2_SMALL,
-                run_chain.NVIDIA_SUPER_VL,
+                "minimax-m3.1-flash-nvidia",
+                "inkling-2-small-nvidia",
+                "mistral-large-4",
+                "glm-5.3-flash-nvidia",
             ],
         )
         self.assertEqual(
+            [r["provider"] for r in chain],
+            ["nvidia", "nvidia", "mistral", "nvidia"],
+        )
+        self.assertEqual(
+            [r["key_env"] for r in chain],
+            ["NVIDIA_API_KEY", "NVIDIA_API_KEY", "MISTRAL_API_KEY_1", "NVIDIA_API_KEY"],
+        )
+        nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
+        self.assertEqual(len(nvidia_routes), 3)
+        self.assertEqual(
+            [r["model"] for r in chain],
+            [
+                run_chain.NVIDIA_MINIMAX_M31_FLASH,
+                run_chain.NVIDIA_INKLING_2_SMALL,
+                "mistral-large-4",
+                run_chain.NVIDIA_GLM53_FLASH,
+            ],
+        )
+        # glm — последний (резерв), не первый.
+        self.assertEqual(chain[-1]["name"], "glm-5.3-flash-nvidia")
+        self.assertNotEqual(chain[0]["name"], "glm-5.3-flash-nvidia")
+        self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            [3300] * 5,
+            [3300, 3300, 2400, 3300],
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
         """Сумма бюджетов маршрутов должна влезать в лимит job'а.
 
         Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
-        выполняется, и вся работа пропадает без артефакта. 6 маршрутов
-        (SubQ 10 мин + 5 NVIDIA по 55 мин = 285 мин) влезают в 360-мин job и
-        в бюджет цепочки (лимит минус 20 мин запаса):
-        последний fallback не теряется даже в худшем случае.
+        выполняется, и вся работа пропадает без артефакта. 4 маршрута
+        (minimax 55 мин + inkling 55 + mistral 40 + glm 55 = 205 мин)
+        влезают в 360-мин job и в бюджет цепочки (лимит минус 20 мин
+        запаса): последний fallback не теряется даже в худшем случае.
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
@@ -439,16 +456,18 @@ class ChainTest(unittest.TestCase):
 
     def test_nvidia_allowed_models(self) -> None:
         allowed = run_chain.ALLOWED_NVIDIA_MODELS
-        self.assertIn(run_chain.NVIDIA_KIMI_K31_PRO, allowed)
         self.assertIn(run_chain.NVIDIA_GLM53_FLASH, allowed)
         self.assertIn(run_chain.NVIDIA_MINIMAX_M31_FLASH, allowed)
         self.assertIn(run_chain.NVIDIA_INKLING_2_SMALL, allowed)
-        self.assertIn(run_chain.NVIDIA_SUPER_VL, allowed)
+        # Целевой стек владельца (2026-12-21): kimi и NVIDIA nemotron убраны
+        # из allowlist по решению владельца.
+        self.assertNotIn("moonshotai/kimi-k3.1-pro", allowed)
+        self.assertNotIn("nvidia/nemotron-3.5-super-vl-120b-a12b", allowed)
         self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b", allowed)
-        # Mistral Large 4 снят провайдером (410 Gone): маршрут не должен
-        # вернуться в allowlist незаметно.
+        # Mistral Large 4 снят провайдером (410 Gone): NVIDIA-маршрут не
+        # должен вернуться в allowlist незаметно.
         self.assertNotIn("mistralai/mistral-large-4-1t-a52b", allowed)
-        self.assertEqual(len(allowed), 5)
+        self.assertEqual(len(allowed), 3)
 
     def test_nvidia_disallowed_model_rejected(self) -> None:
         chain = [
@@ -972,7 +991,7 @@ class ChainTest(unittest.TestCase):
                 smoke_model, "preflight_route", return_value={"exit": 0, "error": None}
             ):
                 rc = smoke_model.main([
-                    "--route", "kimi-k31-pro-nvidia", "--preflight",
+                    "--route", "minimax-m3.1-flash-nvidia", "--preflight",
                     "--json-out", str(result_path),
                 ])
             self.assertEqual(rc, 0)
@@ -1089,7 +1108,7 @@ class ChainTest(unittest.TestCase):
                 {
                     "name": "down",
                     "provider": "nvidia",
-                    "model": run_chain.NVIDIA_KIMI_K31_PRO,
+                    "model": run_chain.NVIDIA_MINIMAX_M31_FLASH,
                     "key_env": "NVIDIA_API_KEY",
                     "timeout_seconds": 7200,
                 },
@@ -1161,7 +1180,7 @@ class ChainTest(unittest.TestCase):
                 {
                     "name": "first",
                     "provider": "nvidia",
-                    "model": run_chain.NVIDIA_KIMI_K31_PRO,
+                    "model": run_chain.NVIDIA_MINIMAX_M31_FLASH,
                     "key_env": "NVIDIA_API_KEY",
                     "timeout_seconds": 7200,
                 },

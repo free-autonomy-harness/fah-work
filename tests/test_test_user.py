@@ -1025,8 +1025,20 @@ class ModelChainTest(unittest.TestCase):
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         known = {route["model"] for route in chain}
+        # Test-user — отдельный контур со vision-моделью: nemotron-vl и kimi
+        # сознательно остаются здесь и не обязаны входить в агентскую цепочку
+        # (владелец убрал их из неё 2026-12-21). ID по-прежнему сверяем с
+        # известными валидными id, чтобы поймать регрессию префикса `nvidia/`.
+        vision_only = {
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "moonshotai/kimi-k3.1-pro",
+        }
         for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):
-            self.assertIn(model.strip(), known, model)
+            model = model.strip()
+            self.assertTrue(
+                model in known or model in vision_only,
+                f"model {model} not in agent chain nor in test-user vision allowlist",
+            )
 
     def test_default_chain_skips_retired_models(self) -> None:
         """Снятая провайдером модель не должна оставаться в fallback-цепочке.

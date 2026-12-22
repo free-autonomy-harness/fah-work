@@ -44,9 +44,9 @@ def route(name: str, model: str) -> dict:
 # Порядок как у model_chain.json: первый маршрут — самый способный
 # (assembler по умолчанию), следующие два — кандидаты с разными моделями.
 ROUTES = [
-    route("asm", run_chain.NVIDIA_KIMI_K31_PRO),
-    route("cand-a", run_chain.NVIDIA_GLM53_FLASH),
-    route("cand-b", run_chain.NVIDIA_MINIMAX_M31_FLASH),
+    route("asm", run_chain.NVIDIA_GLM53_FLASH),
+    route("cand-a", run_chain.NVIDIA_MINIMAX_M31_FLASH),
+    route("cand-b", run_chain.NVIDIA_INKLING_2_SMALL),
 ]
 
 
@@ -771,7 +771,7 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(capabilities["assembler"]["level"], 6)
         self.assertEqual(
             {name: row["level"] for name, row in capabilities["candidates"].items()},
-            {"A": 5, "B": 4},
+            {"A": 3, "B": 1},
         )
 
     def test_assembler_weaker_than_candidates_fails_closed(self) -> None:
