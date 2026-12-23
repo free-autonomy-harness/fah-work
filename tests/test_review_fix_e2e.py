@@ -676,7 +676,7 @@ class ReviewFixWiringTest(unittest.TestCase):
         )
         self.assertEqual(
             set(job["secrets"]),
-            {"APP_ID", "APP_PRIVATE_KEY", "NVIDIA_API_KEY"},
+            {"APP_ID", "APP_PRIVATE_KEY", "NVIDIA_API_KEY", "SUBQ_API_KEY"},
         )
         self.assertEqual(
             job["permissions"], {"contents": "read", "actions": "read"}
