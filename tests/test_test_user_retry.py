@@ -391,23 +391,24 @@ class ReviewRetryTest(_ReviewChainTestBase):
 
 
 class ReviewCircuitBreakerTest(_ReviewChainTestBase):
-    """Fast-fail: 2 подряд идущих provider-сбоя (5xx/timeout) обрывают цепочку."""
+    """Fast-fail: breaker ведётся per model (2 сбоя одной модели открывают её)."""
 
     BREAKER_THRESHOLD = 2
 
     # 1
-    def test_two_consecutive_503_fail_fast_before_remaining_models(self) -> None:
-        transport, exc = self.run_chain_failing(
+    def test_two_consecutive_503_open_only_that_model_and_next_succeeds(self) -> None:
+        # Per-model: 2 подряд 503 у a открывают ТОЛЬКО a (её оставшиеся
+        # попытки не жжём), цепь идёт к b, успех b даёт вердикт без abort.
+        transport, (content, used, errors) = self.run_chain(
             [_http_error(503, '{"detail": "service down"}'), _http_error(503), "ok"],
             models=("a", "b", "c"),
         )
-        message = str(exc)
-        self.assertEqual([call["model"] for call in transport.calls], ["a", "a"])
-        self.assertIn("circuit breaker", message)
-        self.assertIn("HTTP 503", message)
-        self.assertIn("not tried (circuit breaker open): b, c", message)
-        self.assertNotIn("all review models failed", message)
-        # Один backoff между попытками; после срабатывания breaker sleep нет.
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("a:", errors[0])
+        self.assertIn("HTTP 503", errors[0])
+        # Один backoff между попытками a; после открытия breaker'а a sleep нет.
         self.assertEqual(self.clock.sleeps, [2.0])
 
     # 2
@@ -418,19 +419,25 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertEqual(self.clock.sleeps, [2.0])
 
     # 3
-    def test_timeout_pair_trips_breaker_and_saves_budget(self) -> None:
+    def test_all_models_open_aborts_after_list(self) -> None:
+        # Каждая модель получает 2 подряд timeout и открывается; когда
+        # открывать больше некого, цепь обрывается глобальным abort'ом.
         transport, exc = self.run_chain_failing(
-            [TimeoutError()] * 4,
+            [TimeoutError()] * 8,
             models=("a", "b", "c", "d"),
-            cost=lambda timeout: timeout,
+            cost=lambda timeout: 10,
         )
         message = str(exc)
-        self.assertEqual([call["model"] for call in transport.calls], ["a", "a"])
+        self.assertEqual(
+            [call["model"] for call in transport.calls],
+            ["a", "a", "b", "b", "c", "c", "d", "d"],
+        )
         self.assertIn("timeout", message)
         self.assertIn("circuit breaker", message)
-        self.assertIn("not tried (circuit breaker open): b, c, d", message)
-        # 2 × 90s (+2s backoff) вместо 720s: бюджет не сожжён.
-        self.assertLess(self.clock.now, 200)
+        self.assertIn("consecutive failures:", message)
+        for model in ("a", "b", "c", "d"):
+            self.assertIn(f"{model}:", message)
+        self.assertNotIn("not tried (circuit breaker open)", message)
         self.assertLess(self.clock.now, tu.REVIEW_CHAIN_BUDGET_SECONDS)
 
     # 4
@@ -556,26 +563,27 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertTrue(any("unparseable verdict" in error for error in errors))
 
     # 13
-    def test_streak_is_shared_across_models(self) -> None:
-        # Контракт: streak общий на цепочку (провайдер один), не per-model:
-        # два 5xx от разных моделей подряд открывают breaker.
+    def test_streak_is_per_model_not_shared(self) -> None:
+        # Один 5xx от a и один от b НЕ открывают breaker: streak у каждой
+        # модели свой. Цепь доходит до c и получает вердикт.
         with mock.patch.object(tu, "REVIEW_ATTEMPTS", 1):
-            transport, exc = self.run_chain_failing(
+            transport, (content, used, errors) = self.run_chain(
                 [_http_error(503), _http_error(503), "ok"],
                 models=("a", "b", "c"),
             )
-        self.assertEqual([call["model"] for call in transport.calls], ["a", "b"])
-        self.assertIn("not tried (circuit breaker open): c", str(exc))
+        self.assertEqual((content, used), ("ok", "c"))
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "b", "c"])
 
     # 14
-    def test_url_error_with_timeout_reason_trips_breaker(self) -> None:
+    def test_url_error_with_timeout_reason_trips_breaker_on_single_model_chain(self) -> None:
         # Connect-timeout приходит как URLError(reason=timeout), а не
         # TimeoutError: breaker обязан засчитать его как недоступность.
+        # Одноэлементная цепь остаётся fail-closed: 2 сбоя → abort.
         for reason in (TimeoutError("timed out"), "timed out"):
             with self.subTest(reason=reason):
                 transport, exc = self.run_chain_failing(
                     [urllib.error.URLError(reason)] * 2 + ["ok"],
-                    models=("a", "b"),
+                    models=("a",),
                 )
                 self.assertEqual(
                     [call["model"] for call in transport.calls], ["a", "a"],
@@ -619,6 +627,69 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
                 self.assertEqual(
                     failures_line, "consecutive failures: b: HTTP 503 ×2",
                 )
+
+    # 16
+    def test_single_model_chain_two_503_abort_as_before(self) -> None:
+        # Одноэлементная цепь (живой DEFAULT_MODEL_CHAIN после #104) остаётся
+        # fail-closed: 2 сбоя единственной модели → abort, как до per-model.
+        transport, exc = self.run_chain_failing(
+            [_http_error(503), _http_error(503), "ok"], models=("only",),
+        )
+        self.assertEqual(
+            [call["model"] for call in transport.calls], ["only", "only"],
+        )
+        self.assertIn("circuit breaker", str(exc))
+
+    # 17
+    def test_non_provider_outcome_resets_streak_for_that_model(self) -> None:
+        # Дубль модели a в списке: 503, non-provider, 503, 503. Non-provider
+        # сбрасывает streak ИМЕННО a, поэтому второй визит открывает a ровно
+        # на двух 503 (4 вызова), а не на первом же (3 вызова).
+        cases = {
+            "429": (_http_error(429), None),
+            "network error": (urllib.error.URLError("dns boom"), None),
+            "empty content": ("", None),
+            "unparseable verdict": ("garbage", lambda text: text == "ok"),
+        }
+        for name, (outcome, is_valid) in cases.items():
+            with self.subTest(case=name):
+                transport, exc = self.run_chain_failing(
+                    [_http_error(503), outcome, _http_error(503), _http_error(503)],
+                    models=("a", "a"),
+                    is_valid=is_valid,
+                )
+                self.assertEqual(
+                    [call["model"] for call in transport.calls],
+                    ["a", "a", "a", "a"],
+                )
+                message = str(exc)
+                self.assertIn("circuit breaker", message)
+                failures_line = next(
+                    line.strip() for line in message.splitlines()
+                    if "consecutive failures:" in line
+                )
+                self.assertEqual(
+                    failures_line, "consecutive failures: a: HTTP 503 ×2",
+                )
+
+    # 18
+    def test_chain_budget_not_exceeded_when_model_breakers_open(self) -> None:
+        # a открывается после двух timeout, но цепь идёт к b, а не жжёт
+        # бюджет на одной модели; общий дедлайн по-прежнему соблюдается.
+        transport = FakeTransport(
+            self.clock, [TimeoutError()] * 20, lambda timeout: timeout,
+        )
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=transport):
+            with self.assertRaises(RuntimeError) as ctx:
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=["a", "b", "c", "d"], budget_seconds=200,
+                )
+        self.assertLessEqual(self.clock.now, 200)
+        self.assertTrue(all(call["at"] < 200 for call in transport.calls))
+        self.assertLessEqual(sum(self.clock.sleeps), 200)
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertIn("budget", str(ctx.exception))
 
 
 class ReviewErrorDetailRedactionTest(_ReviewChainTestBase):
