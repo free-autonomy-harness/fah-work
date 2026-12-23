@@ -41,6 +41,7 @@ class FakeDriver(tub.BrowserDriver):
         self.calls: list[tuple] = []
         self.shot_calls = 0
         self.screenshot_fail = False
+        self.pending_events_data: tuple[list[str], list[str]] = ([], [])
         self.png = b"\x89PNG-fake-bytes"
         self._home = {
             "url": FAIN_URL,
@@ -93,6 +94,10 @@ class FakeDriver(tub.BrowserDriver):
         self.calls.append(("back", None))
         self.state = dict(self._home)
         return self._snap()
+
+    def pending_events(self) -> tuple[list[str], list[str]]:
+        events, self.pending_events_data = self.pending_events_data, ([], [])
+        return events
 
     def screenshot_png(self) -> bytes:
         self.shot_calls += 1
@@ -1296,6 +1301,7 @@ class FakePage:
         self.goto_response: FakeResponse | None = FakeResponse(200, FAIN_URL)
         self.click_response: FakeResponse | None = None
         self.back_response: FakeResponse | None = FakeResponse(200, FAIN_URL)
+        self.settle_response: FakeResponse | None = None
         self.settle_timeouts: list[int] = []
         self.default_timeout: int | None = None
 
@@ -1334,6 +1340,9 @@ class FakePage:
 
     def wait_for_load_state(self, state: str, timeout=None) -> None:
         self.settle_timeouts.append(timeout if timeout is not None else -1)
+        if state == "networkidle" and self.settle_response is not None:
+            response, self.settle_response = self.settle_response, None
+            self.emit("response", response)
 
     def wait_for_timeout(self, ms: int) -> None:
         return None
@@ -1432,6 +1441,25 @@ class PlaywrightDriverPageTest(unittest.TestCase):
         driver, _ = self._driver(page)
         with self.assertRaises(tub.BrowserUserError) as ctx:
             driver.back()
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 500", ctx.exception.message)
+
+    def test_http_error_during_settle_after_click_is_not_lost(self) -> None:
+        """JS/meta redirect во время networkidle: 404 не теряется после settle."""
+        page = FakePage()
+        page.settle_response = FakeResponse(404, FAIN_URL + "meta-redirect")
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.click("text=Settings")
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 404", ctx.exception.message)
+
+    def test_http_error_during_settle_after_goto_is_not_lost(self) -> None:
+        page = FakePage()
+        page.settle_response = FakeResponse(500, FAIN_URL + "js-redirect")
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.goto(FAIN_URL)
         self.assertEqual(ctx.exception.source, "page")
         self.assertIn("HTTP 500", ctx.exception.message)
 
@@ -1560,6 +1588,79 @@ class BrowserSkipTest(unittest.TestCase):
             )
             self.assertFalse(manifest["skipped"])
             self.assertIsNone(manifest["skip_reason"])
+
+    def test_skip_does_not_claim_or_leave_stale_trace(self) -> None:
+        """Skip не объявляет trace/steps и не оставляет stale-артефакты."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            stale_trace = out_dir / tub.TRACE_NAME
+            stale_trace.write_text('{"step": 9, "action": "stop"}\n', encoding="utf-8")
+            stale_shot = out_dir / tub.STEPS_DIR / "step-009.png"
+            stale_shot.parent.mkdir(parents=True)
+            stale_shot.write_bytes(b"\x89PNG-stale")
+            with (
+                mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k" * 20}),
+                mock.patch.object(
+                    tub,
+                    "PlaywrightDriver",
+                    side_effect=tub.BrowserUnavailable(
+                        "browser runtime unavailable: chromium is not installed"
+                    ),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = tub.main(["--live-url", FAIN_URL, "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            manifest = json.loads(
+                (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            self.assertIsNone(manifest["trace_path"])
+            self.assertIsNone(manifest["steps_dir"])
+            self.assertFalse(stale_trace.exists())
+            self.assertFalse((out_dir / tub.STEPS_DIR).exists())
+
+
+class StopPageEventsTest(unittest.TestCase):
+    """События страницы на stop не теряются: нет тихого ok."""
+
+    def _run(self, driver, decisions):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name)
+        manifest = tub.run_browser_session(
+            driver,
+            FakeModel(decisions),
+            out_dir,
+            live_url=FAIN_URL,
+            allowed_prefixes=[FAIN_URL],
+            max_steps=4,
+        )
+        return manifest, read_trace(out_dir)
+
+    def test_page_error_before_stop_is_explicit_error(self) -> None:
+        driver = FakeDriver()
+        driver.pending_events_data = (["boom"], ["confirm leave?"])
+        manifest, steps = self._run(driver, [{"action": "stop", "reason": "done"}])
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "error")
+        self.assertEqual(manifest["error"]["source"], "page")
+        self.assertIn("boom", manifest["error"]["message"])
+        stop_step = steps[1]
+        self.assertEqual(stop_step["action"], "stop")
+        self.assertEqual(stop_step["result"], "error")
+        self.assertEqual(stop_step["observation"]["dialogs"], ["confirm leave?"])
+
+    def test_dialogs_on_stop_are_recorded_without_error(self) -> None:
+        driver = FakeDriver()
+        driver.pending_events_data = ([], ["confirm leave?"])
+        manifest, steps = self._run(driver, [{"action": "stop", "reason": "done"}])
+        self.assertTrue(manifest["ok"])
+        self.assertEqual(steps[1]["observation"]["dialogs"], ["confirm leave?"])
 
 
 class ArtifactSafetyTest(unittest.TestCase):

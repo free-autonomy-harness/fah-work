@@ -56,6 +56,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -344,6 +345,13 @@ class BrowserDriver:
     def back(self) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
+    def pending_events(self) -> tuple[list[str], list[str]]:
+        """Незаписанные page errors/dialogs; проверяются перед stop.
+
+        Дефолт пустой: драйвер без событийной модели ничего не теряет.
+        """
+        return [], []
+
     def screenshot_png(self) -> bytes:  # pragma: no cover
         raise NotImplementedError
 
@@ -433,6 +441,11 @@ class PlaywrightDriver(BrowserDriver):
             raise BrowserUserError(
                 "action", f"page error: {'; '.join(page_errors)}", source="page"
             )
+        nav_error = self._take_nav_error()
+        if nav_error is not None:
+            # document-ответ (JS/meta redirect) мог прийти во время settle:
+            # проверяем ПОСЛЕ ожидания, иначе шаг вернёт «успешную» observation.
+            raise nav_error
         return {
             "url": page_url,
             "title": title,
@@ -479,9 +492,6 @@ class PlaywrightDriver(BrowserDriver):
                 pass
         except Exception as exc:  # noqa: BLE001
             raise BrowserUserError("action", f"click failed: {exc}") from exc
-        nav_error = self._take_nav_error()
-        if nav_error is not None:
-            raise nav_error
         self._settle()
         return self._state()
 
@@ -558,6 +568,9 @@ class PlaywrightDriver(BrowserDriver):
         errors, self._page_errors = self._page_errors[:MAX_PAGE_EVENTS], []
         dialogs, self._dialogs = self._dialogs[:MAX_PAGE_EVENTS], []
         return errors, dialogs
+
+    def pending_events(self) -> tuple[list[str], list[str]]:
+        return self._take_page_events()
 
     def _take_nav_error(self) -> BrowserUserError | None:
         responses, self._nav_responses = self._nav_responses, []
@@ -975,6 +988,26 @@ def new_manifest(
     }
 
 
+def clear_stale_artifacts(out_dir: Path) -> None:
+    """Убрать артефакты прошлого прогона модуля из общего out-dir.
+
+    При skip trace/steps не пишутся: stale-файлы прошлого прогона нельзя
+    оставлять, иначе их примут за результат текущего. Удаляются только
+    собственные артефакты модуля (trace и каталог скриншотов).
+    """
+    out_dir = Path(out_dir)
+    try:
+        (out_dir / TRACE_NAME).unlink(missing_ok=True)
+    except OSError:
+        pass
+    steps_dir = out_dir / STEPS_DIR
+    try:
+        if steps_dir.is_dir():
+            shutil.rmtree(steps_dir)
+    except OSError:
+        pass
+
+
 def is_generic_selector(selector: str) -> bool:
     """True для слишком общих селекторов (bare tag/wildcard/role без name)."""
     sel = selector.strip()
@@ -1195,9 +1228,26 @@ def run_browser_session(
                     record["target"] = decision["target"] or None
                 record["reason"] = decision["reason"][:300] or None
                 if decision["action"] == "stop":
+                    # Скриншот — последний Playwright-вызов: он прокачивает
+                    # очередь событий, поэтому pending_events читаем ПОСЛЕ него,
+                    # иначе pageerror/диалог перед stop потеряется.
                     stop_shot = driver.screenshot_png()
+                    page_errors, dialogs = driver.pending_events()
+                    stop_obs = dict(obs or {})
+                    if dialogs:
+                        stop_obs["dialogs"] = (
+                            list(stop_obs.get("dialogs") or []) + dialogs
+                        )[:MAX_PAGE_EVENTS]
+                    record["observation"] = _public_obs(stop_obs)
+                    if page_errors:
+                        # Событие страницы во время финального решения: не
+                        # тихий ok, а явная ошибка шага.
+                        raise BrowserUserError(
+                            "action",
+                            f"page error: {'; '.join(page_errors)}",
+                            source="page",
+                        )
                     record.update(save_screenshot(step_no, stop_shot))
-                    record["observation"] = _public_obs(obs)
                     bump("stop")
                     stopped = "model_stop"
                     write_step(record)
@@ -1336,6 +1386,11 @@ def main(argv: list[str] | None = None) -> int:
         manifest["skip_reason"] = scrub(str(exc.message))[:400]
         manifest["ok"] = True
         manifest["finished_at"] = _utc_now()
+        # Trace/steps при skip не пишутся: не объявляем их и чистим stale
+        # артефакты прошлого прогона в том же out-dir.
+        manifest["trace_path"] = None
+        manifest["steps_dir"] = None
+        clear_stale_artifacts(out_dir)
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             (out_dir / MANIFEST_NAME).write_text(

@@ -32,8 +32,10 @@ CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
   `result`, `error` (`{class, source, message}`);
 - `browser-steps/step-NNN.png` — скриншот шага;
 - `test-user-browser-manifest.json` — итог: `stopped_reason`
-  (`model_stop` / `max_steps_reached` / `error`), `ok`, `error`,
-  `actions_seen`, allowlists.
+  (`model_stop` / `max_steps_reached` / `error` / `skipped`), `ok`, `error`,
+  `actions_seen`, allowlists; при skip дополнительно `skipped: true`,
+  `skip_reason`, а `trace_path`/`steps_dir` = `null` (trace и скриншоты в
+  этом прогоне не пишутся, stale-артефакты прошлого прогона удаляются).
 
 ## Безопасность
 
@@ -46,7 +48,10 @@ CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
 - Cookies/localStorage/заголовки не читаются; URL в артефактах без
   query/fragment; весь текст артефактов через `redact()`.
 - Тесты — на мок-драйвере (`tests/test_test_user_browser.py`), без Chrome;
-  production-адаптер — Playwright (уже в workflow), без него fail-closed.
+  production-адаптер — Playwright (уже в workflow). Если playwright/chromium
+  не установлены, прогон не краснеет: manifest со `stopped_reason=skipped` и
+  `skip_reason`, exit code 0. Прочие сбои запуска браузера остаются
+  fail-closed.
 
 ## Ошибки (machine-readable, не тихий skip)
 
