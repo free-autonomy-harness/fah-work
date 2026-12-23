@@ -635,6 +635,47 @@ class ChainTest(unittest.TestCase):
             self.assertEqual(attempt["exit"], 1)
             self.assertIn("ValueError: bad model", attempt["worker_log"])
 
+    def test_run_route_failure_worker_log_is_redacted(self) -> None:
+        """F3 интеграционный: attempt["worker_log"] не несёт секретов.
+
+        Хвост managed-worker.log едет в attempt/meta.json, поэтому секрет из
+        лога worker'а не должен попасть в артефакт: хвост редактируется сам
+        (defense in depth), не дожидаясь finally-redact.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            logs = out / "hermes-logs"
+            logs.mkdir()
+            (logs / "managed-worker.log").write_text(
+                "managed worker failed\nAuthorization: Bearer supersecret1\n",
+                encoding="utf-8",
+            )
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=stdout, stderr="boom",
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(attempt["exit"], 1)
+            self.assertIn("managed worker failed", attempt["worker_log"])
+            self.assertNotIn("supersecret1", attempt["worker_log"])
+            self.assertIn("***", attempt["worker_log"])
+            # Собранный лог тоже отредактирован (finally-redact).
+            self.assertNotIn(
+                "supersecret1", (logs / "managed-worker.log").read_text(encoding="utf-8")
+            )
+
     def test_hermes_home_logs_symlink_escape_is_contained(self) -> None:
         """F1: симлинки в hermes-logs не ведут чтение/запись за пределы каталога.
 
