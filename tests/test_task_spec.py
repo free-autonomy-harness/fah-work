@@ -150,6 +150,69 @@ class ValidSpecTest(unittest.TestCase):
         self.assertEqual(spec["token_scope"]["pull_requests"], "write")
         self.assertEqual(spec["token_scope"]["contents"], "read")
 
+    def test_meta_review_full_contract(self) -> None:
+        """Полный meta-review payload из verify-producer'а проходит как есть."""
+        spec = task_spec.normalize_task_spec(
+            pr_payload(
+                "meta-review",
+                constraints={"no_repeat_sha": True, "max_attempts": 2},
+                token_scope={
+                    "contents": "read",
+                    "pull_requests": "write",
+                    "actions": "read",
+                },
+            )
+        )
+        self.assertEqual(spec["kind"], "meta-review")
+        self.assertIsNone(spec["issue"])
+        self.assertEqual(spec["pr"], 7)
+        self.assertEqual(spec["base_sha"], BASE_SHA)
+        self.assertEqual(spec["head_sha"], HEAD_SHA)
+        self.assertEqual(spec["head_ref"], "fix/retry")
+        self.assertEqual(spec["spec"]["review_run_id"], 12345)
+        self.assertEqual(
+            spec["spec"]["details_url"],
+            "https://github.com/free-autonomy-harness/fah-work/actions/runs/12345",
+        )
+        self.assertEqual(
+            spec["constraints"], {"no_repeat_sha": True, "max_attempts": 2}
+        )
+        self.assertEqual(
+            spec["token_scope"],
+            {"contents": "read", "pull_requests": "write", "actions": "read"},
+        )
+
+    def test_meta_review_render_is_the_same_task_context(self) -> None:
+        """Meta-review рендерится тем же task_spec-форматом, что и pr-fix."""
+        meta = task_spec.normalize_task_spec(pr_payload("meta-review"))
+        fix = task_spec.normalize_task_spec(pr_payload())
+        meta_ctx = task_spec.build_context(meta)
+        fix_ctx = task_spec.build_context(fix)
+        self.assertEqual(set(meta_ctx), set(fix_ctx))
+        self.assertEqual(set(meta_ctx["task"]), set(fix_ctx["task"]))
+        self.assertEqual(meta_ctx["task"]["kind"], "meta-review")
+        self.assertEqual(meta_ctx["task"]["pr"], 7)
+        self.assertEqual(meta_ctx["task"]["head_sha"], HEAD_SHA)
+        # Те же секции prompt'а из тех же провалидированных полей.
+        for expected in (
+            "# Задача: Fix the retry loop",
+            "- kind: meta-review",
+            "- PR: #7",
+            f"- base: {BASE_SHA}",
+            f"- head: {HEAD_SHA} (fix/retry)",
+            "## Summary",
+            "## Points",
+            "1. handle 429",
+            "## Instruction",
+        ):
+            self.assertIn(expected, meta_ctx["prompt"])
+        # Meta-review ничего не пушит (contents: read): фрагмент честный и
+        # минимальный, pr-fix-обещание про новый head не дублируется.
+        self.assertIn("Это meta-review по PR", meta_ctx["prompt"])
+        self.assertIn("token_scope.contents=read", meta_ctx["prompt"])
+        self.assertNotIn("новый head должен", meta_ctx["prompt"])
+        self.assertIn("новый head должен", fix_ctx["prompt"])
+
     def test_no_repeat_defaults_to_true_when_head_present(self) -> None:
         spec = task_spec.normalize_task_spec(pr_payload())
         self.assertTrue(spec["constraints"]["no_repeat_sha"])
@@ -635,6 +698,119 @@ class GarbageTest(unittest.TestCase):
             pr_payload("meta-review", head_sha=None), contains="head_sha"
         )
 
+    def test_meta_review_requires_pr_and_base_sha(self) -> None:
+        self.assert_rejected(pr_payload("meta-review", pr=None), contains="pr")
+        self.assert_rejected(
+            pr_payload("meta-review", base_sha=None), contains="base_sha"
+        )
+
+    def test_meta_review_base_sha_must_be_exact(self) -> None:
+        for bad in ("abc", "A" * 40, "0" * 40, BASE_SHA + "\n", 123):
+            with self.subTest(bad=type(bad).__name__):
+                self.assert_rejected(
+                    pr_payload("meta-review", base_sha=bad), contains="base_sha"
+                )
+
+    def test_meta_review_extra_fields_rejected(self) -> None:
+        """Лишнее поле -- отказ, а не тихое игнорирование (канон строгий)."""
+        self.assert_rejected(
+            pr_payload("meta-review", extra="x"), contains="extra"
+        )
+        self.assert_rejected(
+            pr_payload("meta-review", title="duplicate"), contains="title"
+        )
+        self.assert_rejected(
+            pr_payload("meta-review", spec=review_spec(unknown="x")),
+            contains="unknown",
+        )
+
+    def test_meta_review_invalid_head_ref_rejected(self) -> None:
+        for bad in ("bad ref", "a..b", ".hidden", "a//b", "x.lock", ""):
+            with self.subTest(bad=bad):
+                self.assert_rejected(
+                    pr_payload("meta-review", head_ref=bad), contains="head_ref"
+                )
+        # Опционален, но валидная ветка принимается как есть.
+        spec = task_spec.normalize_task_spec(
+            pr_payload("meta-review", head_ref="fix/retry-2")
+        )
+        self.assertEqual(spec["head_ref"], "fix/retry-2")
+
+    def test_meta_review_issue_and_pr_together_rejected(self) -> None:
+        self.assert_rejected(
+            pr_payload("meta-review", issue=5), contains="issue must be null"
+        )
+
+    def test_meta_review_token_scope_ceiling(self) -> None:
+        # Единственная write-зона meta-review -- pull_requests.
+        self.assert_rejected(
+            pr_payload("meta-review", token_scope={"contents": "write"}),
+            contains="contents",
+        )
+        self.assert_rejected(
+            pr_payload("meta-review", token_scope={"actions": "write"}),
+            contains="actions",
+        )
+        allowed = task_spec.normalize_task_spec(
+            pr_payload("meta-review", token_scope={"pull_requests": "write"})
+        )
+        self.assertEqual(allowed["token_scope"]["pull_requests"], "write")
+        self.assertEqual(allowed["token_scope"]["contents"], "read")
+
+    def test_meta_review_incomplete_spec_rejected(self) -> None:
+        self.assert_rejected(pr_payload("meta-review", spec={}), contains="spec")
+        for field in (
+            "title",
+            "summary",
+            "points",
+            "instruction",
+            "review_run_id",
+            "details_url",
+        ):
+            with self.subTest(field=field):
+                partial = {
+                    key: value
+                    for key, value in review_spec().items()
+                    if key != field
+                }
+                self.assert_rejected(
+                    pr_payload("meta-review", spec=partial), contains=field
+                )
+
+    def test_meta_review_without_findings_rejected(self) -> None:
+        empty = review_spec(title="", summary="", points=[])
+        self.assert_rejected(
+            pr_payload("meta-review", spec=empty), contains="no findings"
+        )
+        # Любой один источник findings уже достаточен.
+        for key, value in (
+            ("title", "t"),
+            ("summary", "s"),
+            ("points", ["p"]),
+        ):
+            with self.subTest(field=key):
+                sparse = review_spec(title="", summary="", points=[])
+                sparse[key] = value
+                spec = task_spec.normalize_task_spec(
+                    pr_payload("meta-review", spec=sparse)
+                )
+                self.assertEqual(spec["kind"], "meta-review")
+
+    def test_meta_review_capped_rejected(self) -> None:
+        self.assert_rejected(
+            pr_payload("meta-review", spec=review_spec(capped=True)),
+            contains="capped",
+        )
+
+    def test_meta_review_secret_not_echoed(self) -> None:
+        token = "ghp_" + "A" * 36
+        message = self.assert_rejected(
+            pr_payload("meta-review", spec=review_spec(summary=f"leak {token}")),
+            contains="github-token",
+        )
+        self.assertNotIn(token, message)
+        self.assertNotIn("ghp_", message)
+
     def test_unknown_fields(self) -> None:
         self.assert_rejected(issue_payload(extra="x"), contains="extra")
         self.assert_rejected(
@@ -893,6 +1069,55 @@ class CliTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("checkout_ref=refs/pull/7/head", stdout)
 
+    def test_validate_meta_full_roundtrip(self) -> None:
+        """validate -> context: та же JSON-схема и тот же prompt-формат."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_path = self.write_spec(
+                root,
+                pr_payload(
+                    "meta-review",
+                    token_scope={"pull_requests": "write"},
+                ),
+            )
+            rc, stdout, _ = self.run_cli(
+                ["validate", "--spec", str(spec_path), "--out-dir", str(root / "out")]
+            )
+            self.assertEqual(rc, 0)
+            for key in (
+                "kind=meta-review",
+                "pr=7",
+                f"base_sha={BASE_SHA}",
+                f"head_sha={HEAD_SHA}",
+                "contents=read",
+                "pull_requests=write",
+                "actions=read",
+                "checkout_ref=fix/retry",
+            ):
+                self.assertIn(key, stdout)
+            normalized = json.loads(
+                (root / "out" / "task-spec.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(set(normalized), task_spec.TOP_LEVEL_FIELDS)
+            rc, _, _ = self.run_cli(
+                [
+                    "context",
+                    "--spec",
+                    str(root / "out" / "task-spec.json"),
+                    "--out-dir",
+                    str(root / "out"),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            prompt = (root / "out" / "prompt.txt").read_text(encoding="utf-8")
+            self.assertIn("- kind: meta-review", prompt)
+            self.assertIn("Это meta-review по PR", prompt)
+            task = json.loads(
+                (root / "out" / "task-context.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(task["kind"], "meta-review")
+            self.assertEqual(task["pr"], 7)
+
     def test_validate_error_is_clean(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1073,6 +1298,32 @@ class WorkflowContractTest(unittest.TestCase):
         run = verify["run"]
         self.assertIn("git -C target rev-parse HEAD", run)
         self.assertIn("EXPECTED", run)
+
+    def test_meta_review_uses_the_same_template_and_never_pushes(self) -> None:
+        """Meta-review -- тот же job/шаги, не второй формат; push -- только
+        при contents:write, которого у meta-review нет (ceiling)."""
+        steps = self.doc["jobs"]["task"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        # Единственное упоминание meta-review в шагах -- общий PR-checkout.
+        self.assertEqual(
+            [name for name in names if "meta" in name.lower()],
+            ["Checkout target PR head (pr-fix/meta-review)"],
+        )
+        by_name = {step.get("name"): step for step in steps}
+        self.assertEqual(
+            by_name["Checkout target PR head (pr-fix/meta-review)"].get("if"),
+            "steps.validate.outputs.kind != 'issue'",
+        )
+        self.assertEqual(
+            by_name["Run agent chain (issue-less)"].get("if"),
+            "steps.noissue.outputs.supported == 'true'",
+        )
+        for name in ("Verify push target ref", "Push new head (PR kinds)"):
+            with self.subTest(step=name):
+                self.assertIn(
+                    "steps.validate.outputs.contents == 'write'",
+                    by_name[name]["if"],
+                )
 
     def test_model_secrets_declared_optional(self) -> None:
         secrets = self.call.get("secrets") or {}

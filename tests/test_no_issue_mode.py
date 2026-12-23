@@ -174,6 +174,34 @@ class NoIssueChainTest(unittest.TestCase):
         self.assertIn("plan", captured["prompt"])
         self.assertIn("implement", captured["prompt"])
 
+    def test_meta_review_task_spec_uses_the_unified_prompt(self) -> None:
+        """Meta-review с head_ref -- тот же task_spec-контекст, не review-fix."""
+        captured: dict = {}
+        payload = canonical_spec(
+            self.head,
+            kind="meta-review",
+            token_scope={"pull_requests": "write"},
+            spec={
+                "title": "meta-review reject",
+                "summary": "Fix the review points.",
+                "points": ["point one"],
+                "instruction": "Keep the change scoped.",
+                "capped": False,
+                "review_run_id": None,
+                "details_url": None,
+            },
+        )
+        code, _ = self._run(
+            self.argv("--task-spec", json.dumps(payload)),
+            prompt_capture=captured,
+        )
+        self.assertEqual(code, 0)
+        meta = json.loads((self.out / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["task_kind"], "meta-review")
+        self.assertNotIn("# Review-fix:", captured["prompt"])
+        self.assertIn("# Задача: meta-review reject", captured["prompt"])
+        self.assertIn("Это meta-review по PR", captured["prompt"])
+
     def test_task_spec_from_file(self) -> None:
         spec_path = self.root / "spec.json"
         spec_path.write_text(json.dumps(canonical_spec(self.head)), encoding="utf-8")

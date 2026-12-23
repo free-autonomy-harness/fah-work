@@ -1,5 +1,5 @@
 name: work / task-runner
-# Общий агентский прогон для issue-, PR-fix- и (позже) meta-review-контура.
+# Общий агентский прогон для issue-, PR-fix- и meta-review-контура.
 # Интерфейс -- ОДИН JSON task-spec (scripts/task_spec.py): шаблон сам делает
 # checkout, сборку контекста, prompt, цепочку моделей и валидацию выхода.
 # Assembler/бенчи/два кандидата -- слой ВЫШЕ: каждый кандидат -- отдельный
@@ -502,6 +502,8 @@ jobs:
       # заперт: он возможен только после issue-less прогона цепочки (сейчас
       # блокер выше), чистого gitleaks и успешной проверки push-цели, и
       # требует contents:write. Тот же SHA не пушится: assert_new_head.
+      # meta-review сюда не доходит: его token_scope ceiling -- только
+      # pull_requests:write, contents всегда read (review-прогон).
       - name: Push new head (PR kinds)
         # Без always(): push не должен выполняться, если gitleaks нашёл секрет
         # в патче или предыдущий шаг упал. Условия на gitleaks/push_ref явные,

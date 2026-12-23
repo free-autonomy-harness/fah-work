@@ -3417,8 +3417,9 @@ def normalize_noissue_spec(raw: str) -> tuple[dict[str, Any], str]:
     """Канонический task-spec и prompt для прогона без issue.
 
     Принимает каноническую спеку (task_spec.py) и совместимые review-fix
-    payload'ы. Для PR-видов с head_ref prompt строится plan -> implement
-    (review_fix_spec); иначе -- детерминированный task-контекст task_spec.
+    payload'ы. Для pr-fix с head_ref prompt строится plan -> implement
+    (review_fix_spec); issue и meta-review -- детерминированный task-контекст
+    task_spec (meta-review не пушит ветку: contents только read).
     """
     payload = load_spec_argument(raw)
     try:
@@ -3426,7 +3427,7 @@ def normalize_noissue_spec(raw: str) -> tuple[dict[str, Any], str]:
     except task_spec.TaskSpecError as exc:
         raise ChainError(f"invalid task spec: {exc}") from None
     prompt = ""
-    is_pr_task = spec["kind"] in ("pr-fix", "meta-review")
+    is_pr_task = spec["kind"] == "pr-fix"
     if is_pr_task and spec.get("spec") is not None and spec.get("head_ref"):
         flat: dict[str, Any] = {
             "version": review_fix_spec.SPEC_VERSION,

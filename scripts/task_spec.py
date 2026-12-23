@@ -34,7 +34,10 @@
   * issue -- обязателен issue; pr/head_sha/head_ref обязаны быть null;
   * pr-fix -- обязательны pr, head_sha, head_ref и spec; issue обязан быть null;
   * meta-review -- обязательны pr, head_sha и spec; issue обязан быть null,
-    head_ref опционален.
+    head_ref опционален. Spec несёт весь контракт producer'а (fah-verify
+    meta_review_task.py: title/summary/points/instruction/capped/
+    review_run_id/details_url) и хотя бы один finding; token_scope -- не
+    шире pull_requests:write (+ actions: read), contents только read.
 
 ``failed-pr`` -- alias ``pr-fix`` (так стадию называет план T128): принимается
 на входе и канонизируется в ``pr-fix``, чтобы у контракта было одно имя.
@@ -647,9 +650,33 @@ def normalize_task_spec(
         _require(head_sha is not None, "head_sha is required for kind=meta-review")
 
     raw_spec = _compat_spec(data) if compat else data.get("spec")
+    if kind == "meta-review":
+        # Meta-review -- review-задача: спека обязана нести весь контракт
+        # producer'а, иначе прогон пойдёт без findings. Отсутствие ключа --
+        # отказ, а не пустое значение по умолчанию.
+        _require(
+            isinstance(raw_spec, dict),
+            f"spec is required for kind={kind}",
+        )
+        assert isinstance(raw_spec, dict)
+        missing = sorted(SPEC_FIELDS - set(raw_spec))
+        _require(
+            not missing,
+            f"spec is missing required field(s) for kind={kind}: "
+            + ", ".join(missing),
+        )
     spec = _normalize_spec(raw_spec, kind)
     if kind in ("pr-fix", "meta-review"):
         _require(spec is not None, f"spec is required for kind={kind}")
+    if kind == "meta-review":
+        assert spec is not None
+        _require(
+            bool(spec["title"].strip())
+            or bool(spec["summary"].strip())
+            or bool(spec["points"]),
+            "spec has no findings for kind=meta-review: "
+            "title, summary and points are all empty",
+        )
 
     constraints = _normalize_constraints(
         data.get("constraints"), has_head=head_sha is not None
@@ -881,9 +908,20 @@ def build_context(spec: dict[str, Any]) -> dict[str, Any]:
         "## Output",
         "",
         "Работай в workspace, который передал runner: правь файлы и не коммить",
-        "сам -- patch собирает цепочка. Если задача про PR, новый head должен",
-        "отличаться от исходного SHA и учитывать все пункты выше.",
+        "сам -- patch собирает цепочка.",
     ]
+    if kind == "meta-review":
+        # Meta-review идёт с contents:read: шаблон не пушит ветку PR,
+        # поэтому не обещаем новый head -- только patch по пунктам ревьюера.
+        lines.append(
+            "Это meta-review по PR: закрой пункты ревьюера; ветку PR не "
+            "пушить (token_scope.contents=read)."
+        )
+    else:
+        lines.append(
+            "Если задача про PR, новый head должен отличаться от исходного "
+            "SHA и учитывать все пункты выше."
+        )
     prompt = "\n".join(lines).rstrip() + "\n"
     task = {
         "kind": kind,
