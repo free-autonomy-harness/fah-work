@@ -187,6 +187,10 @@ jobs:
       - name: Test user review
         env:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          # Канон: SubQ -- первый review-маршрут model_chain.json. Секрета
+          # может не быть (пустая строка) -- тогда маршрут пропускается, а
+          # прогон продолжается на NVIDIA.
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
           MANAGE_TOKEN: ${{ steps.manage-token.outputs.token }}

@@ -2,8 +2,9 @@
 
 Узкий Nemotron-PR: цепочка fah-work состоит ровно из двух маршрутов
 (``subq-savant-1.4-direct`` + ``nemotron-super-vl-nvidia``), лестница
-сложности отображает уровни 1..6 на эти две модели, test-user ходит только в
-Nemotron. Существующие пины (test_chain/test_complexity/test_model_stack и
+сложности отображает уровни 1..6 на эти две модели, test-user ходит той же
+канонической цепочкой (SubQ первым при наличии ключа, Nemotron fallback).
+Существующие пины (test_chain/test_complexity/test_model_stack и
 др.) этим тестом не правятся — их обновляет параллельная фаза 2.
 """
 from __future__ import annotations
@@ -113,9 +114,19 @@ class ComplexityLadderGuardTest(unittest.TestCase):
 
 class TestUserModelGuardTest(unittest.TestCase):
     def test_default_model_chain_is_only_nemotron(self) -> None:
+        # DEFAULT_MODEL_CHAIN -- legacy-дефолт: явный HARNESS_TEST_USER_MODELS
+        # и недоступный chain-файл. Основной путь -- canonical_review_routes.
         self.assertEqual(test_user.DEFAULT_MODEL_CHAIN, NEMOTRON)
         models = [m.strip() for m in test_user.DEFAULT_MODEL_CHAIN.split(",") if m.strip()]
         self.assertEqual(models, [NEMOTRON])
+
+    def test_canonical_review_routes_start_with_subq(self) -> None:
+        routes = test_user.canonical_review_routes(
+            environ={"SUBQ_API_KEY": "s", "NVIDIA_API_KEY": "n"}
+        )
+        self.assertEqual(
+            [route.model for route in routes], ["subq-savant-1.4", NEMOTRON]
+        )
 
 
 if __name__ == "__main__":

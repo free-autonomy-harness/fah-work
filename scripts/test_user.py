@@ -817,8 +817,14 @@ def nvidia_vision_call(
     evidence: str = "",
     model: str = DEFAULT_MODEL,
     timeout: int = 180,
+    endpoint: str = NVIDIA_URL,
 ) -> str:
-    """Один вызов: рубрика + ишью + доказательства пайплайна + скриншоты/дайджест."""
+    """Один вызов: рубрика + ишью + доказательства пайплайна + скриншоты/дайджест.
+
+    ``endpoint`` — полный OpenAI-compatible chat/completions URL маршрута:
+    по умолчанию NVIDIA, для SubQ-маршрута приходит из model_chain
+    (https://api.subq.ai/v1/chat/completions).
+    """
     content: list[dict[str, Any]] = [
         {"type": "text", "text": f"{prompt}\n\n## Изначальное ишью (requirements)\n{issue_text[:12000]}"}
     ]
@@ -846,7 +852,7 @@ def nvidia_vision_call(
         "max_tokens": REVIEW_MAX_TOKENS,
     }
     req = urllib.request.Request(
-        NVIDIA_URL,
+        endpoint,
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -882,6 +888,144 @@ DEFAULT_MODEL_CHAIN = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 # Nemotron VL — reasoning-модель: при max_tokens=2048 всё съедало мышление
 # (finish_reason=length, content пустой). Даём запас.
 REVIEW_MAX_TOKENS = 6144
+
+# Каноническая review-цепочка test-user = scripts/model_chain.json: SubQ
+# первым, Nemotron fallback'ом (та же цепочка, что у агента). DEFAULT_MODEL_CHAIN
+# остаётся legacy-дефолтом для явного HARNESS_TEST_USER_MODELS и для случая,
+# когда chain-файл недоступен.
+DEFAULT_CHAIN_PATH = Path(__file__).resolve().parent / "model_chain.json"
+SUBQ_KEY_ENV = "SUBQ_API_KEY"
+SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
+SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
+
+
+@dataclass(frozen=True)
+class ReviewRoute:
+    """Один маршрут review-цепочки с уже разрешённым ключом.
+
+    ``key`` хранится только в памяти прогона и никогда не печатается: в
+    логах/ошибках участвуют лишь ``name``/``key_env``/``model``.
+    """
+
+    name: str
+    model: str
+    provider: str
+    endpoint: str
+    key_env: str
+    key: str
+
+
+def _chat_endpoint(base_url: str) -> str:
+    """OpenAI-compatible base URL → chat/completions endpoint."""
+    return base_url.rstrip("/") + "/chat/completions"
+
+
+def _models_url(endpoint: str) -> str:
+    """Endpoint модели → endpoint списка моделей (preflight /v1/models)."""
+    return endpoint.removesuffix("/chat/completions") + "/models"
+
+
+def route_endpoint(provider: str, environ: Mapping[str, str] | None = None) -> str:
+    """Endpoint маршрута: SubQ ходит на свой base URL, остальные — NVIDIA.
+
+    ``HARNESS_SUBQ_BASE_URL`` (тот же контракт, что в run_chain.py)
+    переопределяет SubQ endpoint; пустое/пробельное значение считается
+    незаданным. Ключ маршрута здесь не читается.
+    """
+    env = os.environ if environ is None else environ
+    if provider == "subq":
+        base = str(env.get(SUBQ_BASE_URL_ENV) or "").strip() or SUBQ_BASE_URL_DEFAULT
+        return _chat_endpoint(base)
+    return NVIDIA_URL
+
+
+def canonical_review_routes(
+    *,
+    chain_path: Path | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> list[ReviewRoute]:
+    """Маршруты ``scripts/model_chain.json`` в порядке файла (приоритет).
+
+    Порядок файла = порядок попыток: SubQ первым, Nemotron дальше. Маршрут
+    без ключа в окружении пропускается строкой в stderr (имя переменной, не
+    значение): отсутствие ключа не роняет прогон, цепь идёт к следующему.
+    Битый/недоступный chain-файл — [] без исключения: caller решает, каким
+    legacy-дефолтом жить.
+    """
+    env = os.environ if environ is None else environ
+    path = Path(chain_path) if chain_path is not None else DEFAULT_CHAIN_PATH
+    try:
+        chain = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"[test-user] model chain unavailable ({path.name}): "
+            f"{type(exc).__name__}; no canonical routes",
+            file=sys.stderr,
+        )
+        return []
+    routes: list[ReviewRoute] = []
+    seen: set[str] = set()
+    for item in chain if isinstance(chain, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        model = str(item.get("model") or "").strip()
+        provider = str(item.get("provider") or "").strip()
+        key_env = str(item.get("key_env") or "").strip()
+        name = str(item.get("name") or model).strip()
+        if not model or not key_env or model in seen:
+            continue
+        key = str(env.get(key_env) or "").strip()
+        if not key:
+            print(
+                f"[test-user] route {name}: {key_env} is not set; skipping",
+                file=sys.stderr,
+            )
+            continue
+        seen.add(model)
+        routes.append(
+            ReviewRoute(
+                name=name,
+                model=model,
+                provider=provider,
+                endpoint=route_endpoint(provider, env),
+                key_env=key_env,
+                key=key,
+            )
+        )
+    return routes
+
+
+def select_review_chain(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[list[ReviewRoute], list[str], str]:
+    """(routes, models, primary key) для main; RuntimeError без единого ключа.
+
+    Приоритет: явный ``HARNESS_TEST_USER_MODELS`` (прежний контракт, NVIDIA) →
+    канонический model_chain.json (SubQ первым) → legacy DEFAULT_MODEL_CHAIN
+    на NVIDIA-ключе, если chain-файл недоступен. Отсутствие всех ключей —
+    единственная причина падения здесь.
+    """
+    env = os.environ if environ is None else environ
+    models_env = str(env.get("HARNESS_TEST_USER_MODELS") or "").strip()
+    if models_env:
+        models = [model.strip() for model in models_env.split(",") if model.strip()]
+        api_key = str(env.get("NVIDIA_API_KEY") or "").strip()
+        if not api_key:
+            raise RuntimeError(
+                "NVIDIA_API_KEY is required for HARNESS_TEST_USER_MODELS"
+            )
+        return [], models, api_key
+    routes = canonical_review_routes(environ=env)
+    if routes:
+        return routes, [route.model for route in routes], routes[0].key
+    api_key = str(env.get("NVIDIA_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "no review model key: set SUBQ_API_KEY and/or NVIDIA_API_KEY"
+        )
+    models = [model.strip() for model in DEFAULT_MODEL_CHAIN.split(",") if model.strip()]
+    return [], models, api_key
+
 
 # --- Resilience review-цепочки: per-attempt timeout, retry/backoff, бюджет ---
 # Канонические env-имена — HARNESS_REVIEW_*; имена из дизайна
@@ -1107,9 +1251,10 @@ def _render_breaker_error(
     lines.extend(f"  {error}" for error in errors)
     lines.append(f"  consecutive failures: {_summarize_attempts(failures)}")
     lines.append(
-        "hint: provider NVIDIA is unavailable (repeated 5xx/timeouts) and every "
-        "remaining model is open or exhausted — check status and NVIDIA_API_KEY; "
-        "remaining attempts were skipped instead of burning the budget"
+        "hint: the review provider(s) are unavailable (repeated 5xx/timeouts) and "
+        "every remaining model is open or exhausted — check provider status and "
+        "NVIDIA_API_KEY/SUBQ_API_KEY; remaining attempts were skipped instead of "
+        "burning the budget"
     )
     return "\n".join(lines)
 
@@ -1131,27 +1276,32 @@ def _render_chain_error(
     lines.extend(f"  {error}" for error in (errors or ["no models configured"]))
     if key_rejected:
         lines.append(
-            "hint: NVIDIA API key rejected (HTTP 401/403) by the provider — "
-            "check NVIDIA_API_KEY, the secret slot and quota"
+            "hint: a review API key was rejected (HTTP 401/403) by the provider — "
+            "check the route key (NVIDIA_API_KEY/SUBQ_API_KEY), the secret slot "
+            "and quota"
         )
     elif saw_retryable:
         lines.append(
-            "hint: provider NVIDIA is unavailable or the key/quota is exhausted — "
-            "check status and NVIDIA_API_KEY"
+            "hint: a review provider is unavailable or the key/quota is exhausted — "
+            "check status and NVIDIA_API_KEY/SUBQ_API_KEY"
         )
     return "\n".join(lines)
 
 
-def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
+def preflight_models(
+    api_key: str, *, timeout: int = 10, models_url: str = NVIDIA_MODELS_URL
+) -> set[str] | None:
     """Дешёвый GET /v1/models: множество advertised id или None (fail-open).
 
     Best-effort: 401/403 — fail-closed RuntimeError (вердикт всё равно
     невозможен); любой другой сбой (сеть/429/5xx/timeout/битый, недокачанный
     или неожиданный по форме ответ, MemoryError/RecursionError) — одна строка
     в лог и идём в цепочку: preflight никогда не роняет review.
+    ``models_url`` — endpoint списка моделей маршрута: у SubQ он свой, у
+    NVIDIA прежний.
     """
     req = urllib.request.Request(
-        NVIDIA_MODELS_URL,
+        models_url,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
@@ -1170,8 +1320,8 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             raise RuntimeError(
-                f"NVIDIA API key rejected (HTTP {exc.code}) by preflight; "
-                "check NVIDIA_API_KEY / secret slot / quota"
+                f"review API key rejected (HTTP {exc.code}) by preflight; "
+                "check the route key / secret slot / quota"
             ) from exc
         print(
             f"[test-user] preflight: /v1/models -> HTTP {exc.code}; continuing (fail-open)",
@@ -1200,6 +1350,7 @@ def review_with_fallback(
     is_valid: Any = None,
     budget_seconds: float | None = None,
     preflight: bool = False,
+    routes: Mapping[str, ReviewRoute] | None = None,
 ) -> tuple[str, str, list[str]]:
     """Цепочка моделей с retry/backoff и жёстким бюджетом времени.
 
@@ -1207,6 +1358,11 @@ def review_with_fallback(
     timeout/сеть) повторяются до REVIEW_ATTEMPTS раз с паузой
     ``_backoff_delay``; permanent (410/404, 400/422, 401/403) сразу переходят
     к следующей модели; пустой content/невалидный вердикт (is_valid) — тоже.
+
+    ``routes`` (model → ReviewRoute) задаёт для каждой модели свой ключ и
+    endpoint (SubQ/NVIDIA): маршрут без ключа пропускается, а не роняет цепь.
+    Без ``routes`` все модели идут на NVIDIA с одним ``api_key`` (прежний
+    контракт).
 
     Circuit breaker ведётся per model: provider-сбои (HTTP 5xx/timeout)
     считаются отдельно для каждой модели, и после ``REVIEW_BREAKER_THRESHOLD``
@@ -1218,22 +1374,15 @@ def review_with_fallback(
     модели обрывают review) либо исчерпан общий бюджет времени. Non-provider
     исходы (429/410/401, сеть, пустой content, невалидный вердикт) сбрасывают
     streak только своей модели: endpoint ответил, значит провайдер жив.
+    Preflight (если включён) выполняется лениво на маршрут: отклонённый ключ
+    (401/403) помечает мёртвым только этот маршрут, цепь идёт дальше.
     Каждая попытка логируется без ключей и тел ответов.
     """
     digest = html_digest(html) if html else ""
+    route_map = dict(routes or {})
     budget = float(REVIEW_CHAIN_BUDGET_SECONDS if budget_seconds is None else budget_seconds)
     started = _now()
     deadline = started + max(0.0, budget)
-    if preflight:
-        advertised = preflight_models(api_key)
-        if advertised:
-            for model in models:
-                model = model.strip()
-                if model and model not in advertised:
-                    print(
-                        f"[test-user] preflight: model={model} not advertised by /v1/models",
-                        file=sys.stderr,
-                    )
     errors: list[str] = []
     retired: set[str] = set()
     key_rejected = False
@@ -1241,6 +1390,9 @@ def review_with_fallback(
     attempts_total = 0
     models_tried = 0
     tried: set[str] = set()
+    # Preflight кэшируется по (ключ, endpoint): один GET на маршрут, а модели
+    # одного провайдера не дёргают /v1/models повторно.
+    preflighted: dict[tuple[str, str], set[str] | None] = {}
     # Per-model breaker: streak/failures хранятся по каждой модели отдельно.
     # open_failures копит заметки моделей, чей breaker уже открылся (для
     # итогового abort-сообщения, когда открывать больше некого).
@@ -1254,6 +1406,43 @@ def review_with_fallback(
         if _now() >= deadline:
             errors.append(f"{model}: not tried (budget exhausted)")
             continue
+        route = route_map.get(model)
+        key = route.key if route is not None else api_key
+        endpoint = route.endpoint if route is not None else NVIDIA_URL
+        if not key:
+            # Ключа маршрута нет в окружении: это не ошибка прогона, а
+            # мёртвый маршрут — переходим к следующему.
+            missing = route.key_env if route is not None else "API key"
+            errors.append(f"{model}: no key ({missing})")
+            print(
+                f"[test-user] route {model}: {missing} is empty; skipping",
+                file=sys.stderr,
+            )
+            continue
+        if preflight:
+            models_url = _models_url(endpoint)
+            try:
+                cache_key = (key, models_url)
+                if cache_key not in preflighted:
+                    preflighted[cache_key] = preflight_models(
+                        key, models_url=models_url
+                    )
+                advertised = preflighted[cache_key]
+            except RuntimeError as exc:
+                # Ключ отклонён preflight'ом: мёртв только этот маршрут.
+                print(
+                    f"[test-user] preflight: {exc}; skipping {model}",
+                    file=sys.stderr,
+                )
+                errors.append(f"{model}: {exc}")
+                key_rejected = True
+                retired.add(model)
+                continue
+            if advertised and model not in advertised:
+                print(
+                    f"[test-user] preflight: model={model} not advertised by /v1/models",
+                    file=sys.stderr,
+                )
         models_tried += 1
         tried.add(model)
         notes: list[str] = []
@@ -1267,18 +1456,22 @@ def review_with_fallback(
             attempt_started = _now()
             attempts_total += 1
             try:
+                call_kwargs: dict[str, Any] = {}
+                if route is not None:
+                    call_kwargs["endpoint"] = endpoint
                 content = nvidia_vision_call(
-                    api_key,
+                    key,
                     prompt=prompt,
                     issue_text=issue_text,
                     screenshots=screenshots,
                     evidence=evidence,
                     model=model,
                     timeout=timeout,
+                    **call_kwargs,
                 )
             except Exception as exc:  # noqa: BLE001 — классифицируем ниже
                 kind, status, detail = _classify_review_error(
-                    exc, extra_secrets=(api_key,)
+                    exc, extra_secrets=(key,)
                 )
                 elapsed = _now() - attempt_started
                 print(
@@ -3064,10 +3257,15 @@ def main(argv: list[str] | None = None) -> int:
     # enforce + warning). Это обычный env, как HARNESS_TEST_USER_MAX_TASKS:
     # workflow inputs не добавляются.
     memory_mode = tum.gate_mode(os.environ)
-    api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
-    if not api_key:
-        print("error: NVIDIA_API_KEY is required", file=sys.stderr)
+    # Review-цепочка: канонический model_chain.json (SubQ первым при наличии
+    # ключа), явный HARNESS_TEST_USER_MODELS или legacy Nemotron. Отсутствие
+    # ОДНОГО ключа не фатально; фатально только отсутствие всех.
+    try:
+        review_routes, review_models, api_key = select_review_chain()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
+    routes_by_model = {route.model: route for route in review_routes}
 
     core = GitHub(os.environ.get("GH_TOKEN", "").strip())
     # SPEC.md живёт в target-репо, куда issue-токену доступа нет (403):
@@ -3183,8 +3381,6 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
-    models = models_env.split(",")
     attempt_errors: list[str] = []
     try:
         raw, model_used, attempt_errors = review_with_fallback(
@@ -3193,10 +3389,11 @@ def main(argv: list[str] | None = None) -> int:
             issue_text=issue_text,
             screenshots=shots,
             html=page,
-            models=models,
+            models=review_models,
             evidence=evidence,
             is_valid=verdict_is_parseable,
             preflight=PREFLIGHT_ENABLED,
+            routes=routes_by_model or None,
         )
     except RuntimeError as exc:
         (args.out_dir / "review-errors.txt").write_text(
