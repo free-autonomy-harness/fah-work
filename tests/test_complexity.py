@@ -232,40 +232,18 @@ class GradedChainTest(unittest.TestCase):
             "timeout_seconds": 60,
         }
         # Чужой маршрут стоит первым во входной цепочке, SubQ в середине:
-        # порядок входа не даёт ни одному из них права на подъём.
-        chain = [other] + [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
-        chain.insert(1, self.subq_route())
-        graded = complexity.graded_chain(chain, 1)
-        names = [r["name"] for r in graded]
-        self.assertNotIn("other-provider-route", names)
-        self.assertEqual(self.subq_indexes(graded), [1])
-        self.assertEqual(graded[0]["model"], self.LADDER[0])
-
-    def test_other_non_nvidia_routes_are_not_promoted(self) -> None:
-        """Не-NVIDIA маршрут, кроме SubQ, не поднимается (и не подменяет старт)."""
-        other = {
-            "name": "other-provider-route",
-            "provider": "openrouter",
-            "model": "someone/other-model",
-            "key_env": "OPENROUTER_API_KEY",
-            "timeout_seconds": 60,
-        }
-        # Чужой маршрут стоит первым во входной цепочке, SubQ в середине:
-        # порядок входа не даёт ни одному из них права на подъём.
-        chain = [other] + [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
-        subq = {
-            "name": self.SUBQ_NAME,
-            "provider": "subq",
-            "model": "subq/subq-savant-1.4",
-            "key_env": "SUBQ_API_KEY",
-            "timeout_seconds": 600,
-        }
-        chain.insert(3, subq)
-        graded = complexity.graded_chain(chain, 1)
-        names = [r["name"] for r in graded]
-        self.assertNotIn("other-provider-route", names)
-        self.assertEqual(self.subq_indexes(graded), [1])
-        self.assertEqual(graded[0]["model"], self.LADDER[0])
+        # порядок входа не даёт ни одному из них права на подъём. Две позиции
+        # SubQ (сразу за чужим маршрутом и глубже) проверяют, что результат не
+        # зависит от входного порядка.
+        for subq_position in (1, 3):
+            with self.subTest(subq_position=subq_position):
+                chain = [other] + [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
+                chain.insert(subq_position, self.subq_route())
+                graded = complexity.graded_chain(chain, 1)
+                names = [r["name"] for r in graded]
+                self.assertNotIn("other-provider-route", names)
+                self.assertEqual(self.subq_indexes(graded), [1])
+                self.assertEqual(graded[0]["model"], self.LADDER[0])
 
     def test_chain_without_subq_is_pure_ladder(self) -> None:
         chain = [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
