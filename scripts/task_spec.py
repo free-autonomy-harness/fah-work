@@ -16,7 +16,7 @@
 
 Каноническая схема::
 
-    {"kind": "issue"|"pr-fix"|"meta-review",
+    {"kind": "issue"|"pr-fix"|"meta-review",   // "failed-pr" = alias pr-fix
      "repo": "owner/name",
      "issue": int|null, "pr": int|null,
      "base_sha": "<40hex>", "head_sha": "<40hex>"|null,
@@ -32,8 +32,12 @@
 
 Правила по kind:
   * issue -- обязателен issue; pr/head_sha/head_ref обязаны быть null;
-  * pr-fix -- обязательны pr, head_sha, head_ref и spec;
-  * meta-review -- обязательны pr, head_sha и spec; head_ref опционален.
+  * pr-fix -- обязательны pr, head_sha, head_ref и spec; issue обязан быть null;
+  * meta-review -- обязательны pr, head_sha и spec; issue обязан быть null,
+    head_ref опционален.
+
+``failed-pr`` -- alias ``pr-fix`` (так стадию называет план T128): принимается
+на входе и канонизируется в ``pr-fix``, чтобы у контракта было одно имя.
 
 Совместимость: плоская спека merger'а (``kind=review-fix-spec``), обёртка
 ``review_fix_spec`` и core-событие ``{repo, pr, head_sha, head_ref, base_sha,
@@ -79,6 +83,10 @@ MAX_TOTAL_TEXT_CHARS = 32000
 MAX_ATTEMPTS = 10
 
 KINDS = ("issue", "pr-fix", "meta-review")
+# План T128 называет failed-PR стадию "failed-pr": принимаем это имя как
+# alias того же kind. Каноническая форма на выходе -- всегда pr-fix.
+KIND_ALIASES = {"failed-pr": "pr-fix"}
+ACCEPTED_KINDS = KINDS + tuple(KIND_ALIASES)
 SPEC_KIND = "review-fix-spec"
 COMPAT_KINDS = (SPEC_KIND, "review-fix")
 
@@ -555,7 +563,8 @@ def _candidate(payload: object) -> tuple[dict[str, Any], bool]:
     """Payload -> (данные, compat).
 
     Compat -- старые review-fix producer'ы: их envelope несёт лишние поля, а
-    спека может быть плоской. Каноническая форма (kind из KINDS) строгая.
+    спека может быть плоской. Каноническая форма (kind из ACCEPTED_KINDS:
+    KINDS + alias failed-pr) строгая.
     """
     _require(
         isinstance(payload, dict),
@@ -572,14 +581,14 @@ def _candidate(payload: object) -> tuple[dict[str, Any], bool]:
     kind = payload.get("kind")
     if kind in COMPAT_KINDS:
         return payload, True
-    if kind in KINDS:
+    if kind in ACCEPTED_KINDS:
         return payload, False
     if kind is None and payload.get("pr") is not None and (
         "spec" in payload or "head_sha" in payload or "title" in payload
     ):
         return payload, True
     raise TaskSpecError(
-        "task-spec must have kind=issue|pr-fix|meta-review or be a "
+        "task-spec must have kind=issue|pr-fix|failed-pr|meta-review or be a "
         "review-fix payload (kind=review-fix-spec / review_fix_spec / "
         "{repo, pr, head_sha, head_ref, base_sha, spec})"
     )
@@ -604,7 +613,7 @@ def normalize_task_spec(
     if not compat:
         _check_unknown(data, TOP_LEVEL_FIELDS, "task-spec")
 
-    kind = "pr-fix" if compat else data["kind"]
+    kind = "pr-fix" if compat else KIND_ALIASES.get(data["kind"], data["kind"])
 
     repo = _repo(data.get("repo"), expected_owner)
     issue = _optional_positive_int(data.get("issue"), "issue")
@@ -614,6 +623,9 @@ def normalize_task_spec(
         _require(pr is None, "pr must be null for kind=issue")
     else:
         _require(pr is not None, f"pr is required for kind={kind}")
+        # Контракт {issue/pr}: у PR-видов issue-режимных полей нет. Оба
+        # сразу -- неоднозначный payload, а не «PR относится к issue».
+        _require(issue is None, f"issue must be null for kind={kind}")
 
     base_sha = data.get("base_sha")
     if base_sha is None and compat:

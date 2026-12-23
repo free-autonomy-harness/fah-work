@@ -39,6 +39,11 @@ on:
         description: >
           Модельный ключ NVIDIA для цепочки (обычно `secrets: inherit`).
         required: false
+      SUBQ_API_KEY:
+        description: >
+          Модельный ключ SubQ -- первого маршрута цепочки (scripts/model_chain.json).
+          Вызывающий передаёт его явным именем (agent.yml/review-fix.yml).
+        required: false
 
 permissions:
   contents: read
@@ -174,12 +179,15 @@ jobs:
         env:
           TASK_TOKEN: ${{ secrets.TASK_TOKEN }}
           CONTENTS: ${{ steps.validate.outputs.contents }}
+          PULL_REQUESTS: ${{ steps.validate.outputs.pull_requests }}
           REPO: ${{ steps.validate.outputs.repo }}
           CURRENT_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # pull_requests:write (meta-review) так же требует App/вызывающего
+          # токена, как contents:write: github.token этого workflow read-only.
           if [ -n "${TASK_TOKEN:-}" ]; then source=caller
-          elif [ "${CONTENTS}" = "write" ] || [ "${REPO}" != "${CURRENT_REPO}" ]; then source=app
+          elif [ "${CONTENTS}" = "write" ] || [ "${PULL_REQUESTS}" = "write" ] || [ "${REPO}" != "${CURRENT_REPO}" ]; then source=app
           else source=github; fi
           echo "source=$source" >> "$GITHUB_OUTPUT"
           echo "task token source: $source"
@@ -238,12 +246,16 @@ jobs:
         run: |
           set -euo pipefail
           echo "token scope: contents=$CONTENTS pull_requests=$PULL_REQUESTS actions=$ACTIONS (source ${TOKEN_SOURCE:-unknown})"
-          if [ "$TOKEN_SOURCE" = "github" ] && { [ "$CONTENTS" = "write" ] || [ "$REPO" != "$CURRENT_REPO" ]; }; then
-            echo "::error::token source github cannot satisfy contents:write or a foreign repository" >&2
+          if [ "$TOKEN_SOURCE" = "github" ] && { [ "$CONTENTS" = "write" ] || [ "$PULL_REQUESTS" = "write" ] || [ "$REPO" != "$CURRENT_REPO" ]; }; then
+            echo "::error::token source github cannot satisfy contents:write, pull_requests:write or a foreign repository" >&2
             exit 1
           fi
           if [ "$CONTENTS" = "write" ] && [ -z "${TASK_TOKEN:-}" ]; then
             echo "::error::token_scope.contents=write requires the TASK_TOKEN secret (github.token is read-only here)" >&2
+            exit 1
+          fi
+          if [ "$PULL_REQUESTS" = "write" ] && [ -z "${TASK_TOKEN:-}" ]; then
+            echo "::error::token_scope.pull_requests=write requires the TASK_TOKEN secret (github.token is read-only here)" >&2
             exit 1
           fi
           if [ "$REPO" != "$CURRENT_REPO" ] && [ -z "${TASK_TOKEN:-}" ]; then
@@ -320,6 +332,9 @@ jobs:
       # Issue-прогон идёт прежней цепочкой: run_agent.sh -> run_chain.py.
       # Ключ слота вызывающий резолвит сам (как plan в agent.yml) и передаёт
       # уже как NVIDIA_API_KEY; шаблон не подменяет отсутствующий ключ.
+      # SUBQ_API_KEY -- первый маршрут цепочки: без него маршрут падает и
+      # прогон уходит на медленный fallback, поэтому вызывающий обязан его
+      # передать, если ждёт штатную цепочку.
       - name: Run agent chain (issue)
         id: chain_issue
         if: steps.validate.outputs.kind == 'issue'
@@ -328,6 +343,7 @@ jobs:
           ISSUE: ${{ steps.validate.outputs.issue }}
           BASE_SHA: ${{ steps.validate.outputs.base_sha }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           HERMES_TIMEOUT_SECONDS: "3600"
           HARNESS_CHAIN_BUDGET_SECONDS: ${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}
@@ -386,6 +402,7 @@ jobs:
           BASE_SHA: ${{ steps.validate.outputs.base_sha }}
           HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           HERMES_TIMEOUT_SECONDS: "3600"
           HARNESS_CHAIN_BUDGET_SECONDS: ${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}

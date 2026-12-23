@@ -154,6 +154,17 @@ class ValidSpecTest(unittest.TestCase):
         spec = task_spec.normalize_task_spec(pr_payload())
         self.assertTrue(spec["constraints"]["no_repeat_sha"])
 
+    def test_failed_pr_alias_is_pr_fix(self) -> None:
+        """План T128 зовёт стадию failed-PR: alias канонизируется в pr-fix."""
+        aliased = task_spec.normalize_task_spec(pr_payload("failed-pr"))
+        canonical = task_spec.normalize_task_spec(pr_payload())
+        self.assertEqual(aliased["kind"], "pr-fix")
+        self.assertEqual(aliased, canonical)
+        # Рендер prompt'а тоже одинаков: alias не второй формат.
+        self.assertEqual(
+            task_spec.build_context(aliased), task_spec.build_context(canonical)
+        )
+
 
 class ReviewFixCompatTest(unittest.TestCase):
     def test_flat_merger_spec_is_pr_fix(self) -> None:
@@ -576,6 +587,11 @@ class GarbageTest(unittest.TestCase):
     def test_wrong_kind(self) -> None:
         message = self.assert_rejected({"kind": "sentinel-kind-xyz", "repo": REPO})
         self.assertNotIn("sentinel-kind-xyz", message)
+
+    def test_issue_and_pr_together_rejected(self) -> None:
+        """Контракт {issue/pr}: оба сразу -- неоднозначность, не «PR к issue»."""
+        self.assert_rejected(pr_payload(issue=5), contains="issue must be null")
+        self.assert_rejected(issue_payload(pr=7), contains="pr must be null")
 
     def test_extra_write_token(self) -> None:
         self.assert_rejected(
@@ -1061,12 +1077,21 @@ class WorkflowContractTest(unittest.TestCase):
     def test_model_secrets_declared_optional(self) -> None:
         secrets = self.call.get("secrets") or {}
         self.assertLessEqual(
-            {"TASK_TOKEN", "NVIDIA_API_KEY"}, set(secrets)
+            {"TASK_TOKEN", "NVIDIA_API_KEY", "SUBQ_API_KEY"}, set(secrets)
         )
-        self.assertNotIn("SUBQ_API_KEY", secrets)
         for name, block in secrets.items():
             with self.subTest(secret=name):
                 self.assertFalse(block.get("required", False))
+
+    def test_chain_steps_receive_the_subq_key(self) -> None:
+        """Первый маршрут цепочки -- SubQ: ключ объявлен и доходит до шагов."""
+        steps = {step.get("name"): step for step in self.doc["jobs"]["task"]["steps"]}
+        for name in ("Run agent chain (issue)", "Run agent chain (issue-less)"):
+            with self.subTest(step=name):
+                self.assertEqual(
+                    (steps[name].get("env") or {}).get("SUBQ_API_KEY"),
+                    "${{ secrets.SUBQ_API_KEY }}",
+                )
 
     def test_app_secrets_declared_optional(self) -> None:
         secrets = self.call.get("secrets") or {}
@@ -1085,6 +1110,16 @@ class WorkflowContractTest(unittest.TestCase):
         )
         self.assertLess(validate, source)
         self.assertLess(source, checkout)
+
+    def test_token_source_covers_pull_requests_write(self) -> None:
+        """meta-review просит pull_requests:write -- github.token его не даёт."""
+        steps = {step.get("name"): step for step in self.doc["jobs"]["task"]["steps"]}
+        source = steps["Resolve task token source"]
+        self.assertEqual(
+            source["env"]["PULL_REQUESTS"],
+            "${{ steps.validate.outputs.pull_requests }}",
+        )
+        self.assertIn('"${PULL_REQUESTS}" = "write"', source["run"])
 
     def test_repo_scope_precedes_app_token(self) -> None:
         steps = self.doc["jobs"]["task"]["steps"]
@@ -1191,6 +1226,9 @@ class WorkflowContractTest(unittest.TestCase):
             "${{ steps.token_source.outputs.source }}",
         )
         self.assertIn('"$TOKEN_SOURCE" = "github"', step["run"])
+        # Обе write-области контракта, не только contents.
+        self.assertIn('"$CONTENTS" = "write"', step["run"])
+        self.assertIn('"$PULL_REQUESTS" = "write"', step["run"])
 
     def test_chain_never_sees_the_push_token(self) -> None:
         steps = self.doc["jobs"]["task"]["steps"]
