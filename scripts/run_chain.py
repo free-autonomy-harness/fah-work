@@ -100,6 +100,20 @@ ROUTE_IDLE_SECONDS = route_idle_seconds()
 # Upload harness output ещё успевает отдать артефакт). При жёстком убийстве
 # job'а по timeout-minutes артефакта не будет вообще — это худший исход.
 CHAIN_BUDGET_SECONDS = int(os.environ.get("HARNESS_CHAIN_BUDGET_SECONDS", "0"))
+# Строгий abort при исчерпании бюджета (pr-fix в task-runner.yml): цепочка
+# завершается ошибкой и НЕ публикует partial-работу как patch.diff. Иначе
+# мягкая остановка отдаёт exit=0 с частичным патчем, и PR-fix пушит
+# недоделанный head. Issue-режим оставляет прежнюю мягкую семантику.
+CHAIN_BUDGET_ABORT_ENV = "HARNESS_CHAIN_BUDGET_ABORT"
+
+
+def budget_abort_enabled(raw: str | None = None) -> bool:
+    """Строгий abort по бюджету: HARNESS_CHAIN_BUDGET_ABORT (1/true/yes/on)."""
+    value = os.environ.get(CHAIN_BUDGET_ABORT_ENV, "") if raw is None else raw
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+CHAIN_BUDGET_ABORT = budget_abort_enabled()
 HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
@@ -3358,6 +3372,19 @@ def run_harness2(
         ),
         "report": report,
     }
+    # Строгий abort (pr-fix): бюджет исчерпан до конца плана -- не публикуем
+    # даже удачного кандидата как финал, а честно падаем с накопленной
+    # статистикой. Без этого patch.diff мог уехать в push-head.
+    if budget_skipped and CHAIN_BUDGET_ABORT:
+        patch_path.unlink(missing_ok=True)
+        meta.update(
+            {
+                "status": "aborted",
+                "error": f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s)",
+                "budget_exhausted": True,
+            }
+        )
+        meta["harness2"]["budget_abort"] = True
     if meta["status"] == "success":
         winner_entry = next(
             (
@@ -3650,6 +3677,7 @@ def _main(argv: list[str] | None = None) -> int:
     # отличаем это от «модель не успела доделать» — такой результат отдаём
     # как частичный.
     gate_rejected = False
+    budget_exhausted = False
     chain_started = time.monotonic()
     for index, route in enumerate(available_routes):
         budget_left = 0
@@ -3659,6 +3687,7 @@ def _main(argv: list[str] | None = None) -> int:
                 # Мягкая остановка: до лимита job'а ещё есть время, значит
                 # артефакт успеет загрузиться, а накопленная работа — попасть
                 # в partial-патч.
+                budget_exhausted = True
                 log(
                     f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s), "
                     f"stopping before route {route['name']}"
@@ -3882,6 +3911,33 @@ def _main(argv: list[str] | None = None) -> int:
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         log("all routes failed and patch was rejected by gate — nothing to publish")
+        return 1
+
+    # Строгий abort (pr-fix): бюджет исчерпан -- это ошибка, а не повод
+    # публиковать недоделанный патч. Накопленная работа остаётся только
+    # диагностическим patch-partial-final.patch (как при gate-reject), а
+    # patch.diff удаляется: push-head шаг требует success и не выполнится.
+    if budget_exhausted and CHAIN_BUDGET_ABORT:
+        patch_path.unlink(missing_ok=True)
+        meta.update(
+            {
+                "status": "aborted",
+                "error": f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s)",
+                "budget_exhausted": True,
+            }
+        )
+        meta["subagents"] = load_subagent_stats(out_dir)
+        partial = save_partial_patch(base, workspace, out_dir, "final")
+        if partial:
+            meta["partial_patch"] = partial["path"]
+            meta["partial_files"] = partial["files"]
+        (out_dir / "meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        log(
+            f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s): aborting "
+            "without publishing a patch"
+        )
         return 1
 
     partial = save_partial_patch(base, workspace, out_dir, "final")

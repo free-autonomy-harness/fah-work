@@ -1,0 +1,87 @@
+"""task-runner.yml: бюджет цепочки по виду задачи.
+
+Живой инцидент: run 51340417912, job agent-run с 13:11Z -- review-fix
+(pr-fix) висел часами при дефолтном бюджете 19800s, сжигая провайдерные
+попытки. pr-fix обязан получать короткий бюджет с явным abort; issue-режим
+сохраняет прежний дефолт.
+"""
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+TASK_RUNNER = ROOT / ".github" / "workflows" / "task-runner.yml"
+
+
+def load() -> dict:
+    return yaml.safe_load(TASK_RUNNER.read_text(encoding="utf-8")) or {}
+
+
+def steps_by_id(doc: dict) -> dict[str, dict]:
+    steps = doc["jobs"]["task"]["steps"]
+    return {step["id"]: step for step in steps if step.get("id")}
+
+
+class TaskRunnerChainBudgetTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.doc = load()
+        self.steps = steps_by_id(self.doc)
+
+    def test_pr_fix_budget_is_shorter_than_default(self) -> None:
+        env = self.steps["budget"]["env"]
+        self.assertIn("HARNESS_PR_FIX_CHAIN_BUDGET_SECONDS", env["PR_FIX_BUDGET"])
+        self.assertIn("HARNESS_CHAIN_BUDGET_SECONDS", env["DEFAULT_BUDGET"])
+        pr_fix = int(re.search(r"\|\|\s*'(\d+)'", env["PR_FIX_BUDGET"]).group(1))
+        default = int(re.search(r"\|\|\s*'(\d+)'", env["DEFAULT_BUDGET"]).group(1))
+        self.assertEqual(pr_fix, 3600)
+        self.assertEqual(default, 19800)
+        self.assertLess(pr_fix, default)
+
+    def test_budget_step_only_skips_issue_kind(self) -> None:
+        self.assertEqual(
+            self.steps["budget"]["if"], "steps.validate.outputs.kind != 'issue'"
+        )
+
+    def test_pr_fix_selects_short_budget_and_strict_abort(self) -> None:
+        script = self.steps["budget"]["run"]
+        self.assertIn('if [ "$KIND" = "pr-fix" ]', script)
+        self.assertIn('budget="$PR_FIX_BUDGET"', script)
+        self.assertIn("strict=1", script)
+        # Мусор/ноль в vars не должен молча становиться бюджетом.
+        self.assertIn("*[!0-9]*", script)
+        self.assertIn('"$budget" -le 0', script)
+
+    def test_issue_less_chain_uses_resolved_budget_and_abort(self) -> None:
+        env = self.steps["chain_noissue"]["env"]
+        self.assertEqual(
+            env["HARNESS_CHAIN_BUDGET_SECONDS"], "${{ steps.budget.outputs.budget }}"
+        )
+        self.assertEqual(
+            env["HARNESS_CHAIN_BUDGET_ABORT"], "${{ steps.budget.outputs.strict }}"
+        )
+
+    def test_issue_chain_budget_is_unchanged(self) -> None:
+        env = self.steps["chain_issue"]["env"]
+        self.assertEqual(
+            env["HARNESS_CHAIN_BUDGET_SECONDS"],
+            "${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}",
+        )
+        self.assertNotIn("HARNESS_CHAIN_BUDGET_ABORT", env)
+        self.assertNotIn("HARNESS_PR_FIX_CHAIN_BUDGET_SECONDS", str(env))
+
+    def test_push_head_requires_chain_success(self) -> None:
+        """Abort (exit!=0) не патчит PR: push-шаг без always() и только success."""
+        steps = self.doc["jobs"]["task"]["steps"]
+        push = next(s for s in steps if s.get("name") == "Push new head (PR kinds)")
+        condition = str(push.get("if") or "")
+        self.assertIn("steps.chain_noissue.outcome == 'success'", condition)
+        self.assertNotIn("always()", condition)
+        self.assertNotIn("failure()", condition)
+
+
+if __name__ == "__main__":
+    unittest.main()
