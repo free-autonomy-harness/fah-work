@@ -1293,7 +1293,8 @@ def review_with_fallback(
     # Half-open: модель с открытым breaker'ом снова доступна после cooldown.
     # breaker_rounds растит cooldown при повторном открытии, given_up хранит
     # модели, чей half-open исход был не про доступность провайдера (их не
-    # ретраим), exhausted_all включает режим «все модели открыты».
+    # ретраим), exhausted_all включает режим half-open только когда ВСЕ
+    # доступные модели реально исчерпаны (открыты/пробованы/retired).
     breaker_open_until: dict[str, float] = {}
     breaker_rounds: dict[str, int] = {}
     given_up: set[str] = set()
@@ -1316,9 +1317,29 @@ def review_with_fallback(
             )
         )
 
+    def _all_models_exhausted() -> bool:
+        """Все доступные модели реально исчерпаны, а не только первая открытая.
+
+        Модель исчерпана, если она retired, открыта breaker'ом или уже
+        пробована в этом проходе. Пока есть непробованная модель, half-open
+        не включается: цепь обязана сначала дойти до неё.
+        """
+        for raw in models:
+            candidate = raw.strip()
+            if not candidate or candidate in retired:
+                continue
+            if candidate in breaker_open_until or candidate in tried:
+                continue
+            return False
+        return True
+
     for model_index, model in enumerate(models):
         model = model.strip()
         if not model or model in retired:
+            continue
+        if model in breaker_open_until:
+            # Breaker открыт: повтор этой модели — только в half-open фазе,
+            # после cooldown (не обходим breaker дублем в списке моделей).
             continue
         if _now() >= deadline:
             errors.append(f"{model}: not tried (budget exhausted)")
@@ -1398,17 +1419,12 @@ def review_with_fallback(
                             f"trying next model {remaining_models[0]}",
                             file=sys.stderr,
                         )
-                        opened = True
-                        break
-                    # Все оставшиеся модели опробованы/открыты/retired: не
-                    # обрываем review сразу, а уходим в half-open retry
-                    # (cooldown + повторные попытки в пределах бюджета).
-                    print(
-                        f"[test-user] breaker open for {model}: "
-                        "no untried models left -> half-open retry",
-                        file=sys.stderr,
-                    )
-                    exhausted_all = True
+                    else:
+                        print(
+                            f"[test-user] breaker open for {model}: "
+                            "no further untried models in this pass",
+                            file=sys.stderr,
+                        )
                     opened = True
                     break
                 if kind != "retryable" or attempt == REVIEW_ATTEMPTS:
@@ -1438,13 +1454,21 @@ def review_with_fallback(
                 break
             return content, model, errors
         if opened:
-            if exhausted_all:
-                break
             continue
         errors.append(f"{model}: {_summarize_attempts(notes) or 'failed'}")
         print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
-    # Half-open: все доступные модели были открыты breaker'ом. Вместо
-    # мгновенного abort ждём cooldown и пробуем снова (breaker полуоткрыт),
+    # Half-open включается ТОЛЬКО когда все доступные модели реально
+    # исчерпаны: каждая retired, открыта breaker'ом или уже пробована.
+    # Открытие одной модели при непробованных соседях half-open не запускает.
+    exhausted_all = bool(breaker_open_until) and _all_models_exhausted()
+    if exhausted_all:
+        print(
+            "[test-user] all models exhausted or circuit-open: "
+            f"starting half-open retries (budget left "
+            f"{max(0.0, deadline - _now()):.0f}s)",
+            file=sys.stderr,
+        )
+    # Half-open: ждём cooldown и пробуем снова (breaker полуоткрыт),
     # пока хватает общего review-бюджета. Каждая попытка логируется.
     while exhausted_all and breaker_open_until:
         candidates = [

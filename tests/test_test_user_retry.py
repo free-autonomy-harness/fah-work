@@ -408,10 +408,12 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
     def test_two_consecutive_503_open_only_that_model_and_next_succeeds(self) -> None:
         # Per-model: 2 подряд 503 у a открывают ТОЛЬКО a (её оставшиеся
         # попытки не жжём), цепь идёт к b, успех b даёт вердикт без abort.
-        transport, (content, used, errors) = self.run_chain(
-            [_http_error(503, '{"detail": "service down"}'), _http_error(503), "ok"],
-            models=("a", "b", "c"),
-        )
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            transport, (content, used, errors) = self.run_chain(
+                [_http_error(503, '{"detail": "service down"}'), _http_error(503), "ok"],
+                models=("a", "b", "c"),
+            )
         self.assertEqual((content, used), ("ok", "b"))
         self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
         self.assertEqual(len(errors), 1)
@@ -419,6 +421,8 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertIn("HTTP 503", errors[0])
         # Один backoff между попытками a; после открытия breaker'а a sleep нет.
         self.assertEqual(self.clock.sleeps, [2.0])
+        # Пока есть непробованная модель b, half-open не включается.
+        self.assertNotIn("half-open", stderr.getvalue())
 
     # 2
     def test_single_503_keeps_normal_retry_path(self) -> None:
@@ -440,6 +444,9 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         )
         message = str(exc)
         calls = [call["model"] for call in transport.calls]
+        # Основной проход идёт по ВСЕЙ цепи до half-open: каждая модель
+        # получает свои попытки прежде, чем начнутся cooldown-retry.
+        self.assertEqual(calls[:8], ["a", "a", "b", "b", "c", "c", "d", "d"])
         self.assertIn("timeout", message)
         self.assertIn("circuit breaker", message)
         self.assertIn("consecutive failures:", message)
