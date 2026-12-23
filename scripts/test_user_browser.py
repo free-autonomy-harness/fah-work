@@ -31,7 +31,9 @@
 
 Артефакты (в ``--out-dir``, рядом с ledger/dedup/findings):
 - ``test-user-browser-trace.jsonl`` — по строке на шаг;
-- ``test-user-browser-manifest.json`` — итог сессии;
+- ``test-user-browser-manifest.json`` — итог сессии, включая ``evidence[]``
+  (T40-c): по записи на реальный шаг click/scroll/back/stop со ссылками на
+  строку трассы и скриншот, в форме ``dict[str, str]`` для дедупа test-user;
 - ``browser-steps/step-NNN.png`` — скриншот каждого шага.
 
 Exit code: 0 — чистый stop/max_steps; 2 — любая ошибка (класс в артефактах).
@@ -80,6 +82,10 @@ TRACE_NAME = "test-user-browser-trace.jsonl"
 MANIFEST_NAME = "test-user-browser-manifest.json"
 STEPS_DIR = "browser-steps"
 ISSUE_CREATION_NOTE = "none (browser evidence only; recreate/dedup owned by T38/T40)"
+# T40-c: evidence[] is filled only by real user-facing steps. The start goto is
+# session bootstrap, not a witness of what the user saw.
+EVIDENCE_CHECKED_VIA = "browser"
+EVIDENCE_ACTIONS = ("click", "scroll", "back", "stop")
 
 # Подсказки credential/destructive в селекторах/целях: даже поверх закрытого
 # allowlist действий (нет type/submit/fill) блокируем явные намёки.
@@ -745,6 +751,54 @@ class NvidiaDecisionModel(DecisionModel):
 # ---------------------------------------------------------------------------
 
 
+def step_evidence(
+    record: dict[str, Any], *, trace_name: str = TRACE_NAME
+) -> dict[str, str] | None:
+    """Одна запись ``evidence[]`` для реального browser-шага (T40-c) или None.
+
+    Evidence — свидетельство, а не догадка: запись даёт только шаг, который
+    действительно исполнился (успешный click/scroll/back/stop). Стартовый
+    ``goto`` — бутстрап сессии, а шаг с ошибкой ничего не доказывает о том,
+    что увидел пользователь; оба исключены. Значения — только строки
+    (контракт ``Disposition.evidence`` = ``tuple[dict[str, str], ...]``),
+    свободный текст проходит через :func:`scrub`.
+    """
+    if not isinstance(record, dict):
+        return None
+    action = str(record.get("action") or "")
+    if action not in EVIDENCE_ACTIONS or record.get("result") != "ok":
+        return None
+    try:
+        step_no = int(record.get("step"))
+    except (TypeError, ValueError):
+        return None
+    observation = record.get("observation")
+    url = ""
+    if isinstance(observation, dict):
+        url = record_url(str(observation.get("url") or ""))
+    return {
+        "checked_via": EVIDENCE_CHECKED_VIA,
+        "step": str(step_no),
+        "action": action,
+        "target": scrub(str(record.get("target") or "")),
+        "url": url,
+        "screenshot": str(record.get("screenshot") or ""),
+        "trace": f"{trace_name}:{step_no}",
+    }
+
+
+def collect_evidence(
+    steps: Sequence[dict[str, Any]], *, trace_name: str = TRACE_NAME
+) -> list[dict[str, str]]:
+    """``evidence[]`` всей сессии: записи реальных шагов в порядке трассы."""
+    evidence: list[dict[str, str]] = []
+    for record in steps or ():
+        item = step_evidence(record, trace_name=trace_name)
+        if item is not None:
+            evidence.append(item)
+    return evidence
+
+
 def new_manifest(
     *,
     live_url: str,
@@ -761,6 +815,7 @@ def new_manifest(
         "max_steps": max_steps,
         "model": model_name,
         "steps": 0,
+        "evidence": [],
         "steps_dir": STEPS_DIR,
         "trace_path": TRACE_NAME,
         "actions_seen": {},
@@ -901,9 +956,13 @@ def run_browser_session(
 
     with trace_path.open("w", encoding="utf-8") as trace_f:
 
+        trace_records: list[dict[str, Any]] = []
+
         def write_step(record: dict[str, Any]) -> None:
-            trace_f.write(json.dumps(redact_obj(record), ensure_ascii=False) + "\n")
+            safe = redact_obj(record)
+            trace_f.write(json.dumps(safe, ensure_ascii=False) + "\n")
             trace_f.flush()
+            trace_records.append(safe)
 
         obs: dict[str, Any] | None = None
         shot: bytes | None = None
@@ -1017,6 +1076,9 @@ def run_browser_session(
 
     manifest["stopped_reason"] = stopped
     manifest["error"] = error
+    # T40-c: evidence из тех же записей, что легли в трассу (никаких шагов
+    # «по догадке»); поле есть всегда, пустой список при отсутствии шагов.
+    manifest["evidence"] = collect_evidence(trace_records)
     manifest["finished_at"] = _utc_now()
     manifest["ok"] = error is None and stopped in ("model_stop", "max_steps_reached")
     manifest_path = out_dir / MANIFEST_NAME

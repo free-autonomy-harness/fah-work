@@ -51,13 +51,10 @@ def log(message: str) -> None:
 
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
-# Kimi и nemotron-3.5-super-vl-120b убраны из allowlist 2026-12-21: владелец
-# вернул целевой стек minimax → inkling-2-small → mistral → glm
-# (роль аварийного nemotron-резерва отдана kilo-маршруту, который пока
-# не подключён — endpoint не заведён в контуре).
-NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
-NVIDIA_MINIMAX_M31_FLASH = "minimaxai/minimax-m3.1-flash"
-NVIDIA_INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
+# Единственная NVIDIA-модель харнеса (решение владельца 2026-12-22): все
+# NVIDIA-маршруты сведены к Nemotron. Чужой NVIDIA model id в цепочке
+# отклоняется на валидации (ChainError), а не пропускается молча.
+NVIDIA_NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
@@ -135,11 +132,7 @@ RSYNC_EXCLUDES = [
     "--exclude", ".harness-subagents/",
 ]
 
-ALLOWED_NVIDIA_MODELS = {
-    NVIDIA_GLM53_FLASH,
-    NVIDIA_MINIMAX_M31_FLASH,
-    NVIDIA_INKLING_2_SMALL,
-}
+ALLOWED_NVIDIA_MODELS = {NVIDIA_NEMOTRON}
 
 # FreeLLMAPI / любой OpenAI-compatible роутер (напр. http://localhost:3001/v1).
 # Провайдер в манифесте при этом — ярлык "freellmapi"/"openai": Hermes для

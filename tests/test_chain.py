@@ -26,6 +26,19 @@ import run_chain  # noqa: E402
 import smoke_model  # noqa: E402
 
 
+# Снятые с эксплуатации NVIDIA id (решение владельца 2026-12-22: единственная
+# NVIDIA-модель харнеса — Nemotron). Ни цепочка, ни allowlist не должны
+# принимать их обратно незаметно.
+RETIRED_NVIDIA_MODELS = (
+    "z-ai/glm-5.3-flash",
+    "minimaxai/minimax-m3.1-flash",
+    "thinkingmachines/inkling-2-small",
+    "moonshotai/kimi-k3.1-pro",
+    "nvidia/nemotron-3-ultra-550b-a55b",
+    "mistralai/mistral-large-4-1t-a52b",
+)
+
+
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -39,55 +52,32 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        # Целевой стек владельца (2026-12-21): minimax → inkling → mistral →
-        # glm (glm — последний, «пока не используем», резерв). Сторонние
-        # upstream'ы идут только через FreeLLMAPI отдельным решением (model
-        # auto). Kilo (nemotron-3.5-super-vl:free) не подключён: нет endpoint'а.
-        self.assertEqual(len(chain), 4)
+        # Канон владельца (2026-12-22): прямой SubQ + единственный
+        # NVIDIA-маршрут Nemotron. Точные параметры маршрутов пинит guard
+        # Nemotron-PR (tests/test_nemotron_chain_guard.py); здесь — валидность
+        # и то, что чужие модели не вернулись.
         self.assertEqual(
             [r["name"] for r in chain],
-            [
-                "minimax-m3.1-flash-nvidia",
-                "inkling-2-small-nvidia",
-                "mistral-large-4",
-                "glm-5.3-flash-nvidia",
-            ],
+            ["subq-savant-1.4-direct", "nemotron-super-vl-nvidia"],
         )
+        self.assertEqual([r["provider"] for r in chain], ["subq", "nvidia"])
         self.assertEqual(
-            [r["provider"] for r in chain],
-            ["nvidia", "nvidia", "mistral", "nvidia"],
-        )
-        self.assertEqual(
-            [r["key_env"] for r in chain],
-            ["NVIDIA_API_KEY", "NVIDIA_API_KEY", "MISTRAL_API_KEY_1", "NVIDIA_API_KEY"],
+            [r["key_env"] for r in chain], ["SUBQ_API_KEY", "NVIDIA_API_KEY"]
         )
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
-        self.assertEqual(len(nvidia_routes), 3)
-        self.assertEqual(
-            [r["model"] for r in chain],
-            [
-                run_chain.NVIDIA_MINIMAX_M31_FLASH,
-                run_chain.NVIDIA_INKLING_2_SMALL,
-                "mistral-large-4",
-                run_chain.NVIDIA_GLM53_FLASH,
-            ],
-        )
-        # glm — последний (резерв), не первый.
-        self.assertEqual(chain[-1]["name"], "glm-5.3-flash-nvidia")
-        self.assertNotEqual(chain[0]["name"], "glm-5.3-flash-nvidia")
-        self.assertEqual(
-            [r["timeout_seconds"] for r in chain],
-            [3300, 3300, 2400, 3300],
-        )
+        self.assertEqual(len(nvidia_routes), 1)
+        self.assertEqual(nvidia_routes[0]["model"], run_chain.NVIDIA_NEMOTRON)
+        for route in chain:
+            self.assertNotIn(route["model"], RETIRED_NVIDIA_MODELS)
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
         """Сумма бюджетов маршрутов должна влезать в лимит job'а.
 
         Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
-        выполняется, и вся работа пропадает без артефакта. 4 маршрута
-        (minimax 55 мин + inkling 55 + mistral 40 + glm 55 = 205 мин)
-        влезают в 360-мин job и в бюджет цепочки (лимит минус 20 мин
-        запаса): последний fallback не теряется даже в худшем случае.
+        выполняется, и вся работа пропадает без артефакта. Сумма бюджетов
+        маршрутов любого штатного chain-файла должна влезать в 360-мин job и
+        в бюджет цепочки (лимит минус 20 мин запаса): последний fallback
+        не теряется даже в худшем случае.
         """
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
@@ -149,7 +139,7 @@ class ChainTest(unittest.TestCase):
             prompt_file.write_text("do the task", encoding="utf-8")
             chain_file = root / "chain.json"
             chain_file.write_text(json.dumps([{
-                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]), encoding="utf-8")
             argv = [
@@ -460,18 +450,11 @@ class ChainTest(unittest.TestCase):
 
     def test_nvidia_allowed_models(self) -> None:
         allowed = run_chain.ALLOWED_NVIDIA_MODELS
-        self.assertIn(run_chain.NVIDIA_GLM53_FLASH, allowed)
-        self.assertIn(run_chain.NVIDIA_MINIMAX_M31_FLASH, allowed)
-        self.assertIn(run_chain.NVIDIA_INKLING_2_SMALL, allowed)
-        # Целевой стек владельца (2026-12-21): kimi и NVIDIA nemotron убраны
-        # из allowlist по решению владельца.
-        self.assertNotIn("moonshotai/kimi-k3.1-pro", allowed)
-        self.assertNotIn("nvidia/nemotron-3.5-super-vl-120b-a12b", allowed)
-        self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b", allowed)
-        # Mistral Large 4 снят провайдером (410 Gone): NVIDIA-маршрут не
-        # должен вернуться в allowlist незаметно.
-        self.assertNotIn("mistralai/mistral-large-4-1t-a52b", allowed)
-        self.assertEqual(len(allowed), 3)
+        # Ровно одна NVIDIA-модель: Nemotron (владелец 2026-12-22).
+        self.assertEqual(allowed, {run_chain.NVIDIA_NEMOTRON})
+        self.assertEqual(allowed, {"nvidia/nemotron-3.5-super-vl-120b-a12b"})
+        for retired in RETIRED_NVIDIA_MODELS:
+            self.assertNotIn(retired, allowed)
 
     def test_nvidia_disallowed_model_rejected(self) -> None:
         chain = [
@@ -489,7 +472,7 @@ class ChainTest(unittest.TestCase):
         route = {
             "name": "nvidia",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=True):
@@ -537,7 +520,7 @@ class ChainTest(unittest.TestCase):
         route = {
             "name": "nvidia",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         cmd = run_chain.docker_command(
@@ -563,7 +546,7 @@ class ChainTest(unittest.TestCase):
         route = {
             "name": "nvidia",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         cmd = run_chain.docker_command(
@@ -587,7 +570,7 @@ class ChainTest(unittest.TestCase):
             route = {
                 "name": "nvidia",
                 "provider": "nvidia",
-                "model": run_chain.NVIDIA_GLM53_FLASH,
+                "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY",
             }
             cmd = run_chain.docker_command(
@@ -2167,7 +2150,7 @@ class ChainTest(unittest.TestCase):
                 smoke_model, "preflight_route", return_value={"exit": 0, "error": None}
             ):
                 rc = smoke_model.main([
-                    "--route", "minimax-m3.1-flash-nvidia", "--preflight",
+                    "--route", "nemotron-super-vl-nvidia", "--preflight",
                     "--json-out", str(result_path),
                 ])
             self.assertEqual(rc, 0)
@@ -2226,7 +2209,7 @@ class ChainTest(unittest.TestCase):
         route = {
             "name": "slow",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
             "preflight_params": {"max_tokens": 128},
         }
@@ -2244,7 +2227,7 @@ class ChainTest(unittest.TestCase):
         route = {
             "name": "empty",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         completed = subprocess.CompletedProcess(
@@ -2333,14 +2316,14 @@ class ChainTest(unittest.TestCase):
                 {
                     "name": "down",
                     "provider": "nvidia",
-                    "model": run_chain.NVIDIA_MINIMAX_M31_FLASH,
+                    "model": run_chain.NVIDIA_NEMOTRON,
                     "key_env": "NVIDIA_API_KEY",
                     "timeout_seconds": 7200,
                 },
                 {
                     "name": "alive",
                     "provider": "nvidia",
-                    "model": run_chain.NVIDIA_GLM53_FLASH,
+                    "model": run_chain.NVIDIA_NEMOTRON,
                     "key_env": "NVIDIA_API_KEY",
                     "timeout_seconds": 3600,
                 },
@@ -2405,14 +2388,14 @@ class ChainTest(unittest.TestCase):
                 {
                     "name": "first",
                     "provider": "nvidia",
-                    "model": run_chain.NVIDIA_MINIMAX_M31_FLASH,
+                    "model": run_chain.NVIDIA_NEMOTRON,
                     "key_env": "NVIDIA_API_KEY",
                     "timeout_seconds": 7200,
                 },
                 {
                     "name": "second",
                     "provider": "nvidia",
-                    "model": run_chain.NVIDIA_GLM53_FLASH,
+                    "model": run_chain.NVIDIA_NEMOTRON,
                     "key_env": "NVIDIA_API_KEY",
                     "timeout_seconds": 3600,
                 },
@@ -2477,7 +2460,7 @@ class ChainTest(unittest.TestCase):
             prompt.write_text("task")
             chain_file = root / "chain.json"
             chain_file.write_text(json.dumps([{
-                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]))
             argv = [
@@ -2515,7 +2498,7 @@ class ChainTest(unittest.TestCase):
             prompt_file.write_text("do the task", encoding="utf-8")
             chain_file = root / "chain.json"
             chain_file.write_text(json.dumps([{
-                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]), encoding="utf-8")
 
@@ -2835,7 +2818,7 @@ class ChainTest(unittest.TestCase):
             prompt.write_text("task")
             chain_file = root / "chain.json"
             chain_file.write_text(json.dumps([{
-                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]))
             argv = [
@@ -2882,7 +2865,7 @@ class ChainTest(unittest.TestCase):
             prompt_file.write_text("do the task", encoding="utf-8")
             chain_file = root / "chain.json"
             chain_file.write_text(json.dumps([{
-                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]), encoding="utf-8")
 

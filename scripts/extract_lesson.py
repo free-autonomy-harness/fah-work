@@ -65,7 +65,10 @@ import structured_memory  # noqa: E402  # единственный источн�
 from redact import redact  # noqa: E402
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_MODEL = "minimaxai/minimax-m3.1-flash"
+# Единственная NVIDIA-модель харнеса (владелец 2026-12-22); канон id —
+# run_chain.NVIDIA_NEMOTRON. Литерал, а не импорт: extract_lesson не должен
+# тянуть весь chain-runner ради одной строки.
+DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
 DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
@@ -847,7 +850,7 @@ def extract_lesson(
 
 
 def resolve_model(explicit: str = "") -> str:
-    """Модель: --model > LESSON_MODEL > дефолт MiniMax M3.1 Flash."""
+    """Модель: --model > LESSON_MODEL > дефолт Nemotron (DEFAULT_MODEL)."""
     return (
         explicit.strip()
         or os.environ.get("LESSON_MODEL", "").strip()

@@ -1,23 +1,22 @@
-"""Целевой стек владельца (2026-12-22): minimax → inkling → mistral → glm.
+"""Канон цепочки владельца (2026-12-22): subq-savant-1.4-direct + nemotron.
 
 Контракт:
 - в харнесе два агрегатора, NVIDIA и FreeLLMAPI; сторонние upstream'ы
   подключаются только внутри FreeLLMAPI, отдельными провайдерами харнеса не
   бывают. deepseek через FreeLLMAPI (model auto) — отдельное решение:
   scripts/model_chain.freellmapi.json при llm: freellmapi;
-- порядок цепочки закреплён владельцем: minimax → inkling-2-small →
-  mistral-large-4 → glm (glm — последний, «пока не используем», резерв);
-  kilo не подключён (см. ниже);
-- прямой провайдер mistral ходит на свой endpoint
-  (DIRECT_PROVIDER_ENDPOINTS в scripts/run_chain.py), а не на
-  HERMES_BASE_URL и не через FreeLLMAPI;
+- порядок цепочки закреплён владельцем: сначала прямой SubQ
+  (subq-savant-1.4-direct), затем единственный NVIDIA-маршрут
+  nemotron-super-vl-nvidia; kilo не подключён (см. ниже);
+- прямой провайдер mistral остаётся поддержанным в run_chain
+  (DIRECT_PROVIDER_ENDPOINTS) и ходит на свой endpoint, а не на
+  HERMES_BASE_URL и не через FreeLLMAPI; в боевой цепочке его больше нет;
 - нет ключа маршрута → preflight падает, цепочка идёт к следующему маршруту,
   чужой ключ не подставляется (key_env зафиксирован в валидаторе);
 - kilo (kilo/nvidia/nemotron-3.5-super-vl:free) осознанно НЕ в цепочке:
   в контуре нет endpoint'а kilo (нет провайдера в provider_smoke.py, нет
   секретов в workflow). Включение — отдельное решение: нужен endpoint
-  (сейчас его нет, выдумывать нельзя) + секрет KILO_API_KEY; kilo подключается
-  ПОСЛЕДНИМ аварийным резервом (после glm).
+  (сейчас его нет, выдумывать нельзя) + секрет KILO_API_KEY.
 """
 from __future__ import annotations
 
@@ -61,16 +60,16 @@ class OwnerStackOrderTest(unittest.TestCase):
         self.assertEqual(
             [(r["name"], r["provider"], r["key_env"]) for r in CHAIN],
             [
-                ("minimax-m3.1-flash-nvidia", "nvidia", "NVIDIA_API_KEY"),
-                ("inkling-2-small-nvidia", "nvidia", "NVIDIA_API_KEY"),
-                ("mistral-large-4", "mistral", "MISTRAL_API_KEY_1"),
-                ("glm-5.3-flash-nvidia", "nvidia", "NVIDIA_API_KEY"),
+                ("subq-savant-1.4-direct", "subq", "SUBQ_API_KEY"),
+                ("nemotron-super-vl-nvidia", "nvidia", "NVIDIA_API_KEY"),
             ],
         )
 
-    def test_glm_is_last_reserve_not_first(self) -> None:
-        self.assertEqual(CHAIN[-1]["name"], "glm-5.3-flash-nvidia")
-        self.assertNotEqual(CHAIN[0]["name"], "glm-5.3-flash-nvidia")
+    def test_single_nvidia_route_is_nemotron(self) -> None:
+        nvidia = [r for r in CHAIN if r["provider"] == "nvidia"]
+        self.assertEqual(len(nvidia), 1)
+        self.assertEqual(nvidia[0]["name"], "nemotron-super-vl-nvidia")
+        self.assertEqual(nvidia[0]["model"], run_chain.NVIDIA_NEMOTRON)
 
     def test_no_nvidia_mistral_route(self) -> None:
         """NVIDIA-хост mistral-large-4 мёртв (410 Gone) — обратно не добавлять."""
@@ -94,7 +93,12 @@ class OwnerStackOrderTest(unittest.TestCase):
             run_chain.DIRECT_PROVIDER_KEY_ENVS,
             {"mistral": "MISTRAL_API_KEY_1"},
         )
-        self.assertLessEqual({r["provider"] for r in CHAIN}, {"nvidia", "mistral"})
+        # В цепочке нет провайдеров сверх известных: nvidia/subq плюс
+        # задекларированные direct-провайдеры.
+        self.assertLessEqual(
+            {r["provider"] for r in CHAIN} - {"nvidia", "subq"},
+            set(run_chain.DIRECT_PROVIDER_ENDPOINTS),
+        )
 
     def test_router_models_go_through_freellmapi_chain(self) -> None:
         """deepseek через FreeLLMAPI (model auto) — отдельное решение, не direct-маршрут."""
@@ -128,9 +132,9 @@ class DirectProviderTest(unittest.TestCase):
     def test_missing_direct_key_skips_to_next_route(self) -> None:
         """Нет ключа у direct-маршрута → preflight-skip, следующий маршрут реально выполняется."""
         nvidia = {
-            "name": "minimax-m3.1-flash-nvidia",
+            "name": "nemotron-super-vl-nvidia",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_MINIMAX_M31_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
             "timeout_seconds": 60,
             "preflight_params": {"max_tokens": 16},
@@ -188,9 +192,9 @@ class DirectProviderTest(unittest.TestCase):
                     "--base-sha", "a" * 40,
                 ])
             self.assertEqual(code, 0)
-            self.assertEqual(tried, ["minimax-m3.1-flash-nvidia"])
+            self.assertEqual(tried, ["nemotron-super-vl-nvidia"])
             meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
-            self.assertEqual(meta["route"], "minimax-m3.1-flash-nvidia")
+            self.assertEqual(meta["route"], "nemotron-super-vl-nvidia")
             preflights = [a for a in meta["attempts"] if a.get("kind") == "preflight"]
             self.assertEqual(preflights[0]["route"], "mistral-large-4")
             self.assertIn("MISTRAL_API_KEY_1", str(preflights[0].get("error")))

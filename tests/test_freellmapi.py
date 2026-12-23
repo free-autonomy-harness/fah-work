@@ -137,7 +137,7 @@ class DockerCommandTest(unittest.TestCase):
         nvidia = {
             "name": "n",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         cmd = self._cmd({"HERMES_BASE_URL": ""}, nvidia)
@@ -150,7 +150,7 @@ class DockerCommandTest(unittest.TestCase):
         nvidia = {
             "name": "n",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1"}, nvidia)
