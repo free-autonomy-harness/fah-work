@@ -19,6 +19,7 @@ import base64
 import datetime
 import json
 import os
+import random
 import re
 import socket
 import subprocess
@@ -940,6 +941,33 @@ REVIEW_BREAKER_THRESHOLD = int(_env_number(
     ("HARNESS_REVIEW_BREAKER_THRESHOLD", "HARNESS_TEST_USER_BREAKER_THRESHOLD"),
     2, low=0, high=10,
 ))
+# Half-open: когда breaker открыт у ВСЕХ доступных моделей, цепь не обрывается
+# сразу, а ждёт cooldown и пробует модель снова. Cooldown растёт экспоненциально
+# от базы до потолка (+jitter), каждая попытка ограничена общим review-бюджетом.
+BREAKER_COOLDOWN_SECONDS = _env_number(
+    ("HARNESS_REVIEW_BREAKER_COOLDOWN_SECONDS", "HARNESS_TEST_USER_BREAKER_COOLDOWN"),
+    30.0, low=1.0, high=600.0,
+)
+BREAKER_COOLDOWN_CAP_SECONDS = _env_number(
+    ("HARNESS_REVIEW_BREAKER_COOLDOWN_CAP_SECONDS",
+     "HARNESS_TEST_USER_BREAKER_COOLDOWN_CAP"),
+    300.0, low=1.0, high=1200.0,
+)
+# Доля положительного jitter'а: 0..20% сверху, чтобы retry-раунды не совпадали.
+BREAKER_COOLDOWN_JITTER = 0.2
+
+
+def _breaker_cooldown(round_no: int) -> float:
+    """Cooldown открытого breaker'а: exp от базы, потолок, положительный jitter.
+
+    round_no — сколько раз breaker этой модели уже переоткрывался (>=1).
+    Jitter только добавляет время, поэтому тесты с random()=0 детерминированы.
+    """
+    exponent = max(0, round_no - 1)
+    capped = min(
+        BREAKER_COOLDOWN_CAP_SECONDS, BREAKER_COOLDOWN_SECONDS * (2 ** exponent)
+    )
+    return capped + capped * BREAKER_COOLDOWN_JITTER * random.random()
 
 
 def _now() -> float:
@@ -1098,6 +1126,8 @@ def _render_breaker_error(
     models: int,
     budget: float,
     threshold: int,
+    half_open_attempts: int = 0,
+    budget_exhausted: bool = False,
 ) -> str:
     lines = [
         f"review chain aborted: circuit breaker open after {threshold} consecutive "
@@ -1106,11 +1136,23 @@ def _render_breaker_error(
     ]
     lines.extend(f"  {error}" for error in errors)
     lines.append(f"  consecutive failures: {_summarize_attempts(failures)}")
-    lines.append(
+    if half_open_attempts:
+        lines.append(
+            f"  half-open retries: {half_open_attempts} attempt(s) after cooldown"
+        )
+    hint = (
         "hint: provider NVIDIA is unavailable (repeated 5xx/timeouts) and every "
-        "remaining model is open or exhausted — check status and NVIDIA_API_KEY; "
-        "remaining attempts were skipped instead of burning the budget"
+        "remaining model is open or exhausted"
     )
+    if budget_exhausted:
+        hint += (
+            " — the review budget is exhausted; retry later or raise "
+            "HARNESS_REVIEW_CHAIN_BUDGET_SECONDS / HARNESS_TEST_USER_REVIEW_BUDGET"
+        )
+    elif half_open_attempts:
+        hint += " even after half-open retries"
+    hint += "; check status and NVIDIA_API_KEY"
+    lines.append(hint)
     return "\n".join(lines)
 
 
@@ -1211,13 +1253,14 @@ def review_with_fallback(
     Circuit breaker ведётся per model: provider-сбои (HTTP 5xx/timeout)
     считаются отдельно для каждой модели, и после ``REVIEW_BREAKER_THRESHOLD``
     подряд у одной модели открывается только её breaker — оставшиеся попытки
-    этой модели пропускаются, цепь идёт к следующей. Глобальный abort
-    (RuntimeError) — когда после открытия модели пробовать больше нечего
-    (все оставшиеся модели уже опробованы/открыты/retired; для
-    одноэлементной цепи это прежний fail-closed контракт: 2 сбоя единственной
-    модели обрывают review) либо исчерпан общий бюджет времени. Non-provider
+    этой модели пропускаются, цепь идёт к следующей. Когда все доступные
+    модели открыты, цепь не обрывается сразу: после cooldown breaker
+    полуоткрывается (half-open) и модель пробуется снова с экспоненциальным
+    backoff (+jitter, потолок), пока не кончится общий review-бюджет. Тогда
+    глобальный abort (RuntimeError) с накопленной статистикой. Non-provider
     исходы (429/410/401, сеть, пустой content, невалидный вердикт) сбрасывают
     streak только своей модели: endpoint ответил, значит провайдер жив.
+    Проверки 401/403/4xx в half-open не ретраятся (ключ/запрос отвергнуты).
     Каждая попытка логируется без ключей и тел ответов.
     """
     digest = html_digest(html) if html else ""
@@ -1247,6 +1290,32 @@ def review_with_fallback(
     breaker_streak: dict[str, int] = {}
     breaker_failures: dict[str, list[str]] = {}
     open_failures: list[str] = []
+    # Half-open: модель с открытым breaker'ом снова доступна после cooldown.
+    # breaker_rounds растит cooldown при повторном открытии, given_up хранит
+    # модели, чей half-open исход был не про доступность провайдера (их не
+    # ретраим), exhausted_all включает режим «все модели открыты».
+    breaker_open_until: dict[str, float] = {}
+    breaker_rounds: dict[str, int] = {}
+    given_up: set[str] = set()
+    exhausted_all = False
+    half_open_attempts = 0
+
+    def _breaker_abort(*, budget_exhausted: bool = False) -> RuntimeError:
+        """Итоговый abort с накопленной статистикой (без секретов)."""
+        return RuntimeError(
+            _render_breaker_error(
+                errors,
+                open_failures,
+                elapsed=_now() - started,
+                attempts=attempts_total,
+                models=models_tried,
+                budget=budget,
+                threshold=REVIEW_BREAKER_THRESHOLD,
+                half_open_attempts=half_open_attempts,
+                budget_exhausted=budget_exhausted,
+            )
+        )
+
     for model_index, model in enumerate(models):
         model = model.strip()
         if not model or model in retired:
@@ -1308,6 +1377,10 @@ def review_with_fallback(
                     # кого пробовать дальше.
                     open_failures.extend(breaker_failures.pop(model, []))
                     breaker_streak[model] = 0
+                    breaker_rounds[model] = breaker_rounds.get(model, 0) + 1
+                    breaker_open_until[model] = _now() + _breaker_cooldown(
+                        breaker_rounds[model]
+                    )
                     errors.append(f"{model}: {_summarize_attempts(notes)}")
                     remaining_models: list[str] = []
                     for candidate in models[model_index + 1:]:
@@ -1327,20 +1400,17 @@ def review_with_fallback(
                         )
                         opened = True
                         break
-                    # Все оставшиеся модели опробованы/открыты/retired:
-                    # глобальный abort (для одноэлементной цепи — прежний
-                    # fail-closed контракт).
-                    raise RuntimeError(
-                        _render_breaker_error(
-                            errors,
-                            open_failures,
-                            elapsed=_now() - started,
-                            attempts=attempts_total,
-                            models=models_tried,
-                            budget=budget,
-                            threshold=REVIEW_BREAKER_THRESHOLD,
-                        )
+                    # Все оставшиеся модели опробованы/открыты/retired: не
+                    # обрываем review сразу, а уходим в half-open retry
+                    # (cooldown + повторные попытки в пределах бюджета).
+                    print(
+                        f"[test-user] breaker open for {model}: "
+                        "no untried models left -> half-open retry",
+                        file=sys.stderr,
                     )
+                    exhausted_all = True
+                    opened = True
+                    break
                 if kind != "retryable" or attempt == REVIEW_ATTEMPTS:
                     break
                 delay = _backoff_delay(
@@ -1368,9 +1438,96 @@ def review_with_fallback(
                 break
             return content, model, errors
         if opened:
+            if exhausted_all:
+                break
             continue
         errors.append(f"{model}: {_summarize_attempts(notes) or 'failed'}")
         print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+    # Half-open: все доступные модели были открыты breaker'ом. Вместо
+    # мгновенного abort ждём cooldown и пробуем снова (breaker полуоткрыт),
+    # пока хватает общего review-бюджета. Каждая попытка логируется.
+    while exhausted_all and breaker_open_until:
+        candidates = [
+            m for m in breaker_open_until
+            if m not in retired and m not in given_up
+        ]
+        if not candidates:
+            break
+        remaining = deadline - _now()
+        if remaining <= MIN_ATTEMPT_SECONDS:
+            raise _breaker_abort(budget_exhausted=True)
+        wait = max(
+            0.0, min(breaker_open_until[m] for m in candidates) - _now()
+        )
+        if wait > remaining - MIN_ATTEMPT_SECONDS:
+            raise _breaker_abort(budget_exhausted=True)
+        if wait > 0:
+            print(
+                f"[test-user] all models circuit-open: half-open retry in "
+                f"{wait:.1f}s (budget left {remaining:.0f}s)",
+                file=sys.stderr,
+            )
+            _sleep(wait)
+        ready = [m for m in candidates if breaker_open_until[m] <= _now()]
+        for model in ready:
+            remaining = deadline - _now()
+            if remaining <= MIN_ATTEMPT_SECONDS:
+                raise _breaker_abort(budget_exhausted=True)
+            timeout = max(1, min(ATTEMPT_TIMEOUT_SECONDS, int(remaining)))
+            attempt_started = _now()
+            attempts_total += 1
+            half_open_attempts += 1
+            try:
+                content = nvidia_vision_call(
+                    api_key,
+                    prompt=prompt,
+                    issue_text=issue_text,
+                    screenshots=screenshots,
+                    evidence=evidence,
+                    model=model,
+                    timeout=timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 — классифицируем ниже
+                kind, status, detail = _classify_review_error(
+                    exc, extra_secrets=(api_key,)
+                )
+                attempt_elapsed = _now() - attempt_started
+                print(
+                    f"[test-user] review attempt model={model} half-open "
+                    f"timeout={timeout}s -> {detail} "
+                    f"({kind}, {attempt_elapsed:.1f}s)",
+                    file=sys.stderr,
+                )
+                key_rejected = key_rejected or status in (401, 403)
+                saw_retryable = saw_retryable or kind == "retryable"
+                note = _attempt_note(kind, status, detail, timeout)
+                if status in (404, 410):
+                    retired.add(model)
+                    breaker_open_until.pop(model, None)
+                    continue
+                if _is_provider_failure(kind, status, detail, exc):
+                    breaker_rounds[model] = breaker_rounds.get(model, 0) + 1
+                    breaker_open_until[model] = _now() + _breaker_cooldown(
+                        breaker_rounds[model]
+                    )
+                    open_failures.append(f"{model}: {note}")
+                else:
+                    # 401/403/4xx или иной ответ endpoint'а: breaker закрыт,
+                    # повторных попыток этой модели не делаем (без retry).
+                    breaker_open_until.pop(model, None)
+                    given_up.add(model)
+                continue
+            if not content.strip():
+                breaker_open_until.pop(model, None)
+                given_up.add(model)
+                continue
+            if is_valid is not None and not is_valid(content):
+                breaker_open_until.pop(model, None)
+                given_up.add(model)
+                continue
+            return content, model, errors
+    if exhausted_all:
+        raise _breaker_abort()
     elapsed = _now() - started
     print(
         f"[test-user] review chain exhausted in {elapsed:.0f}s: "
