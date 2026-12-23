@@ -161,13 +161,7 @@ class SubagentStatsTest(unittest.TestCase):
     def test_default_chain_matches_main_agent_order(self) -> None:
         self.assertEqual(
             load_chain_models(),
-            [
-                "z-ai/glm-5.3-flash",
-                "moonshotai/kimi-k3.1-pro",
-                "minimaxai/minimax-m3.1-flash",
-                "thinkingmachines/inkling-2-small",
-                "nvidia/nemotron-3.5-super-vl-120b-a12b",
-            ],
+            ["subq-savant-1.4", "nvidia/nemotron-3.5-super-vl-120b-a12b"],
         )
 
     def test_monitor_uses_same_chain_fallback(self) -> None:
@@ -485,14 +479,15 @@ class AgentWorkflowSubagentParallelTest(unittest.TestCase):
     """
 
     # Issue-путь: все dispatch-inputs, кроме переехавшего в vars
-    # subagent_max_parallel. required — как в этом PR (issue/issue_repo стали
-    # optional для task-режима, остальные прежние).
+    # subagent_max_parallel. required — issue-путь: target/issue и прочие
+    # прежние; issue/issue_repo/base_sha/target_repo опциональны, потому что
+    # task-режим берёт их из task-spec (issue-режим проверяет plan).
     ISSUE_PATH_INPUTS = {
         "target": True,
         "issue": False,
-        "base_sha": True,
+        "base_sha": False,
         "issue_repo": False,
-        "target_repo": True,
+        "target_repo": False,
         "verify_json": False,
         "memory_mode": False,
         "key_slot": False,
@@ -506,6 +501,8 @@ class AgentWorkflowSubagentParallelTest(unittest.TestCase):
         "memory_mode": "shadow",
         "key_slot": "",
         "llm": "",
+        "base_sha": "",
+        "target_repo": "",
     }
 
     @classmethod

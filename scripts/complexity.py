@@ -14,7 +14,11 @@
 
 Уровню N соответствует стартовая модель; fallback — только к БОЛЕЕ
 способным (вверх по лестнице способностей), не к слабым: слабая модель на
-сложной задаче лишь съест бюджет. Уровень 6 стартует с самой способной
+сложной задаче лишь съест бюджет. Лестница схлопнута до ДВУХ моделей
+(решение владельца 2026-12-22: все NVIDIA-модели харнеса → одна Nemotron):
+уровни 1..6 отображаются на Nemotron (нижний уровень) и прямой SubQ
+(верхний уровень) — на 1..5 старт с Nemotron и fallback только вверх в
+SubQ, на 6 старт сразу с SubQ. Уровень 6 стартует с самой способной
 модели, более способных нет — цепочка состоит из одного маршрута. Без
 оценки/лейбла (в run_chain не передан --complexity) цепочка остаётся
 прежней — обратная совместимость.
@@ -27,22 +31,25 @@ from typing import Any
 MIN_LEVEL = 1
 MAX_LEVEL = 6
 
-# Лестница способностей в кодинге (P5.2, решение владельца 2026-12-09):
-# уровень сложности N = модель со способностями N. Уровень 6 = самая сложная
-# задача = самая способная модель. Лестница не обязана совпадать с порядком
-# model_chain.json (там порядок fallback'а baseline-цепочки).
+# Лестница способностей в кодинге (P5.2, решение владельца 2026-12-09;
+# пересобрана 2026-12-22: все NVIDIA-модели харнеса заменены одной Nemotron).
+# Уровень сложности N = модель со способностями N. В лестнице осталась одна
+# NVIDIA-модель — Nemotron на нижнем уровне; вершину (уровень 6) занимает
+# прямой SubQ, см. SUBQ_CAPABILITY_LEVEL ниже. Уровни 1..6 по-прежнему язык
+# лейблов `complexity:N`, но отображаются на две модели (см. graded_chain).
+# Лестница не обязана совпадать с порядком model_chain.json (там порядок
+# fallback'а baseline-цепочки).
 MODEL_CAPABILITY_LEVELS: dict[str, int] = {
     "nvidia/nemotron-3.5-super-vl-120b-a12b": 1,
-    "thinkingmachines/inkling-2-small": 2,
-    "minimaxai/minimax-m3.1-flash": 4,
-    "z-ai/glm-5.3-flash": 5,
-    "moonshotai/kimi-k3.1-pro": 6,
 }
 
 # Единственный не-NVIDIA маршрут, который поднимается в градированной цепочке:
 # прямой SubQ (решение владельца 2026-12-18). Остальные чужие маршруты не
-# трогаем. Имя совпадает с scripts/model_chain.json.
+# трогаем. Имя совпадает с scripts/model_chain.json. SubQ занимает вершину
+# лестницы: отдельная константа, потому что MODEL_CAPABILITY_LEVELS остаётся
+# картой NVIDIA-маршрутов.
 SUBQ_ROUTE_NAME = "subq-savant-1.4-direct"
+SUBQ_CAPABILITY_LEVEL = MAX_LEVEL
 
 # «Сложные» маркеры (P5.2): попадание любого из них повышает уровень.
 # Паттерны — основы слов, чтобы ловить refactor/refactoring, integration/
@@ -165,14 +172,15 @@ def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]
     слабым. Порядок маршрутов внутри уровня сохраняется как в исходной
     цепочке (первый маршрут уровня выигрывает).
 
-    Лестница описывает только NVIDIA-модели. Единственный не-NVIDIA маршрут,
-    который участвует в градации, — прямой SubQ (``SUBQ_ROUTE_NAME``): решение
-    владельца 2026-12-18 делает его предпочтительным провайдером. Он идёт
-    ровно на один шаг впереди остальной лестницы — сразу за стартовой моделью
-    уровня, но никогда перед ней и никогда на уровне 6:
-    уровень 1 обязан стартовать со слабейшей модели, а уровень 6 — состоять из
-    одной самой способной. Прочие не-NVIDIA маршруты не поднимаются и в
-    градированную цепочку не попадают: лестница их не описывает.
+    Лестница схлопнута до двух моделей (решение владельца 2026-12-22):
+    нижний уровень занимает Nemotron (``MODEL_CAPABILITY_LEVELS``), вершину —
+    прямой SubQ (``SUBQ_ROUTE_NAME``, ``SUBQ_CAPABILITY_LEVEL`` = 6). Уровни
+    1..6 отображаются на них так: 1..5 → [Nemotron, SubQ] (старт с нижнего,
+    fallback только вверх), 6 → [SubQ] (вершина, более способных нет).
+    Прочие не-NVIDIA маршруты не поднимаются и в градированную цепочку не
+    попадают: лестница их не описывает. Неизвестная NVIDIA-модель и цепочка
+    без единого градируемого маршрута — громкая ValueError, а не тихий выбор
+    и не KeyError.
     """
     if not isinstance(level, int) or isinstance(level, bool) or not MIN_LEVEL <= level <= MAX_LEVEL:
         raise ValueError(f"complexity level must be {MIN_LEVEL}..{MAX_LEVEL}, got {level!r}")
@@ -180,25 +188,31 @@ def graded_chain(chain: list[dict[str, Any]], level: int) -> list[dict[str, Any]
     by_level: dict[int, dict[str, Any]] = {}
     for route in chain:
         model = str(route.get("model") or "")
-        capability = MODEL_CAPABILITY_LEVELS.get(model)
         if str(route.get("provider") or "") != "nvidia":
             # Только SubQ-маршрут несёт предпочтение владельца; остальные
             # не-NVIDIA маршруты не градируются и не поднимаются.
             if str(route.get("name") or "") == SUBQ_ROUTE_NAME and subq is None:
                 subq = route
             continue
+        capability = MODEL_CAPABILITY_LEVELS.get(model)
         if capability is None:
             raise ValueError(f"route {route.get('name')}: model has no capability level: {model}")
         by_level.setdefault(capability, route)
-    # Пропуск в лестнице (модель уровня снята из цепочки) просто пропускается:
-    # остальные уровни сохраняют смысл лейблов `complexity:N`, перенумерация
-    # же меняла бы решение владельца о способностях моделей.
-    levels = sorted(cap for cap in by_level if cap >= level)
-    if not levels:
-        raise ValueError(f"chain has no routes at capability levels {level}..{MAX_LEVEL}")
-    graded = [by_level[cap] for cap in levels]
-    # SubQ на один шаг впереди остальной лестницы. Уровни 1 и 6 не трогаем:
-    # стартовая модель уровня остаётся первой, а на 6 маршрут один.
-    if subq is not None and len(graded) > 1:
-        graded.insert(1, subq)
+    if not by_level:
+        if subq is not None:
+            return [subq]
+        raise ValueError("chain has no routes with a capability level")
+    # Стартовая модель — ближайшая СНИЗУ к уровню задачи: при схлопнутой
+    # лестнице уровни 2..5 не перескакивают через Nemotron к SubQ. Если в
+    # цепочке нет модели не выше уровня, стартует слабейшая доступная.
+    levels = sorted(by_level)
+    start = max((cap for cap in levels if cap <= level), default=levels[0])
+    graded = [by_level[cap] for cap in levels if cap >= start]
+    # Fallback только вверх: SubQ (вершина) замыкает цепочку, а на уровне 6
+    # остаётся единственным маршрутом.
+    if subq is not None:
+        if level >= SUBQ_CAPABILITY_LEVEL:
+            return [subq]
+        if subq not in graded:
+            graded.append(subq)
     return graded

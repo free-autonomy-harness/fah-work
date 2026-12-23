@@ -137,7 +137,7 @@ class DockerCommandTest(unittest.TestCase):
         nvidia = {
             "name": "n",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         cmd = self._cmd({"HERMES_BASE_URL": ""}, nvidia)
@@ -150,7 +150,7 @@ class DockerCommandTest(unittest.TestCase):
         nvidia = {
             "name": "n",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         cmd = self._cmd({"HERMES_BASE_URL": "http://localhost:3001/v1"}, nvidia)
@@ -536,7 +536,7 @@ class AgentRouterWorkflowTest(unittest.TestCase):
     """Start/stop шаги FreeLLMAPI-роутера в work / agent (llm=freellmapi)."""
 
     PROVIDER_ENV = [
-        "ANYAPI_API_KEY_1", "CHEAPLLM_API_KEY_1", "KIWI_API_KEY_1",
+        "ANYAPI_API_KEY_1", "KIWI_API_KEY_1",
         "TOKENREPLY_API_KEY_1", "TAVILY_API_KEY_1", "EXA_API_KEY_1",
         "COHERE_API_KEY_1", "GROQ_API_KEY_1", "MISTRAL_API_KEY_1",
         "ZAI_API_KEY_1", "FIRECRAWL_API_KEY_1", "OPENCODE_API_KEY_1",
@@ -545,7 +545,6 @@ class AgentRouterWorkflowTest(unittest.TestCase):
     ]
     PLATFORM_MAPPING = [
         ("ANYAPI_API_KEY_1", "anyapi"),
-        ("CHEAPLLM_API_KEY_1", "cheapllm"),
         ("KIWI_API_KEY_1", "llmkiwi"),
         ("TOKENREPLY_API_KEY_1", "tokenreply"),
         ("TAVILY_API_KEY_1", "tavily"),

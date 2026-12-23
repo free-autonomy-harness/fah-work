@@ -20,6 +20,15 @@ from typing import Any
 VAR_NAME = "HERMES_DISABLED_ROUTES"
 API = "https://api.github.com"
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# Ожидаем результат smoke по каждому маршруту ВСЕХ chain-файлов: plan
+# диспатчит объединение, и пропавший результат дополнительной цепочки
+# (freellmapi и т.п.) не должен остаться незамеченным.
+from scripts.model_chains import route_names  # noqa: E402
+
 
 def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) -> Any:
     body = json.dumps(data).encode("utf-8") if data is not None else None
@@ -62,12 +71,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     results_dir = Path(args.results_dir)
-    expected = [
-        str(route.get("name"))
-        for route in json.loads(
-            Path(__file__).with_name("model_chain.json").read_text(encoding="utf-8")
+    try:
+        expected = route_names()
+    except (OSError, ValueError) as exc:
+        # Нет основного chain-файла или он битый: явная ошибка, а не пустой
+        # набор, после которого цикл ниже молча выставил бы none.
+        print(f"error: cannot load model chain files: {exc}", file=sys.stderr)
+        return 1
+    if not expected:
+        print(
+            "error: model chain files contain no routes: refusing to publish",
+            file=sys.stderr,
         )
-    ]
+        return 1
     all_ok = True
     for route in expected:
         path = results_dir / f"result-{route}.json"

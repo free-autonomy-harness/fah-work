@@ -16,14 +16,17 @@ from pathlib import Path
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import publish_smoke  # noqa: E402
+from scripts.model_chains import route_names  # noqa: E402
 
-ROUTES = [
-    str(route["name"])
-    for route in json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
-]
+# gate ждёт результат по каждому маршруту всех chain-файлов: plan
+# диспатчит объединение (основной + freellmapi и т.п.), а не только основной.
+ROUTES = route_names()
 
 
 class PublishSmokeTest(unittest.TestCase):
@@ -66,6 +69,36 @@ class PublishSmokeTest(unittest.TestCase):
         self.write_all()
         (self.results / f"result-{ROUTES[-1]}.json").unlink()
         code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_missing_secondary_chain_route_keeps_variable_untouched(self) -> None:
+        """Результат маршрута из доп. chain-файла тоже обязателен для gate."""
+        primary = [
+            r["name"] for r in json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
+        ]
+        secondary = [r for r in ROUTES if r not in primary]
+        if not secondary:
+            self.skipTest("нет маршрутов вне основного chain-файла")
+        self.write_all()
+        (self.results / f"result-{secondary[0]}.json").unlink()
+        code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_missing_chain_files_keep_variable_untouched(self) -> None:
+        """Нет основного chain-файла: exit!=0, none не выставляется."""
+        with mock.patch.object(
+            publish_smoke, "route_names", side_effect=FileNotFoundError("no chain")
+        ):
+            code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_empty_chain_set_keeps_variable_untouched(self) -> None:
+        """Пустой набор маршрутов не должен превращаться в none."""
+        with mock.patch.object(publish_smoke, "route_names", return_value=[]):
+            code, set_variable = self.run_main()
         self.assertEqual(code, 1)
         set_variable.assert_not_called()
 

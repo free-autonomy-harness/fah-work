@@ -41,12 +41,16 @@ def route(name: str, model: str) -> dict:
     }
 
 
-# Порядок как у model_chain.json: первый маршрут — самый способный
-# (assembler по умолчанию), следующие два — кандидаты с разными моделями.
+# Порядок как у model_chain.json: первый маршрут — assembler по умолчанию,
+# следующие два — кандидаты. Лестница способностей после Nemotron-консолидации
+# содержит одну боевую NVIDIA-модель, а Harness² по контракту требует три
+# РАЗНЫЕ модели с различимыми уровнями. Поэтому здесь синтетические фикстуры:
+# их уровни подставляет setUp, не трогая боевую карту complexity.py.
+FIXTURE_LEVELS = {"fixture/assembler": 6, "fixture/cand-a": 3, "fixture/cand-b": 1}
 ROUTES = [
-    route("asm", run_chain.NVIDIA_KIMI_K31_PRO),
-    route("cand-a", run_chain.NVIDIA_GLM53_FLASH),
-    route("cand-b", run_chain.NVIDIA_MINIMAX_M31_FLASH),
+    route("asm", "fixture/assembler"),
+    route("cand-a", "fixture/cand-a"),
+    route("cand-b", "fixture/cand-b"),
 ]
 
 
@@ -70,6 +74,21 @@ class Harness2Test(unittest.TestCase):
         self.prompt_file.write_text("do the task", encoding="utf-8")
         self.chain_file = self.root / "chain.json"
         self.write_chain(ROUTES)
+        # Боевая лестница схлопнута до Nemotron (#104), поэтому механика
+        # Harness² (разные модели, assembler умнее кандидатов) проверяется на
+        # синтетической лестнице с тремя различимыми уровнями.
+        allowed = mock.patch.object(
+            run_chain,
+            "ALLOWED_NVIDIA_MODELS",
+            run_chain.ALLOWED_NVIDIA_MODELS | set(FIXTURE_LEVELS),
+        )
+        allowed.start()
+        self.addCleanup(allowed.stop)
+        levels = mock.patch.object(
+            run_chain, "MODEL_CAPABILITY_LEVELS", dict(FIXTURE_LEVELS)
+        )
+        levels.start()
+        self.addCleanup(levels.stop)
 
     # ------------------------------------------------------------- helpers
     def write_chain(self, routes: list[dict]) -> None:
@@ -771,7 +790,7 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(capabilities["assembler"]["level"], 6)
         self.assertEqual(
             {name: row["level"] for name, row in capabilities["candidates"].items()},
-            {"A": 5, "B": 4},
+            {"A": 3, "B": 1},
         )
 
     def test_assembler_weaker_than_candidates_fails_closed(self) -> None:
@@ -816,24 +835,25 @@ class Harness2Test(unittest.TestCase):
         У `subq-savant-1.4` нет уровня в MODEL_CAPABILITY_LEVELS; Harness²
         обязан предупредить, записать `capability=unknown` и продолжить.
         DECISION `MERGED` без патча не исполняется: публикуется кандидат из
-        детерминированного ранга. Боевой model_chain.json больше не содержит
-        SubQ (убран 2026-12-21), поэтому unleveled-маршрут добавляется
-        синтетически перед боевым списком.
+        детерминированного ранга. Боевой model_chain.json содержит SubQ
+        первым (канон 2026-12-22) и не имеет уровня в лестнице; третий
+        маршрут добавлен синтетически, потому что Harness² требует минимум
+        три маршрута.
         """
         production_chain = json.loads(
             (
                 Path(__file__).resolve().parents[1] / "scripts" / "model_chain.json"
             ).read_text(encoding="utf-8")
         )
-        production_chain = [
+        production_chain.append(
             {
-                "name": "subq-savant-1.4-direct",
-                "provider": "subq",
-                "model": "subq-savant-1.4",
-                "key_env": "SUBQ_API_KEY",
-                "timeout_seconds": 600,
+                "name": "mistral-large-4",
+                "provider": "mistral",
+                "model": "mistral-large-4",
+                "key_env": "MISTRAL_API_KEY_1",
+                "timeout_seconds": 2400,
             }
-        ] + production_chain
+        )
         self.write_chain(production_chain)
         with mock.patch.object(run_chain, "log") as log_mock:
             rc = self.run_main(

@@ -1098,6 +1098,44 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("repo_scope.py", scope["run"])
         self.assertEqual(app.get("if"), "steps.token_source.outputs.source == 'app'")
 
+    def test_repo_scope_pr_fix_exemption_is_narrow(self) -> None:
+        """Вариант B: обход immune только для pr-fix + contents:write/pr:read.
+
+        Исключение живёт ровно в одном шаге и одном условии; права токена
+        по-прежнему берутся из валидированной спеки, а не из исключения.
+        """
+        steps = self.doc["jobs"]["task"]["steps"]
+        scope = next(s for s in steps if s.get("name") == "Check task repo scope")
+        env = scope.get("env") or {}
+        self.assertEqual(env.get("KIND"), "${{ steps.validate.outputs.kind }}")
+        self.assertEqual(env.get("CONTENTS"), "${{ steps.validate.outputs.contents }}")
+        self.assertEqual(
+            env.get("PULL_REQUESTS"), "${{ steps.validate.outputs.pull_requests }}"
+        )
+        run = scope["run"]
+        self.assertIn(
+            'if [ "$KIND" = "pr-fix" ] && [ "$CONTENTS" = "write" ]'
+            ' && [ "$PULL_REQUESTS" = "read" ]; then',
+            run,
+        )
+        self.assertIn('args+=(--pr-fix-repo "$REPO")', run)
+        # Ни один другой шаг не получает исключение.
+        for step in steps:
+            if step is scope:
+                continue
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("--pr-fix-repo", step.get("run") or "")
+        # Нет подмены ключа/scope: App-токен получает права из спеки.
+        app = next(s for s in steps if s.get("name") == "Task token (App)")
+        self.assertEqual(
+            app["with"]["permission-contents"],
+            "${{ steps.validate.outputs.contents }}",
+        )
+        self.assertEqual(
+            app["with"]["permission-pull-requests"],
+            "${{ steps.validate.outputs.pull_requests }}",
+        )
+
     def test_app_token_is_scoped_to_the_validated_spec(self) -> None:
         steps = self.doc["jobs"]["task"]["steps"]
         app = next(s for s in steps if s.get("name") == "Task token (App)")

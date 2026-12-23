@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +21,11 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.model_chains import route_names  # noqa: E402
+
 WF = ROOT / ".github" / "workflows" / "check-models.yml"
 CHAIN = ROOT / "scripts" / "model_chain.json"
 
@@ -61,7 +67,11 @@ def _run(script: str, route: str) -> tuple[int, str, str]:
 class CheckModelsRoutesTest(unittest.TestCase):
     def setUp(self) -> None:
         self.script = _plan_script()
-        self.routes = [r["name"] for r in json.loads(CHAIN.read_text(encoding="utf-8"))]
+        self.routes_primary = [
+            r["name"] for r in json.loads(CHAIN.read_text(encoding="utf-8"))
+        ]
+        # plan обязан видеть маршруты ВСЕХ chain-файлов, а не только основного.
+        self.routes = route_names()
 
     def test_every_chain_route_is_accepted(self) -> None:
         for route in self.routes:
@@ -70,14 +80,25 @@ class CheckModelsRoutesTest(unittest.TestCase):
                 self.assertEqual(code, 0, f"{route} отвергнут: {err.strip()}")
                 self.assertIn(f'matrix=["{route}"]', output)
 
+    def test_route_from_secondary_chain_file_is_accepted(self) -> None:
+        """Живой баг run 50862221779: freellmapi-auto есть только в доп. файле."""
+        secondary = [r for r in self.routes if r not in self.routes_primary]
+        if not secondary:
+            self.skipTest("нет маршрутов вне основного chain-файла")
+        for route in secondary:
+            with self.subTest(route=route):
+                code, output, err = _run(self.script, route)
+                self.assertEqual(code, 0, f"{route} отвергнут: {err.strip()}")
+                self.assertIn(f'matrix=["{route}"]', output)
+
     def test_dotted_name_is_accepted(self) -> None:
-        """Именно живой баг: точка в `minimax-m3.1-flash-nvidia`."""
-        code, output, err = _run(self.script, "minimax-m3.1-flash-nvidia")
+        """Именно живой баг: точка в имени маршрута (`subq-savant-1.4-direct`)."""
+        code, output, err = _run(self.script, "subq-savant-1.4-direct")
         self.assertEqual(code, 0, err)
-        self.assertIn("minimax-m3.1-flash-nvidia", output)
+        self.assertIn("subq-savant-1.4-direct", output)
 
     def test_unknown_route_is_rejected(self) -> None:
-        for route in ("not-a-route", "minimax-m3.1", "kimi-k31-pro-nvidia "):
+        for route in ("not-a-route", "subq-savant-1.4", "nemotron-super-vl-nvidia "):
             with self.subTest(route=route):
                 code, output, err = _run(self.script, route)
                 self.assertNotEqual(code, 0, f"неизвестный route принят: {route!r}")
@@ -94,12 +115,14 @@ class CheckModelsRoutesTest(unittest.TestCase):
     def test_empty_route_expands_to_all(self) -> None:
         code, output, err = _run(self.script, "")
         self.assertEqual(code, 0, err)
-        for route in self.routes:
-            self.assertIn(route, output)
+        matrix = json.loads(output.strip().split("matrix=", 1)[1])
+        # Ровно объединение маршрутов всех chain-файлов, без дублей.
+        self.assertEqual(matrix, self.routes)
 
-    def test_whitelist_comes_from_chain_file(self) -> None:
-        """Список ALL не дублируется в YAML: plan читает model_chain.json."""
-        self.assertIn("model_chain.json", self.script)
+    def test_whitelist_comes_from_chain_files(self) -> None:
+        """Список ALL не дублируется в YAML: plan читает model_chain*.json."""
+        self.assertIn("model_chains", self.script)
+        self.assertIn("route_names", self.script)
         self.assertNotIn("kimi-k31-pro-nvidia", self.script)
 
     def test_workflow_guards(self) -> None:

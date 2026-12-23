@@ -420,11 +420,33 @@ def issue_labels(issue: dict[str, Any]) -> set[str]:
     return labels
 
 
+def _int_or(value: Any, default: int = 0) -> int:
+    """One fail-closed coercion for GitHub number fields.
+
+    Used for ``issue.number``, ``parent_issue`` and the ``parent[n]`` of a
+    body marker: ``None``, empty or non-numeric strings, booleans,
+    containers, non-finite or fractional floats all become ``default``
+    instead of raising ``ValueError``/``TypeError``.  Issue numbers are
+    positive, so ``0`` and negative values count as absent as well.
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if isinstance(value, float) and not value.is_integer():
+        return default
+    if number <= 0:
+        return default
+    return number
+
+
 def issue_parent(body: str) -> tuple[str, int] | None:
     match = _PARENT_RE.search(str(body or ""))
     if not match:
         return None
-    return match.group(1), int(match.group(2))
+    return match.group(1), _int_or(match.group(2))
 
 
 # Repository renames (old → current), confirmed from live issue bodies and
@@ -443,6 +465,12 @@ REPO_RENAMES: dict[str, str] = {
     "free-autonomy-harness/harness-work": "free-autonomy-harness/fah-work",
 }
 MAX_RENAME_DEPTH = 5
+
+# A rename participant is either a fully qualified ``owner/repo`` or a bare
+# historical short name (the table stores both forms); each segment uses the
+# same character class as ``repo_scope.REPO_RE``.  An all-dots segment is
+# rejected separately: it matches the class but is never a repository name.
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
 
 
 def _canonical_repo_key(name: str) -> str:
@@ -474,7 +502,11 @@ def canonical_repo(name: str, *, current: str = "") -> str:
             break
         seen.add(key)
         replacement = REPO_RENAMES.get(key)
-        if replacement is None:
+        if not replacement:
+            # Empty/invalid target: identity, never a partial "<org>/" join.
+            break
+        if _canonical_repo_key(replacement) == key:
+            # Self rename is a no-op, not a step.
             break
         resolved = replacement
         steps += 1
@@ -493,6 +525,76 @@ def same_repo(a: str, b: str, *, current: str = "") -> bool:
     return _canonical_repo_key(
         canonical_repo(a, current=current)
     ) == _canonical_repo_key(canonical_repo(b, current=current))
+
+
+def _valid_repo_name(value: str) -> bool:
+    """Shape check for one rename participant (bare or ``owner/repo``)."""
+    text = str(value or "").strip()
+    if not text or not _REPO_NAME_RE.match(text):
+        return False
+    return all(segment.strip(".") for segment in text.split("/"))
+
+
+def validate_repo_renames(
+    table: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Deterministic problems of a rename table (empty list == valid).
+
+    Classes: empty key/value, malformed name, self rename (case-insensitive),
+    duplicate key after case-folding, cycle.  Pure: no I/O, no mutation of
+    the table; the order of the messages is deterministic (raw keys sorted).
+    """
+    data = REPO_RENAMES if table is None else table
+    problems: list[str] = []
+    normalized: dict[str, str] = {}
+    for raw_key in sorted(data, key=str):
+        raw_value = data[raw_key]
+        key = _canonical_repo_key(raw_key)
+        value = _canonical_repo_key(raw_value)
+        if not key:
+            problems.append("empty rename key")
+            continue
+        if key in normalized:
+            problems.append(f"duplicate rename key: {key}")
+            continue
+        normalized[key] = value
+        if not value:
+            problems.append(f"empty rename value: {key}")
+        elif not (_valid_repo_name(raw_key) and _valid_repo_name(raw_value)):
+            problems.append(
+                f"malformed rename name: {str(raw_key)!r} -> {str(raw_value)!r}"
+            )
+        if key == value:
+            problems.append(f"self rename: {key}")
+    # Cycles: walk the normalized graph, report each cycle once in the
+    # canonical (minimum) rotation, bounded by the table size.
+    seen_cycles: set[tuple[str, ...]] = set()
+    for start in sorted(normalized):
+        path: list[str] = []
+        node = start
+        while True:
+            if node in path:
+                cycle = tuple(path[path.index(node):])
+                if len(cycle) < 2:
+                    # A self rename is reported above, not as a 1-cycle.
+                    break
+                rotation = min(
+                    cycle[index:] + cycle[:index]
+                    for index in range(len(cycle))
+                )
+                if rotation not in seen_cycles:
+                    seen_cycles.add(rotation)
+                    chain = " -> ".join(rotation + rotation[:1])
+                    problems.append(f"rename cycle: {chain}")
+                break
+            path.append(node)
+            following = normalized.get(node)
+            if not following or following not in normalized:
+                break
+            if len(path) > len(normalized):
+                break
+            node = following
+    return problems
 
 
 def extract_legacy_details(body: str) -> str:
@@ -530,11 +632,8 @@ def legacy_in_scope(
     labels = {label.lower() for label in issue_labels(issue)}
     if "harness:project" in labels:
         return False
-    try:
-        number = int(issue.get("number") or 0)
-        parent_number = int(parent_issue or 0)
-    except (TypeError, ValueError):
-        number = parent_number = 0
+    number = _int_or(issue.get("number"))
+    parent_number = _int_or(parent_issue)
     if parent_number and number == parent_number:
         # ``repo`` is the repo the issues were listed from; when both repos
         # are known, a same-numbered issue in another repo is not the parent
@@ -547,8 +646,12 @@ def legacy_in_scope(
     parent = issue_parent(str(issue.get("body") or ""))
     parent_matches = (
         parent is not None
+        # ``parent_number`` 0 means no parent constraint for this run: a
+        # malformed marker coerces to ``("repo", 0)`` and must not count as
+        # matching "parent 0" (fail closed instead).
+        and parent_number > 0
         and same_repo(parent[0], parent_repo, current=parent_repo)
-        and int(parent[1]) == parent_number
+        and parent[1] == parent_number
     )
     if alias:
         if f"target:{alias}".lower() not in labels:
@@ -702,7 +805,7 @@ def reconcile_request_ledger(
     for issue in issues or []:
         if not isinstance(issue, dict) or issue.get("pull_request"):
             continue
-        number = int(issue.get("number") or 0)
+        number = _int_or(issue.get("number"))
         if not number:
             continue
         body = str(issue.get("body") or "")
@@ -733,7 +836,7 @@ def reconcile_request_ledger(
                 if parent_marker is not None:
                     if not (
                         same_repo(parent_marker[0], parent_repo, current=parent_repo)
-                        and parent_marker[1] == parent_issue
+                        and parent_marker[1] == _int_or(parent_issue)
                     ):
                         continue
                 else:
@@ -1170,7 +1273,7 @@ def append_created_request(
     parent_issue: int = 0,
 ) -> RequestRecord | None:
     """Append a GitHub-created request after the POST succeeded."""
-    number = int(created.get("number") or 0)
+    number = _int_or(created.get("number"))
     if not number:
         return None
     source = dict(created)
@@ -1179,7 +1282,7 @@ def append_created_request(
     record = RequestRecord(
         repo=view.repo,
         issue=number,
-        parent=int(parent_issue),
+        parent=_int_or(parent_issue),
         identity=identity,
         state="open",
         state_reason="",

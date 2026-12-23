@@ -78,7 +78,7 @@ class NoIssueChainTest(unittest.TestCase):
         self.chain = self.root / "chain.json"
         self.chain.write_text(json.dumps([{
             "name": "only", "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY", "timeout_seconds": 600,
         }]), encoding="utf-8")
 
@@ -286,20 +286,31 @@ class NoIssueChainTest(unittest.TestCase):
 
 
 class AgentWorkflowNoIssueTest(unittest.TestCase):
-    """Workflow-инварианты: два режима, concurrency по head, без issue-шагов."""
+    """W5: режимы agent.yml; task-режим делегирует в task-runner.
+
+    Issue-путь остаётся в job agent, task-режим -- reusable workflow task.
+    Сами проверки спеки/exact head/push живут в task-runner.yml и покрыты
+    test_task_spec.py::WorkflowContractTest и test_task_runner_push.py.
+    """
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         cls.on = cls.doc.get("on", cls.doc.get(True))
-        cls.steps = {step.get("name"): step for step in cls.doc["jobs"]["agent"]["steps"]}
+        cls.plan_steps = {
+            step.get("name"): step for step in cls.doc["jobs"]["plan"]["steps"]
+        }
+        cls.agent_steps = {
+            step.get("name"): step for step in cls.doc["jobs"]["agent"]["steps"]
+        }
+        cls.task_job = cls.doc["jobs"]["task"]
 
-    def run_step(self, name: str, root: Path, env: dict | None = None):
+    def run_step(self, step: dict, root: Path, env: dict | None = None):
         merged = dict(os.environ)
         merged.pop("PYTHONPATH", None)
         merged.update(env or {})
         return subprocess.run(
-            ["bash", "-c", self.steps[name]["run"]],
+            ["bash", "-c", step["run"]],
             cwd=root, capture_output=True, text=True, env=merged, check=False,
         )
 
@@ -309,70 +320,127 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
         self.assertFalse(inputs["task_spec"]["required"])
         self.assertFalse(inputs["issue"]["required"])
 
+    def test_task_spec_input_documents_inline_only(self) -> None:
+        # Делегирование в task-runner: путь к файлу не поддерживается
+        # (fresh checkout чужого job не видит исходный файл).
+        description = self.on["workflow_dispatch"]["inputs"]["task_spec"]["description"]
+        self.assertIn("inline only", description)
+        self.assertIn("не поддерживает", description)
+
     def test_concurrency_distinguishes_pr_head(self) -> None:
         group = self.doc["concurrency"]["group"]
         self.assertIn("inputs.issue", group)
         self.assertIn("inputs.base_sha", group)
 
-    def test_two_modes_are_mutually_exclusive(self) -> None:
-        mode = self.steps["Resolve run mode"]
+    def test_plan_resolves_mode_before_tokens(self) -> None:
+        plan = self.doc["jobs"]["plan"]
+        self.assertEqual(plan["outputs"]["mode"], "${{ steps.mode.outputs.mode }}")
+        mode = self.plan_steps["Resolve run mode"]
         self.assertIn("mutually exclusive", mode["run"])
         self.assertIn("echo \"mode=issue\"", mode["run"])
         self.assertIn("echo \"mode=task\"", mode["run"])
+        # Mode решается до любых токенов: в plan их нет вообще.
+        for step in plan["steps"]:
+            with self.subTest(step=step.get("name")):
+                self.assertNotIn("create-github-app-token", str(step.get("uses") or ""))
 
-    def test_issue_only_steps_are_gated(self) -> None:
-        for name in ("Build prompt", "Report agent started"):
-            with self.subTest(step=name):
-                self.assertEqual(
-                    self.steps[name]["if"], "steps.mode.outputs.mode == 'issue'"
-                )
+    def test_agent_job_is_issue_only(self) -> None:
+        agent = self.doc["jobs"]["agent"]
+        self.assertEqual(agent["needs"], "plan")
+        self.assertIn("needs.plan.outputs.mode == 'issue'", agent["if"])
+        self.assertIn("refs/heads/main", agent["if"])
 
-    def test_issue_token_is_not_created_in_task_mode(self) -> None:
+    def test_task_job_is_task_only(self) -> None:
+        job = self.task_job
+        self.assertEqual(job["needs"], "plan")
+        self.assertIn("needs.plan.outputs.mode == 'task'", job["if"])
+        self.assertIn("refs/heads/main", job["if"])
+        self.assertNotIn("always()", job["if"])
+
+    def test_task_job_delegates_to_task_runner(self) -> None:
+        job = self.task_job
+        self.assertEqual(job["uses"], "./.github/workflows/task-runner.yml")
+        self.assertEqual(job["with"]["task_spec_json"], "${{ inputs.task_spec }}")
         self.assertEqual(
-            self.steps["Issue token"]["if"], "steps.mode.outputs.mode == 'issue'"
+            set(job["secrets"]),
+            {"APP_ID", "APP_PRIVATE_KEY", "NVIDIA_API_KEY", "SUBQ_API_KEY"},
         )
+        self.assertEqual(
+            job["permissions"], {"contents": "read", "actions": "read"}
+        )
+        self.assertNotIn("runs-on", job)
+        self.assertNotIn("steps", job)
 
-    def test_task_mode_checkout_is_the_pr_branch_with_exact_head(self) -> None:
-        checkout = self.steps["Checkout PR head branch"]
-        self.assertEqual(checkout["if"], "steps.mode.outputs.mode == 'task'")
-        self.assertEqual(checkout["with"]["ref"], "${{ steps.spec.outputs.checkout_ref }}")
-        verify = self.steps["Verify exact PR head"]
+    def test_task_job_passes_slot_key_like_issue_path(self) -> None:
+        """Task-режим берёт ключ своего слота, а не один общий NVIDIA_API_KEY."""
+        key = self.task_job["secrets"]["NVIDIA_API_KEY"]
+        slot = "secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)]"
+        self.assertIn(slot, key)
+        # Legacy-одиночка допустим только при одном слоте -- как в agent job.
+        self.assertIn("needs.plan.outputs.slots == '1'", key)
+        self.assertIn("secrets.NVIDIA_API_KEY", key)
+        self.assertLess(key.index(slot), key.index("secrets.NVIDIA_API_KEY"))
+
+    def test_task_job_never_passes_token_or_raw_secrets(self) -> None:
+        job = self.task_job
+        self.assertNotIn("TASK_TOKEN", job.get("secrets") or {})
+        for name, value in (job.get("with") or {}).items():
+            with self.subTest(input=name):
+                self.assertNotIn("${{ secrets.", str(value))
+
+    def test_agent_job_has_no_task_only_steps(self) -> None:
+        for name in (
+            "Materialize and validate task spec",
+            "Checkout PR head branch",
+            "Verify exact PR head",
+        ):
+            with self.subTest(step=name):
+                self.assertNotIn(name, self.agent_steps)
+        run_step = self.agent_steps["Run Hermes model chain"]
+        self.assertNotIn("TASK_SPEC", run_step["env"])
+        self.assertNotIn("EXPECTED_HEAD", run_step["run"])
+        self.assertNotIn("$TASK_SPEC", run_step["run"])
+
+    def test_issue_path_steps_keep_their_behavior(self) -> None:
+        # Job уже гейтится mode == 'issue': у issue-шагов нет своих if.
+        for name in ("Issue token", "Build prompt", "Report agent started"):
+            with self.subTest(step=name):
+                self.assertNotIn("if", self.agent_steps[name])
+        checkout = self.agent_steps["Checkout target at base SHA"]
+        self.assertNotIn("if", checkout)
+        self.assertEqual(checkout["with"]["ref"], "${{ inputs.base_sha }}")
+        self.assertIn("fetch_issue.py", self.agent_steps["Build prompt"]["run"])
+        self.assertIn("progress.py", self.agent_steps["Report agent started"]["run"])
+
+    def test_single_push_lives_in_task_runner(self) -> None:
+        self.assertNotIn("git push", WORKFLOW.read_text(encoding="utf-8"))
+        runner = (ROOT / ".github" / "workflows" / "task-runner.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("git -C target push push", runner)
+
+    def test_delegated_template_owns_spec_validation_and_exact_head(self) -> None:
+        runner = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "task-runner.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        steps = runner["jobs"]["task"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        validate = names.index("Validate task spec")
+        checkout = next(i for i, n in enumerate(names) if n.startswith("Checkout target"))
+        self.assertLess(validate, checkout)
+        verify = next(step for step in steps if step.get("name") == "Verify checked-out head")
         self.assertIn("git -C target rev-parse HEAD", verify["run"])
-        self.assertIn("EXPECTED", verify["env"])
+        self.assertIn("EXPECTED", verify["run"])
 
-    def test_task_prompt_does_not_read_issue(self) -> None:
-        # В task-режиме ни один шаг не ходит в issue: prompt собирает
-        # run_chain из спеки, fetch_issue остаётся только в issue-пути.
-        for name, step in self.steps.items():
-            run = step.get("run") or ""
-            if "fetch_issue" in run:
-                with self.subTest(step=name):
-                    self.assertEqual(step.get("if"), "steps.mode.outputs.mode == 'issue'")
-
-    def test_run_step_passes_spec_and_expected_head(self) -> None:
-        run_step = self.steps["Run Hermes model chain"]
-        self.assertIn("TASK_SPEC", run_step["env"])
-        self.assertIn('export EXPECTED_HEAD="$BASE_SHA"', run_step["run"])
-        self.assertIn('"$TASK_SPEC"', run_step["run"])
-
-    # --- шаги workflow гоняются как есть в фейковом workspace -------------
-
-    def fake_workspace(self, root: Path) -> None:
-        (root / "work").symlink_to(ROOT, target_is_directory=True)
-        target = root / "target"
-        target.mkdir()
-        git(target, "init", "-q")
-        git(target, "config", "user.name", "test")
-        git(target, "config", "user.email", "test@local")
-        (target / "README.md").write_text("x\n", encoding="utf-8")
-        git(target, "add", "-A")
-        git(target, "commit", "-qm", "head")
+    # --- шаг mode гоняется как есть ---------------------------------------
 
     def resolve_mode(self, root: Path, issue: str, spec: str) -> tuple[int, str]:
         output = root / "mode.out"
         output.write_text("", encoding="utf-8")
         result = self.run_step(
-            "Resolve run mode",
+            self.plan_steps["Resolve run mode"],
             root,
             {
                 "ISSUE": issue,
@@ -388,7 +456,6 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
     def test_mode_step_selects_exactly_one_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.fake_workspace(root)
             code, written = self.resolve_mode(root, "13", "")
             self.assertEqual(code, 0)
             self.assertIn("mode=issue", written)
@@ -402,79 +469,78 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
             code, _ = self.resolve_mode(root, "", "  ")
             self.assertNotEqual(code, 0)
 
-    def test_spec_step_validates_and_exports_head(self) -> None:
+    def test_mode_step_requires_target_and_base_only_for_issue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.fake_workspace(root)
-            head = git(root / "target", "rev-parse", "HEAD").strip()
-            output = root / "spec.out"
+            output = root / "mode.out"
             output.write_text("", encoding="utf-8")
-            spec = canonical_spec(head)
+            # Task-режим: repo/base живут в task-spec, plan их не требует.
             result = self.run_step(
-                "Materialize and validate task spec",
+                self.plan_steps["Resolve run mode"],
                 root,
                 {
-                    "TASK_SPEC": json.dumps(spec),
-                    "TARGET_REPO": REPO,
-                    "GITHUB_REPOSITORY_OWNER": "free-autonomy-harness",
+                    "ISSUE": "",
+                    "TASK_SPEC": json.dumps({"kind": "pr-fix"}),
+                    "TARGET_REPO": "",
+                    "BASE_SHA": "",
+                    "ISSUE_REPO": "",
                     "GITHUB_OUTPUT": str(output),
                 },
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            written = output.read_text(encoding="utf-8")
-            self.assertIn(f"head_sha={head}", written)
-            self.assertIn("checkout_ref=feat/no-issue", written)
-            stored = json.loads((root / "out" / "task-spec.json").read_text(encoding="utf-8"))
-            self.assertEqual(stored["kind"], "pr-fix")
-            self.assertIsNone(stored["issue"])
-            self.assertEqual(stored["pr"], 56)
-
-    def test_spec_step_rejects_foreign_repo(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self.fake_workspace(root)
-            head = git(root / "target", "rev-parse", "HEAD").strip()
-            output = root / "spec.out"
+            self.assertIn("mode=task", output.read_text(encoding="utf-8"))
+            # Issue-режим: прежний fail-closed до токенов и checkout'а.
             output.write_text("", encoding="utf-8")
             result = self.run_step(
-                "Materialize and validate task spec",
+                self.plan_steps["Resolve run mode"],
                 root,
                 {
-                    "TASK_SPEC": json.dumps(canonical_spec(head)),
-                    "TARGET_REPO": "free-autonomy-harness/other",
-                    "GITHUB_REPOSITORY_OWNER": "free-autonomy-harness",
+                    "ISSUE": "13",
+                    "TASK_SPEC": "",
+                    "TARGET_REPO": "",
+                    "BASE_SHA": "",
+                    "ISSUE_REPO": "free-autonomy-harness/fah-core",
                     "GITHUB_OUTPUT": str(output),
                 },
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("does not match target_repo", result.stderr)
+            self.assertIn(
+                "target_repo and base_sha are required in issue mode", result.stderr
+            )
 
-    def test_exact_head_step_rejects_moved_branch(self) -> None:
+    def test_target_and_base_are_optional_inputs(self) -> None:
+        inputs = self.on["workflow_dispatch"]["inputs"]
+        for name in ("target_repo", "base_sha"):
+            with self.subTest(input=name):
+                self.assertFalse(inputs[name]["required"])
+                self.assertEqual(inputs[name].get("default"), "")
+                self.assertIn("issue mode", inputs[name]["description"])
+
+    def test_task_mode_warns_about_ignored_inputs(self) -> None:
+        step = self.plan_steps["Warn ignored task-mode inputs"]
+        self.assertIn("steps.mode.outputs.mode == 'task'", step["if"])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.fake_workspace(root)
-            actual = git(root / "target", "rev-parse", "HEAD").strip()
             result = self.run_step(
-                "Verify exact PR head",
+                step,
                 root,
-                {"EXPECTED": actual, "BASE_SHA": actual},
+                {
+                    "LLM": "freellmapi",
+                    "VERIFY_JSON": '[{"check": "pytest"}]',
+                    "MEMORY_MODE": "playbook",
+                },
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            for name in ("llm", "verify_json", "memory_mode"):
+                self.assertIn(f"::warning::input {name}", result.stdout)
+            # Дефолты issue-only входов предупреждений не дают.
             result = self.run_step(
-                "Verify exact PR head",
+                step,
                 root,
-                {"EXPECTED": "a" * 40, "BASE_SHA": "a" * 40},
+                {"LLM": "", "VERIFY_JSON": "[]", "MEMORY_MODE": "shadow"},
             )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("!= spec head_sha", result.stderr)
-            result = self.run_step(
-                "Verify exact PR head",
-                root,
-                {"EXPECTED": actual, "BASE_SHA": "a" * 40},
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("exact head required", result.stderr)
-
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("::warning::", result.stdout)
 
 
 if __name__ == "__main__":

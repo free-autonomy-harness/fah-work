@@ -88,7 +88,7 @@ class SeedPreflightTest(unittest.TestCase):
         route = {
             "name": "r",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
         }
         if params:
@@ -129,7 +129,7 @@ class SeedMainTest(unittest.TestCase):
             {
                 "name": "only",
                 "provider": "nvidia",
-                "model": run_chain.NVIDIA_GLM53_FLASH,
+                "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY",
                 "timeout_seconds": 3600,
             }
@@ -231,7 +231,7 @@ class SeedContainerEnvTest(unittest.TestCase):
         route = {
             "name": "r",
             "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY",
             "timeout_seconds": 60,
         }

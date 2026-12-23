@@ -9,12 +9,14 @@ env-file (mode 0600).
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,11 +51,10 @@ def log(message: str) -> None:
 
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
-NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
-NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
-NVIDIA_MINIMAX_M31_FLASH = "minimaxai/minimax-m3.1-flash"
-NVIDIA_INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
-NVIDIA_SUPER_VL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+# Единственная NVIDIA-модель харнеса (решение владельца 2026-12-22): все
+# NVIDIA-маршруты сведены к Nemotron. Чужой NVIDIA model id в цепочке
+# отклоняется на валидации (ChainError), а не пропускается молча.
+NVIDIA_NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
@@ -107,6 +108,12 @@ SUBAGENT_RESULT_CHARS = 8000
 TRANSCRIPT_MAX_CHARS = 2_000_000
 # hermes-logs читаются с диска ограниченно: хвост worker-лога не грузим целиком.
 HERMES_LOG_READ_CAP = 1_000_000
+# Один лог не должен съесть память раннера: контейнер недоверенный и мог
+# оставить огромный/sparse файл. Файл сверх лимита удаляется с ошибкой.
+HERMES_LOG_MAX_BYTES = 16 * 1024 * 1024
+# Глубина обхода hermes-logs: дерево создаёт недоверенный контейнер, а каждый
+# уровень держит открытый fd (на раннере RLIMIT_NOFILE бывает 1024).
+HERMES_LOG_MAX_DEPTH = 64
 
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
@@ -125,13 +132,7 @@ RSYNC_EXCLUDES = [
     "--exclude", ".harness-subagents/",
 ]
 
-ALLOWED_NVIDIA_MODELS = {
-    NVIDIA_KIMI_K31_PRO,
-    NVIDIA_GLM53_FLASH,
-    NVIDIA_MINIMAX_M31_FLASH,
-    NVIDIA_INKLING_2_SMALL,
-    NVIDIA_SUPER_VL,
-}
+ALLOWED_NVIDIA_MODELS = {NVIDIA_NEMOTRON}
 
 # FreeLLMAPI / любой OpenAI-compatible роутер (напр. http://localhost:3001/v1).
 # Провайдер в манифесте при этом — ярлык "freellmapi"/"openai": Hermes для
@@ -147,6 +148,32 @@ SUBQ_PROVIDER = "subq"
 SUBQ_KEY_ENV = "SUBQ_API_KEY"
 SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
 SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
+# Прямые OpenAI-compatible провайдеры целевого стека владельца (2026-12-21):
+# mistral-large-4 с api.mistral.ai. Endpoint у провайдера фиксирован здесь
+# (а не в HERMES_BASE_URL): внешний провайдер не должен теряться при
+# выключенном FreeLLMAPI-роутере. Ключ — только из key_env маршрута; нет
+# ключа — маршрут пропускается на preflight (ChainError → skip), без подмены
+# чужим ключом.
+#
+# Отдельных сторонних агрегаторов-провайдеров здесь НЕТ (факт владельца
+# 2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; внешние
+# upstream'ы подключаются только внутри FreeLLMAPI, своего endpoint'а у
+# харнеса для них нет. deepseek-v4.1-flash доступен через FreeLLMAPI-роутер
+# (model auto) в scripts/model_chain.freellmapi.json.
+#
+# Kilo (nemotron-3.5-super-vl:free) сюда НЕ добавлен намеренно: в контуре нет
+# endpoint'а kilo — маршрут не заводится, пока endpoint не будет заведён и
+# проверен (см. README).
+DIRECT_PROVIDER_ENDPOINTS = {
+    "mistral": "https://api.mistral.ai/v1",
+}
+# Единственное допустимое имя key_env для прямого провайдера: чужая подмена
+# (например, NVIDIA_API_KEY в mistral-маршруте) отклоняется на валидации.
+# Имена совпадают с provider-smoke (`*_API_KEY_1`): один и тот же org-секрет
+# на слот, без дублей.
+DIRECT_PROVIDER_KEY_ENVS = {
+    "mistral": "MISTRAL_API_KEY_1",
+}
 
 
 class ChainError(RuntimeError):
@@ -212,9 +239,21 @@ def subq_base_url() -> str:
 
 
 def route_base_url(route: dict[str, Any]) -> str:
-    """Base URL маршрута: у subq свой endpoint, у остальных — HERMES_BASE_URL."""
-    if str(route.get("provider") or "") == SUBQ_PROVIDER:
+    """Base URL маршрута.
+
+    Свой endpoint: у subq (HARNESS_SUBQ_BASE_URL или дефолт) и у прямых
+    провайдеров (DIRECT_PROVIDER_ENDPOINTS, фиксированы в коде). Остальным —
+    общий HERMES_BASE_URL (или пусто).
+    """
+    provider = str(route.get("provider") or "")
+    if provider == SUBQ_PROVIDER:
         return subq_base_url()
+    if provider in DIRECT_PROVIDER_ENDPOINTS:
+        # Константа в коде — всё равно прогоняем через нормализацию: мусор
+        # при правке константы должен падать явно, а не уходить в контейнер.
+        return _normalized_base_url(
+            DIRECT_PROVIDER_ENDPOINTS[provider], source=f"DIRECT_PROVIDER_ENDPOINTS[{provider}]"
+        )
     return hermes_base_url()
 
 
@@ -244,6 +283,20 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
             # Свой endpoint (override или дефолт) валидируем на старте:
             # мусор в HARNESS_SUBQ_BASE_URL не должен доходить до контейнера.
             subq_base_url()
+        elif provider in DIRECT_PROVIDER_ENDPOINTS:
+            # Прямой провайдер: endpoint фиксирован в коде (DIRECT_PROVIDER_ENDPOINTS),
+            # ключ — только свой key_env. Чужой ключ (например NVIDIA_API_KEY)
+            # на этот маршрут не попадёт.
+            expected_key = DIRECT_PROVIDER_KEY_ENVS.get(provider)
+            if expected_key is None:
+                # Endpoint объявлен, а key_env для него нет: ошибка конфигурации
+                # (fail-closed), а не KeyError посреди прогона.
+                raise ChainError(
+                    f"{name}: direct provider {provider!r} has no key_env declared"
+                )
+            if key_env != expected_key:
+                raise ChainError(f"{name}: {provider} route must use {expected_key}")
+            route_base_url(route)
         elif provider in FREELLMAPI_PROVIDERS:
             if not base_url:
                 raise ChainError(
@@ -298,7 +351,7 @@ def preflight_route(
     """Короткий пробный вызов маршрута с жёстким внешним лимитом.
 
     Endpoint выбирает preflight_once: NVIDIA по умолчанию, HERMES_BASE_URL для
-    роутера или endpoint самого маршрута (subq). Процесс-обёртка нужен, потому
+    роутера или endpoint самого маршрута (subq/прямые провайдеры). Процесс-обёртка нужен, потому
     что socket timeout в urllib ограничивает отдельную сетевую операцию, а не
     весь запрос: медленный поток байт мог бы тянуться дольше пяти минут.
     Основной Hermes-вызов не стартует при провале.
@@ -329,7 +382,7 @@ def preflight_route(
         **env_values,
         "NVIDIA_PREFLIGHT_HTTP_TIMEOUT": str(max(10, timeout - 10)),
     }
-    if str(route.get("provider") or "") == SUBQ_PROVIDER:
+    if str(route.get("provider") or "") == SUBQ_PROVIDER or str(route.get("provider") or "") in DIRECT_PROVIDER_ENDPOINTS:
         # Preflight идёт на endpoint самого маршрута (а не на HERMES_BASE_URL),
         # и ключ берётся только из его key_env.
         child_env["HERMES_BASE_URL"] = route_base_url(route)
@@ -992,47 +1045,535 @@ def hermes_home_logs_dir(out_dir: Path) -> Path:
     return logs_dir
 
 
-def _unlink_quiet(path: Path) -> None:
-    """Удалить запись из hermes-logs, не падая на гонках/правах."""
+def _unlink_quiet(path: Path) -> bool:
+    """Удалить запись из hermes-logs, не падая на гонках/правах.
+
+    Родителя открываем O_NOFOLLOW|O_DIRECTORY и удаляем запись через dir_fd:
+    path.unlink() по пути в подменённом родителе-симлинке удалил бы файл
+    ЦЕЛИ, а не нашу запись (TOCTOU). Контейнер мог оставить каталог без
+    права записи (0555): тогда возвращаем владельцу право записи через уже
+    открытый fd и повторяем. Возвращает True, если записи больше нет (для
+    честного сообщения в маркере).
+    """
     try:
-        path.unlink()
+        parent_fd = os.open(
+            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except OSError as exc:
+        # Родителя нет — значит, и записи нет. В остальных случаях
+        # (подмена симлинком, права) ручаться за удаление нельзя.
+        return exc.errno == errno.ENOENT
+    try:
+        try:
+            os.unlink(path.name, dir_fd=parent_fd)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        try:
+            mode = stat.S_IMODE(os.fstat(parent_fd).st_mode)
+            os.fchmod(parent_fd, mode | stat.S_IWUSR | stat.S_IXUSR)
+            os.unlink(path.name, dir_fd=parent_fd)
+            return True
+        except OSError:
+            return False
+    finally:
+        os.close(parent_fd)
+
+
+def _unlink_at(dir_fd: int, name: str) -> bool:
+    """Удалить name относительно dir_fd, не выходя за этот каталог.
+
+    unlink не разыменовывает финальный компонент, а dir_fd пинует сам
+    каталог: подмена каталога симлинком между листингом и удалением не
+    уводит удаление в цель ссылки. Возвращает True, если записи больше нет
+    (для честного сообщения в маркере).
+    """
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return True
     except OSError:
         pass
+    try:
+        # Контейнер мог снять с каталога право записи (0555): возвращаем
+        # владельцу доступ через уже открытый fd, а не по пути.
+        mode = stat.S_IMODE(os.fstat(dir_fd).st_mode)
+        os.fchmod(dir_fd, mode | stat.S_IWUSR | stat.S_IXUSR)
+        os.unlink(name, dir_fd=dir_fd)
+        return True
+    except OSError:
+        pass
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
-def _hermes_log_files(logs_dir: Path) -> list[Path]:
-    """Регулярные файлы внутри hermes-logs; симлинки и FIFO удаляются.
+def _open_dir_at(parent_fd: int, name: str) -> int:
+    """Открыть подкаталог O_NOFOLLOW|O_DIRECTORY относительно parent_fd."""
+    return os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=parent_fd,
+    )
 
-    Каталог монтируется в контейнер, поэтому дерево обходим через os.scandir
-    БЕЗ следования симлинкам: запись-симлинк (файл или каталог) и любые
-    не-регулярные файлы (FIFO, сокеты, устройства) удаляем из каталога сразу,
-    чтобы упаковка артефакта не разыменовала их и не зависла на FIFO.
+
+def _read_text_fd(fd: int) -> str:
+    """Прочитать весь файл из fd (без пути, который можно подменить).
+
+    Размер ограничен HERMES_LOG_MAX_BYTES: лог пишет недоверенный
+    контейнер, и огромный/sparse файл иначе съел бы память раннера.
     """
-    files: list[Path] = []
-    stack = [logs_dir]
-    while stack:
-        current = stack.pop()
+    size = os.fstat(fd).st_size
+    if size > HERMES_LOG_MAX_BYTES:
+        raise OSError(
+            errno.EFBIG,
+            f"log is {size} bytes; limit is {HERMES_LOG_MAX_BYTES}",
+        )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > HERMES_LOG_MAX_BYTES:
+            # Файл вырос после fstat: тот же лимит решает и это.
+            raise OSError(errno.EFBIG, "log grew past the size limit")
+        chunks.append(chunk)
+    # surrogateescape, а не replace: os.environ тоже декодирует байты
+    # surrogateescape-ом, иначе секрет с не-UTF-8 байтами не совпал бы
+    # никогда; заодно при перезаписи сохраняются исходные байты.
+    return b"".join(chunks).decode("utf-8", errors="surrogateescape")
+
+
+def _write_text_fd(fd: int, text: str) -> None:
+    """Перезаписать файл через fd целиком."""
+    data = memoryview(text.encode("utf-8", errors="surrogateescape"))
+    os.lseek(fd, 0, os.SEEK_SET)
+    os.ftruncate(fd, 0)
+    while data:
+        written = os.write(fd, data)
+        if written <= 0:
+            raise OSError(errno.EIO, "short write")
+        data = data[written:]
+
+
+def _report_removal_failure(
+    errors: list[str], display: Path, secrets: list[str]
+) -> None:
+    """Запись не удалось убрать: нельзя молчать (она останется в артефакте)."""
+    errors.append(
+        f"{_error_entry_name(display, secrets)}: removal failed; "
+        "entry may remain in hermes-logs"
+    )
+
+
+def _redact_file_at(
+    dir_fd: int,
+    name: str,
+    display: Path,
+    errors: list[str],
+    secrets: list[str],
+) -> None:
+    """Отредактировать один лог через fd; при сбое удалить его (fail-closed)."""
+    fd = -1
+    try:
+        # O_NOFOLLOW: финальный компонент не может оказаться симлинком на
+        # файл хоста; O_NONBLOCK не даёт зависнуть, если имя подменили FIFO.
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if not _unlink_at(dir_fd, name):
+                _report_removal_failure(errors, display, secrets)
+            return
+        raw = _read_text_fd(fd)
+        redacted = redact(raw, extra_secrets=secrets or None)
+        if redacted == raw:
+            return
+        wfd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
         try:
-            with os.scandir(current) as it:
-                entries = sorted(it, key=lambda entry: entry.name)
+            wst = os.fstat(wfd)
+            if (wst.st_dev, wst.st_ino) != (st.st_dev, st.st_ino):
+                # Между чтением и записью имя подменили: чужой файл не пишем.
+                raise OSError(errno.ESTALE, "hermes-logs entry changed during redaction")
+            _write_text_fd(wfd, redacted)
+        finally:
+            os.close(wfd)
+    except OSError as exc:
+        # Fail closed: сырой лог мог содержать секреты — в артефакт он
+        # не попадёт, а вызывающий узнает об ошибке из маркера.
+        removed = _unlink_at(dir_fd, name)
+        detail = (
+            "raw log removed from hermes-logs"
+            if removed
+            else "raw log removal failed; raw log may remain in hermes-logs"
+        )
+        errors.append(
+            f"{_error_entry_name(display, secrets)}: redaction failed "
+            f"({exc.__class__.__name__}); {detail}"
+        )
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _redact_logs_in_dir(
+    dir_fd: int,
+    display: Path,
+    errors: list[str],
+    secrets: list[str],
+) -> None:
+    """Обойти hermes-logs через fd: отредактировать файлы, убрать лишнее.
+
+    Каждый подкаталог открывается O_NOFOLLOW|O_DIRECTORY относительно fd
+    родителя, а удаление идёт через os.unlink(..., dir_fd=...): подмена
+    подкаталога симлинком не уводит операции за пределы hermes-logs.
+    Симлинк-запись удаляется без разыменования; если запись, которая была
+    каталогом при листинге, к моменту открытия стала симлинком или файлом,
+    это репортится как инцидент, запись удаляется, обход продолжается.
+
+    Обход итеративный (явный стек, как _remove_tree_fd) и ограничен
+    HERMES_LOG_MAX_DEPTH: глубину дерева задаёт недоверенный контейнер, а
+    каждый уровень держит открытый fd. Рекурсия падала бы RecursionError
+    на глубине ~1000, а на раннере с RLIMIT_NOFILE=1024 кончились бы fd.
+    """
+    def list_entries(fd: int) -> list[os.DirEntry[str]] | None:
+        try:
+            with os.scandir(fd) as it:
+                return sorted(it, key=lambda entry: entry.name)
+        except OSError:
+            return None
+
+    def entries_of(fd: int, path: Path) -> list[os.DirEntry[str]]:
+        entries = list_entries(fd)
+        if entries is not None:
+            return entries
+        # Контейнер мог снять права на каталог: возвращаем доступ через fd,
+        # но репортим в любом случае — иначе логи с секретами пропали бы
+        # молча.
+        errors.append(
+            f"{_error_entry_name(path, secrets)}: unreadable directory; "
+            "logs inside were not redacted"
+        )
+        try:
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            os.fchmod(fd, mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        except OSError:
+            return []
+        return list_entries(fd) or []
+
+    # Кадр: [fd, отображаемый путь, глубина, entries, индекс]. fd корня
+    # принадлежит вызывающему; fd подкаталогов закрываем при pop.
+    stack: list[list] = [[dir_fd, display, 0, entries_of(dir_fd, display), 0]]
+    while stack:
+        frame = stack[-1]
+        fd, path, depth, entries, index = frame
+        if index >= len(entries):
+            stack.pop()
+            if depth > 0:
+                os.close(fd)
+            continue
+        entry = entries[index]
+        frame[4] = index + 1
+        name = entry.name
+        entry_path = path / name
+        try:
+            if entry.is_symlink():
+                # Симлинк-запись: удаляем ссылку, цель не трогаем.
+                if not _unlink_at(fd, name):
+                    _report_removal_failure(errors, entry_path, secrets)
+                continue
+            is_dir = entry.is_dir(follow_symlinks=False)
+            is_file = entry.is_file(follow_symlinks=False)
         except OSError:
             continue
-        for entry in entries:
-            path = Path(entry.path)
+        if is_dir:
+            if depth >= HERMES_LOG_MAX_DEPTH:
+                errors.append(
+                    f"{_error_entry_name(entry_path, secrets)}: depth limit; "
+                    "logs inside were not redacted"
+                )
+                continue
             try:
-                if entry.is_symlink():
-                    _unlink_quiet(path)
+                child_fd = _open_dir_at(fd, name)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    # Между листингом и открытием каталог подменили
+                    # симлинком или файлом: не следуем, запись убираем,
+                    # инцидент репортим. ENOTDIR даёт и симлинк (Linux),
+                    # и обычный файл: называем точнее, что именно там
+                    # теперь (stat до удаления, иначе запись уже исчезла).
+                    detail = "symlink component; not followed"
+                    if exc.errno == errno.ENOTDIR:
+                        try:
+                            mode = os.stat(
+                                name, dir_fd=fd, follow_symlinks=False
+                            ).st_mode
+                        except OSError:
+                            mode = 0
+                        if not stat.S_ISLNK(mode):
+                            detail = "entry is no longer a directory"
+                    if not _unlink_at(fd, name):
+                        detail += "; removal failed"
+                    errors.append(
+                        f"{_error_entry_name(entry_path, secrets)}: {detail}"
+                    )
                     continue
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(path)
-                elif entry.is_file(follow_symlinks=False):
-                    files.append(path)
-                else:
-                    # FIFO/сокет/устройство: упаковка артефакта могла зависнуть.
-                    _unlink_quiet(path)
+                errors.append(
+                    f"{_error_entry_name(entry_path, secrets)}: unreadable "
+                    "directory; logs inside were not redacted"
+                )
+                try:
+                    mode = stat.S_IMODE(
+                        os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                    )
+                    os.chmod(
+                        name,
+                        mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
+                        dir_fd=fd,
+                        follow_symlinks=False,
+                    )
+                    child_fd = _open_dir_at(fd, name)
+                except (OSError, NotImplementedError):
+                    continue
+            stack.append(
+                [
+                    child_fd,
+                    entry_path,
+                    depth + 1,
+                    entries_of(child_fd, entry_path),
+                    0,
+                ]
+            )
+        elif is_file:
+            _redact_file_at(fd, name, entry_path, errors, secrets)
+        else:
+            # FIFO/сокет/устройство: упаковка артефакта могла зависнуть.
+            if not _unlink_at(fd, name):
+                _report_removal_failure(errors, entry_path, secrets)
+
+
+def _remove_tree_fd(dir_fd: int) -> None:
+    """Удалить содержимое каталога через fd, не следуя симлинкам.
+
+    Обход итеративный (явный стек), а не рекурсивный: глубину дерева задаёт
+    недоверенный контейнер, а RecursionError внутри fail-closed purge
+    подменил бы исходное исключение маршрута.
+    """
+    def list_entries(fd: int) -> list[os.DirEntry[str]]:
+        try:
+            with os.scandir(fd) as it:
+                return list(it)
+        except OSError:
+            return []
+
+    # Кадр: [fd, fd родителя (None у корня), имя в родителе, entries, индекс].
+    # Корневой fd принадлежит вызывающему; fd подкаталогов закрываем сами.
+    stack: list[list] = [[dir_fd, None, "", list_entries(dir_fd), 0]]
+    while stack:
+        frame = stack[-1]
+        fd, parent_fd, name, entries, index = frame
+        if index < len(entries):
+            entry = entries[index]
+            frame[4] = index + 1
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
             except OSError:
                 continue
-    return files
+            if not is_dir:
+                _unlink_at(fd, entry.name)
+                continue
+            try:
+                child_fd = _open_dir_at(fd, entry.name)
+            except OSError:
+                _unlink_at(fd, entry.name)
+                continue
+            stack.append([child_fd, fd, entry.name, list_entries(child_fd), 0])
+        else:
+            stack.pop()
+            if parent_fd is not None:
+                os.close(fd)
+                try:
+                    os.rmdir(name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+
+
+def _purge_hermes_logs(out_dir: Path) -> bool:
+    """Fail-closed: убрать собранные логи Hermes, если редакция упала.
+
+    Best effort и НИКОГДА не бросает (в том числе MemoryError/RecursionError
+    из самого обхода): сырые логи с секретами не должны уехать в артефакт,
+    но подменять исходное исключение тоже нельзя. Возвращает True, если
+    hermes-logs больше нет: вызывающий не должен врать в логе об успехе.
+    """
+    logs_dir = out_dir / "hermes-logs"
+    root_fd = -1
+    try:
+        root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        root_fd = -1
+    if root_fd < 0:
+        # Каталог мог быть без прав на чтение: возвращаем доступ тем же
+        # способом, что и редакция, но без следования симлинку.
+        try:
+            mode = stat.S_IMODE(os.stat(logs_dir, follow_symlinks=False).st_mode)
+            os.chmod(
+                logs_dir,
+                mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
+                follow_symlinks=False,
+            )
+            root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except (OSError, NotImplementedError):
+            root_fd = -1
+    if root_fd < 0:
+        try:
+            _unlink_quiet(logs_dir)
+        except BaseException:  # noqa: BLE001 - purge не подменяет исключение
+            pass
+    else:
+        try:
+            _remove_tree_fd(root_fd)
+        except BaseException:  # noqa: BLE001 - purge не подменяет исключение
+            pass
+        finally:
+            try:
+                os.close(root_fd)
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(logs_dir, ignore_errors=True)
+        except BaseException:  # noqa: BLE001
+            pass
+    try:
+        return not logs_dir.exists() and not logs_dir.is_symlink()
+    except OSError:
+        return False
+
+
+def _error_entry_name(path: Path, secrets: list[str]) -> str:
+    """Имя записи для сообщений об ошибке: без секретов и управляющих символов.
+
+    Имя файла создаёт контейнер: перевод строки подделал бы строку лога, а
+    секрет в имени утёк бы в маркер и stdout (redact вырезает известные
+    секреты, остальное экранируется).
+    """
+    name = redact(path.name, extra_secrets=secrets or None)
+    return "".join(
+        ch if ch.isprintable() else f"\\x{ord(ch):02x}" for ch in name
+    )
+
+
+def _report_hermes_log_errors(out_dir: Path, errors: list[str]) -> None:
+    """Продублировать ошибки редакции в лог и маркер-файл рядом с артефактом."""
+    if not errors:
+        return
+    marker = out_dir / "hermes-logs-redaction-errors.txt"
+    # Маркер пишется на хосте после недоверенного контейнера: в out_dir он
+    # мог оставить симлинк (запись ушла бы в произвольный файл хоста) или
+    # FIFO (open() повис бы навсегда). O_NOFOLLOW/O_NONBLOCK закрывают оба
+    # случая; обычный файл открывается как раньше.
+    fd = -1
+    try:
+        fd = os.open(
+            marker,
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o644,
+        )
+    except OSError:
+        fd = -1
+    if fd >= 0:
+        try:
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                for message in errors:
+                    fh.write(message + "\n")
+        except OSError:
+            pass
+    for message in errors:
+        log(f"hermes-logs: {message}")
+
+
+def _file_type_name(mode: int) -> str:
+    """Имя типа записи для сообщений об инциденте (без трейсбека)."""
+    if stat.S_ISREG(mode):
+        return "regular file"
+    if stat.S_ISFIFO(mode):
+        return "FIFO"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISCHR(mode):
+        return "character device"
+    if stat.S_ISBLK(mode):
+        return "block device"
+    return "not a directory"
+
+
+def _handle_non_dir_root(
+    logs_dir: Path, errors: list[str], secrets: list[str]
+) -> bool:
+    """Обработать hermes-logs-корень, который не является каталогом.
+
+    Docker монтирует в контейнер КАТАЛОГ, поэтому файл/FIFO/устройство на
+    этом месте — аномалия или подмена. Молча пропускать нельзя: сырой лог с
+    секретом остался бы в артефакте (наблюдение фаззинга). Регулярный файл
+    редактируем через fd: O_NOFOLLOW не разыменовывает подменённый симлинк,
+    O_NONBLOCK не вешает open на подменённом FIFO. Остальные типы удаляем
+    через fd родителя. Каждый исход пишем в errors (и маркер).
+
+    Возвращает False, если к моменту проверки корень снова каталог: тогда
+    дальше работает обычный обход.
+    """
+    try:
+        mode = os.lstat(logs_dir).st_mode
+    except OSError:
+        # Записи нет (или нет доступа к родителю) — обрабатывать нечего.
+        return True
+    if stat.S_ISDIR(mode):
+        return False
+    if stat.S_ISLNK(mode):
+        _unlink_quiet(logs_dir)
+        errors.append("hermes-logs: root is a symlink; not followed")
+        return True
+    kind = _file_type_name(mode)
+    if stat.S_ISREG(mode):
+        fd = -1
+        try:
+            fd = os.open(logs_dir, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                # Между lstat и open тип подменили: чужое не читаем/не пишем.
+                raise OSError(errno.EINVAL, "hermes-logs root changed type")
+            raw = _read_text_fd(fd)
+            redacted = redact(raw, extra_secrets=secrets or None)
+            if redacted != raw:
+                _write_text_fd(fd, redacted)
+            errors.append(f"hermes-logs: root is a {kind}; contents redacted")
+            return True
+        except OSError as exc:
+            removed = _unlink_quiet(logs_dir)
+            detail = (
+                "root file removed"
+                if removed
+                else "root file removal failed; raw log may remain"
+            )
+            errors.append(
+                f"hermes-logs: root is a {kind}; redaction failed "
+                f"({exc.__class__.__name__}); {detail}"
+            )
+            return True
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    removed = _unlink_quiet(logs_dir)
+    detail = "removed" if removed else "removal failed; entry may remain"
+    errors.append(f"hermes-logs: root is a {kind}; {detail}")
+    return True
 
 
 def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
@@ -1046,49 +1587,84 @@ def redact_hermes_home_logs(out_dir: Path, secrets: list[str]) -> list[str]:
     (*_TOKEN/_KEY/_SECRET/_PRIVATE_KEY), и это не должно зависеть от того,
     передал ли маршрут extra_secrets.
 
-    hermes-logs монтируется в контейнер, поэтому обрабатываем только
-    регулярные файлы внутри самого каталога (симлинки и не-регулярные файлы
-    удаляются, см. _hermes_log_files), а путь дополнительно сверяем по
-    resolve(). Если файл не удалось прочитать/перезаписать, сырой лог с
-    секретами НЕ остаётся в каталоге: удаляем его и фиксируем ошибку в
-    возвращаемом списке, логе и hermes-logs-redaction-errors.txt.
+    hermes-logs монтируется в контейнер, поэтому дерево обходим через
+    открытые fd (O_NOFOLLOW|O_DIRECTORY на каждом подкаталоге), а читаем,
+    перезаписываем и удаляем записи через dir_fd: подмена подкаталога
+    симлинком между листингом и операцией не уводит её в цель ссылки.
+    Сам корень-симлинк не разыменовываем (docker смонтировал бы его цель).
+    Если корень — не каталог (обычный файл, FIFO, устройство), файл
+    редактируется через fd, а прочее удаляется; инцидент репортится, чтобы
+    сырой лог не уехал в артефакт молча.
+    Симлинки и не-регулярные файлы удаляются без разыменования. Если файл
+    не удалось прочитать/перезаписать, сырой лог с секретами НЕ остаётся в
+    каталоге: удаляем его (best effort: каталогу при необходимости
+    возвращаем право записи) и фиксируем ошибку в возвращаемом списке,
+    логе и hermes-logs-redaction-errors.txt. Нечитаемые каталоги и
+    симлинк-компоненты репортятся там же.
     """
     errors: list[str] = []
     logs_dir = out_dir / "hermes-logs"
+    if logs_dir.is_symlink():
+        # Корень подменён симлинком: docker смонтирует цель. Ссылку
+        # удаляем (цель не трогаем), об инциденте сообщаем.
+        _unlink_quiet(logs_dir)
+        errors.append("hermes-logs: root is a symlink; not followed")
+        _report_hermes_log_errors(out_dir, errors)
+        return errors
     if not logs_dir.is_dir():
-        return errors
+        # Корень не каталог (обычный файл/FIFO/устройство): docker монтирует
+        # каталог, так что это аномалия или подмена. Сырой лог с секретом не
+        # оставляем: файл редактируем через fd, остальное удаляем, инцидент
+        # пишем в errors + маркер (без трейсбека).
+        if _handle_non_dir_root(logs_dir, errors, secrets):
+            _report_hermes_log_errors(out_dir, errors)
+            return errors
     try:
-        logs_root = logs_dir.resolve()
-    except OSError:
-        return errors
-    for path in _hermes_log_files(logs_dir):
-        try:
-            if not path.resolve().is_relative_to(logs_root):
-                errors.append(f"{path.name}: resolves outside hermes-logs")
-                continue
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            redacted = redact(raw, extra_secrets=secrets or None)
-            if redacted != raw:
-                path.write_text(redacted, encoding="utf-8")
-        except OSError as exc:
-            # Fail closed: сырой лог мог содержать секреты — в артефакт он
-            # не попадёт, а вызывающий узнает об ошибке из маркера.
-            _unlink_quiet(path)
+        root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            # Корень подменили симлинком (или не-каталогом) после проверки:
+            # не следуем. На Linux O_NOFOLLOW|O_DIRECTORY на симлинке даёт
+            # ENOTDIR, а не ELOOP, поэтому оба errno — один инцидент.
+            _unlink_quiet(logs_dir)
+            errors.append("hermes-logs: root is a symlink; not followed")
+            _report_hermes_log_errors(out_dir, errors)
+            return errors
+        if exc.errno != errno.EACCES:
+            # EMFILE/ENOMEM/EIO и прочее: молча пропустить нельзя, иначе
+            # неотредактированные логи уехали бы в артефакт без следа.
             errors.append(
-                f"{path.name}: redaction failed ({exc.__class__.__name__}); "
-                "raw log removed from hermes-logs"
+                "hermes-logs: cannot open directory "
+                f"({errno.errorcode.get(exc.errno, str(exc.errno))}); "
+                "logs inside were not redacted"
             )
-    if errors:
+            _report_hermes_log_errors(out_dir, errors)
+            return errors
         try:
-            with (out_dir / "hermes-logs-redaction-errors.txt").open(
-                "a", encoding="utf-8"
-            ) as fh:
-                for message in errors:
-                    fh.write(message + "\n")
-        except OSError:
-            pass
-        for message in errors:
-            log(f"hermes-logs: {message}")
+            # chmod без следования симлинку: если корень успели подменить
+            # ссылкой, вызов упадёт, а не поменяет права цели.
+            mode = stat.S_IMODE(os.stat(logs_dir, follow_symlinks=False).st_mode)
+            os.chmod(
+                logs_dir,
+                mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR,
+                follow_symlinks=False,
+            )
+            root_fd = os.open(
+                logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+        except (OSError, NotImplementedError):
+            # Права вернуть не удалось: только теперь честно сообщаем, что
+            # логи внутри не отредактированы.
+            errors.append(
+                "hermes-logs: unreadable directory; logs inside were not redacted"
+            )
+            _report_hermes_log_errors(out_dir, errors)
+            return errors
+    try:
+        _redact_logs_in_dir(root_fd, logs_dir, errors, secrets)
+    finally:
+        os.close(root_fd)
+    _report_hermes_log_errors(out_dir, errors)
     return errors
 
 
@@ -1097,29 +1673,59 @@ def hermes_worker_log_tail(
 ) -> str:
     """Хвост managed-worker.log (traceback падения worker'а) для meta.json.
 
-    Defense in depth: читаем только регулярный файл внутри hermes-logs
-    (симлинк/FIFO под именем worker-лога удаляем из каталога и возвращаем
-    пустой хвост, пути за пределами каталога игнорируются), а redact()
-    вызываем ВСЕГДА — он сканирует env даже без extra_secrets. Хвост режем
-    только ПОСЛЕ redact: иначе секрет на границе обрезки утёк бы частично.
-    Сам файл читаем через seek: не больше последних HERMES_LOG_READ_CAP байт,
-    без загрузки всего лога в память.
+    Defense in depth: файл открываем O_NOFOLLOW|O_NONBLOCK через dir_fd самого
+    hermes-logs (не по пути: между проверкой и open имя можно подменить
+    симлинком на файл хоста) и читаем только регулярный файл по fd.
+    Симлинк/FIFO под именем worker-лога удаляем из каталога и возвращаем
+    пустой хвост. redact() вызываем ВСЕГДА — он сканирует env даже без
+    extra_secrets. Хвост режем только ПОСЛЕ redact: иначе секрет на границе
+    обрезки утёк бы частично. Сам файл читаем через seek: не больше
+    последних HERMES_LOG_READ_CAP байт, без загрузки всего лога в память.
+    Декодируем surrogateescape (как _read_text_fd): не-UTF-8 байты не
+    превращаются в U+FFFD, и секрет с такими байтами ещё находится.
     """
+    name = "managed-worker.log"
     logs_dir = out_dir / "hermes-logs"
-    path = logs_dir / "managed-worker.log"
-    if path.is_symlink() or not path.is_file():
-        _unlink_quiet(path)
-        return ""
     try:
-        if not path.resolve().is_relative_to(logs_dir.resolve()):
-            return ""
-        with path.open("rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            size = fh.tell()
-            fh.seek(max(0, size - max(chars * 4, HERMES_LOG_READ_CAP)))
-            raw = fh.read().decode("utf-8", errors="replace")
+        # Корень-симлинк не разыменовываем: O_NOFOLLOW|O_DIRECTORY на нём
+        # даёт ENOTDIR/ELOOP.
+        root_fd = os.open(logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return ""
+    fd = -1
+    try:
+        try:
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=root_fd,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                # Имя подменили симлинком: ссылку убираем, цель не читаем.
+                _unlink_at(root_fd, name)
+            return ""
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            _unlink_at(root_fd, name)
+            return ""
+        start = max(0, st.st_size - max(chars * 4, HERMES_LOG_READ_CAP))
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = st.st_size - start
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks).decode("utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(root_fd)
     text = redact(raw, extra_secrets=list(secrets) if secrets else None)
     return text[-chars:]
 
@@ -1141,11 +1747,11 @@ def docker_command(
     egress_script = script_dir / "egress-allowlist.sh"
     provider = str(route["provider"])
     model = str(route["model"])
-    # Endpoint маршрута: у subq свой (HARNESS_SUBQ_BASE_URL/default), у
-    # остальных — HERMES_BASE_URL.
+    # Endpoint маршрута: свой у subq (HARNESS_SUBQ_BASE_URL/default) и у
+    # прямых провайдеров (DIRECT_PROVIDER_ENDPOINTS), у остальных — HERMES_BASE_URL.
     base_url = route_base_url(route)
     # Hermes знает только --provider custom для произвольного OpenAI-compatible
-    # endpoint'а; "freellmapi"/"openai"/"subq" из манифеста — ярлыки для
+    # endpoint'а; "freellmapi"/"openai"/"subq"/"mistral" из манифеста — ярлыки для
     # chain/preflight, на CLI отдаём custom + --base-url. nvidia-маршруты идут
     # как раньше.
     hermes_provider = provider
@@ -1282,8 +1888,8 @@ def run_route(
     if reset or not workspace.exists():
         reset_workspace(base, workspace)
     env_values = route_environment(route)
-    # Endpoint маршрута: HERMES_BASE_URL для роутера или свой у subq. Остаётся
-    # пустым для nvidia-маршрута в обычном режиме.
+    # Endpoint маршрута: HERMES_BASE_URL для роутера, свой у subq и у прямых
+    # провайдеров (DIRECT_PROVIDER_ENDPOINTS). Пуст для nvidia вне роутера.
     base_url = route_base_url(route)
     if base_url:
         # HERMES_BASE_URL видит egress-скрипт (allowlist) и процесс Hermes;
@@ -1334,6 +1940,7 @@ def run_route(
         idle_state=idle_state,
         activity_state=activity_state,
     )
+    hermes_log_errors: list[str] = []
     try:
         proc = None
         events: list[dict[str, Any]] = []
@@ -1393,9 +2000,9 @@ def run_route(
             log(f"route {route['name']}: {transcript_error}; retrying with legacy -z")
         assert proc is not None
         duration = round(time.monotonic() - started, 2)
-        # Контейнер уже завершён: логи Hermes больше не пишутся, можно
-        # вырезать секреты перед попаданием в артефакт.
-        hermes_log_errors = redact_hermes_home_logs(out_dir, list(secrets))
+        # Контейнер уже завершён: логи Hermes больше не пишутся. Редакцию
+        # делает finally (единая точка для всех веток выхода), повторный
+        # проход здесь лишь дублировал бы обход, маркер и лог.
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
             failure = str(usage.get("failure") or "").strip()
@@ -1462,8 +2069,7 @@ def run_route(
         )
         # Путь таймаута не доходит до redact_hermes_home_logs после цикла
         # попыток, а логи Hermes успели появиться (контейнер жил до kill):
-        # редактируем их здесь, иначе секреты уедут в артефакт.
-        hermes_log_errors = redact_hermes_home_logs(out_dir, list(secrets))
+        # их редактирует finally, общий для всех веток выхода.
         return {
             **route_activity_snapshot(),
             "route": route["name"],
@@ -1475,9 +2081,8 @@ def run_route(
         }
     except OSError as exc:
         # Docker не стартовал, но hermes_home_logs_dir уже мог создать каталог:
-        # на всякий случай прогоняем redact и здесь (no-op без логов), чтобы
-        # ни одна ветка выхода не пропускала редактирование.
-        hermes_log_errors = redact_hermes_home_logs(out_dir, list(secrets))
+        # finally прогонит redact и здесь (no-op без логов), чтобы ни одна
+        # ветка выхода не пропускала редактирование.
         return {
             **route_activity_snapshot(),
             "route": route["name"],
@@ -1487,8 +2092,36 @@ def run_route(
             "hermes_logs_errors": hermes_log_errors,
         }
     finally:
+        # Состояние исключения, уже летящего из try: сбой редакции ниже не
+        # должен его подменить.
+        pending = sys.exc_info()[1]
         heartbeat_stop.set()
-        env_file.unlink(missing_ok=True)
+        try:
+            env_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        # Последний рубеж для ЛЮБОЙ ветки выхода, включая неожиданное
+        # исключение: artifact upload в agent.yml идёт if: always(), и сырые
+        # логи Hermes с секретами не должны уехать в артефакт. Список
+        # мутируется на месте, поэтому возвращаемый attempt тоже его увидит.
+        try:
+            messages = redact_hermes_home_logs(out_dir, list(secrets))
+        except BaseException:
+            # Сбой самой редакции (OOM и т.п.): логи удаляем fail-closed, а
+            # исходное исключение маршрута не теряем; если его нет, сбой
+            # редакции пробрасываем дальше.
+            purged = _purge_hermes_logs(out_dir)
+            log(
+                "hermes-logs: redaction crashed; logs purged (fail-closed)"
+                if purged
+                else "hermes-logs: redaction crashed; purge FAILED (best effort)"
+            )
+            if pending is None:
+                raise
+        else:
+            for message in messages:
+                if message not in hermes_log_errors:
+                    hermes_log_errors.append(message)
 
 
 def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int = 30000) -> str:
