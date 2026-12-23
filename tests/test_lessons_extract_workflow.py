@@ -29,6 +29,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "lessons-extract.yml"
 
+sys.path.insert(0, str(ROOT))
+
+from scripts import key_slots  # noqa: E402
+
 
 class LessonsExtractWorkflowTest(unittest.TestCase):
     @classmethod
@@ -321,6 +325,115 @@ class LessonsExtractQ2QueueTest(unittest.TestCase):
             # Один discriminator (run_id) → один и тот же Q2-ключ, всегда чётный.
             self.assertEqual(selected[0], selected[1])
             self.assertIn(selected[0], self.EVEN_KEYS)
+
+    # --- A-30: канон fah.config.yml rollout ---
+    # Q2-подключение lessons-extract уже на main (#79/T108); эти тесты пинят
+    # канонические свойства rollout: alias→dynamic, auto-add `_4`, мусорные
+    # имена игнорируются, отсутствующий ключ не подменяется чужим,
+    # HARNESS_KEY_SLOTS не выставляется вручную.
+
+    def _allowlisted_names(self) -> list[str]:
+        env = self._step("nvidia-key")["env"]
+        return sorted(name for name in env if name != "DISCRIMINATOR")
+
+    def _workflow_env(self, live: dict[str, str]) -> dict[str, str]:
+        """Env селектора как в workflow: allowlist, отсутствующие секреты пусты."""
+        return {name: live.get(name, "") for name in self._allowlisted_names()}
+
+    def _select(self, env: dict[str, str], discriminator: str, config: Path) -> str:
+        """Прогнать CLI как workflow и вернуть выбранное ИМЯ (значения не печатаются)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            result = self._run_selector(
+                env=env,
+                config=config,
+                discriminator=discriminator,
+                github_output=output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            combined = result.stdout + result.stderr
+            for value in env.values():
+                if len(value) >= 4:
+                    self.assertNotIn(value, combined)
+            line = output.read_text(encoding="utf-8").strip()
+            self.assertRegex(line, r"^name=\S+$")
+            return line.split("=", 1)[1]
+
+    def test_config_alias_is_forwarded_by_workflow_allowlist(self) -> None:
+        # Alias из fah.config.yml обязан попадать в env селектора: иначе его
+        # приоритет молча никогда не сработает.
+        alias = key_slots.resolve_queue_alias(
+            key_slots.load_key_config(ROOT / "fah.config.yml"), "service"
+        )
+        self.assertTrue(alias)
+        self.assertIn(alias, self._allowlisted_names())
+
+    def test_alias_first_then_dynamic_when_alias_key_missing(self) -> None:
+        config = ROOT / "fah.config.yml"
+        alias = key_slots.resolve_queue_alias(
+            key_slots.load_key_config(config), "service"
+        )
+        live_alias = self._workflow_env(
+            {alias: "alias-value", "NVIDIA_API_KEY_4": "four-value"}
+        )
+        for disc in ("0", "1", "7"):
+            self.assertEqual(self._select(live_alias, disc, config), alias)
+        no_alias = self._workflow_env({"NVIDIA_API_KEY_4": "four-value"})
+        for disc in ("0", "1", "7"):
+            self.assertEqual(self._select(no_alias, disc, config), "NVIDIA_API_KEY_4")
+
+    def test_adding_four_expands_rotation_without_code_or_config(self) -> None:
+        # Auto-add: секрет _4 появляется в env без правок кода/конфига и сразу
+        # участвует в ротации. Один и тот же CLI-вызов, меняется только env.
+        config = ROOT / "no-such-fah.config.yml"
+        only_two = self._workflow_env({"NVIDIA_API_KEY_2": "value-two"})
+        self.assertEqual(
+            {self._select(only_two, str(d), config) for d in range(4)},
+            {"NVIDIA_API_KEY_2"},
+        )
+        with_four = self._workflow_env(
+            {"NVIDIA_API_KEY_2": "value-two", "NVIDIA_API_KEY_4": "value-four"}
+        )
+        self.assertEqual(
+            [self._select(with_four, str(d), config) for d in range(4)],
+            ["NVIDIA_API_KEY_2", "NVIDIA_API_KEY_4"] * 2,
+        )
+
+    def test_pool_size_is_discovered_not_hardcoded(self) -> None:
+        # Дырявая нумерация: пул = реально живые чётные имена, N не константа.
+        config = ROOT / "no-such-fah.config.yml"
+        holey = self._workflow_env({"NVIDIA_API_KEY_6": "value-six"})
+        for disc in ("0", "5", "12"):
+            self.assertEqual(self._select(holey, disc, config), "NVIDIA_API_KEY_6")
+
+    def test_garbage_and_q1_names_never_enter_q2_pool(self) -> None:
+        config = ROOT / "no-such-fah.config.yml"
+        env = self._workflow_env({"NVIDIA_API_KEY_4": "value-four"})
+        env.update(
+            {
+                "NVIDIA_API_KEY": "q1-base-value",
+                "NVIDIA_API_KEY_1": "q1-odd-value",
+                "NVIDIA_API_KEY_3": "q1-odd-value-3",
+                "NVIDIA_API_KEY_02": "garbage-leading-zero",
+                "NVIDIA_API_KEY_18": "garbage-over-allowlist",
+                "SUBQ_API_KEY_2": "garbage-wrong-family",
+            }
+        )
+        for disc in ("0", "3", "11"):
+            self.assertEqual(self._select(env, disc, config), "NVIDIA_API_KEY_4")
+
+    def test_missing_alias_key_is_not_substituted_by_q1(self) -> None:
+        config = ROOT / "fah.config.yml"
+        alias = key_slots.resolve_queue_alias(
+            key_slots.load_key_config(config), "service"
+        )
+        env = self._workflow_env({alias: "", "NVIDIA_API_KEY_4": "four-value"})
+        env.update({"NVIDIA_API_KEY": "q1-base-value", "NVIDIA_API_KEY_1": "q1-odd-value"})
+        self.assertEqual(self._select(env, "0", config), "NVIDIA_API_KEY_4")
+
+    def test_workflow_never_sets_harness_key_slots_manually(self) -> None:
+        # Канон: слоты не выставляются вручную; селектор сам обнаруживает ключи.
+        self.assertNotIn("HARNESS_KEY_SLOT", self.text)
 
 
 if __name__ == "__main__":
