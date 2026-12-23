@@ -21,6 +21,12 @@ Pure orchestration, no network and no workflow calls:
   * ``build_candidate_report`` -- candidate_report-compatible dict
     (``harness2-candidate-report/v1``) with patch size/sha256 only; every
     string is redacted, so secret values never reach the report.
+  * ``assemble`` -- one assembly pass above the template: run both candidates
+    through the injected executor in parallel, tolerate one failed candidate
+    (the survivor is used), fail closed when both fail, then compare, choose
+    and fix the choice in a redacted assembly report (``harness2-assembly/v1``).
+  * ``write_assembly_artifact`` -- persist that report plus the final patch as
+    a run directory (``assembly-report.json`` + ``patch.diff``).
 
 Assembler contract and the live fallback
 ----------------------------------------
@@ -46,7 +52,9 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import re
+import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -67,6 +75,9 @@ TASK_KINDS = ("issue", "pr-fix")
 DECISIONS = ("A", "B", "MERGED", "REWRITTEN")
 VERDICTS = ("pass", "fail")
 REPORT_SCHEMA = "harness2-candidate-report/v1"
+ASSEMBLY_SCHEMA = "harness2-assembly/v1"
+ASSEMBLY_REPORT_FILE = "assembly-report.json"
+ASSEMBLY_PATCH_FILE = "patch.diff"
 DECISION_SOURCES = ("assembler", "fallback")
 FINAL_PATCH_SOURCES = ("A", "B", "assembler")
 
@@ -313,6 +324,30 @@ class CandidateOutcome:
     patch: bytes = b""
 
 
+def _validate_outcome(outcome: CandidateOutcome) -> CandidateOutcome:
+    """Validate one candidate result (name already checked A/B)."""
+    _non_empty_str(outcome.model, f"candidate {outcome.name} model")
+    _non_empty_str(outcome.strategy, f"candidate {outcome.name} strategy")
+    if not isinstance(outcome.verify_verdict, str) or (
+        outcome.verify_verdict.strip().lower() not in VERDICTS
+    ):
+        raise AssemblerLayerError(
+            f"candidate {outcome.name} verify verdict must be one of {VERDICTS}"
+        )
+    if (
+        isinstance(outcome.attempts, bool)
+        or not isinstance(outcome.attempts, int)
+        or outcome.attempts < 0
+    ):
+        raise AssemblerLayerError(
+            f"candidate {outcome.name} attempts must be a non-negative integer"
+        )
+    patch = _patch_bytes(outcome.patch, f"candidate {outcome.name}")
+    if not patch.strip():
+        raise AssemblerLayerError(f"candidate {outcome.name} patch is empty")
+    return outcome
+
+
 def validate_outcomes(
     outcomes: Sequence[CandidateOutcome],
 ) -> tuple[CandidateOutcome, CandidateOutcome]:
@@ -340,25 +375,7 @@ def validate_outcomes(
         )
     ordered = (by_name["A"], by_name["B"])
     for outcome in ordered:
-        _non_empty_str(outcome.model, f"candidate {outcome.name} model")
-        _non_empty_str(outcome.strategy, f"candidate {outcome.name} strategy")
-        if not isinstance(outcome.verify_verdict, str) or (
-            outcome.verify_verdict.strip().lower() not in VERDICTS
-        ):
-            raise AssemblerLayerError(
-                f"candidate {outcome.name} verify verdict must be one of {VERDICTS}"
-            )
-        if (
-            isinstance(outcome.attempts, bool)
-            or not isinstance(outcome.attempts, int)
-            or outcome.attempts < 0
-        ):
-            raise AssemblerLayerError(
-                f"candidate {outcome.name} attempts must be a non-negative integer"
-            )
-        patch = _patch_bytes(outcome.patch, f"candidate {outcome.name}")
-        if not patch.strip():
-            raise AssemblerLayerError(f"candidate {outcome.name} patch is empty")
+        _validate_outcome(outcome)
     if ordered[0].model.strip() == ordered[1].model.strip():
         raise AssemblerLayerError("candidates must use different models")
     if ordered[0].strategy.strip() == ordered[1].strategy.strip():
@@ -396,6 +413,68 @@ def rank_candidates(outcomes: Sequence[CandidateOutcome]) -> list[dict[str, Any]
     return ranking
 
 
+@dataclass(frozen=True)
+class CandidateFailure:
+    """One candidate call that produced no usable result.
+
+    ``detail`` is already redacted and truncated at construction time, so a
+    failure can be logged or written to the artifact without leaking a
+    secret from the executor error message.
+    """
+
+    name: str
+    model: str
+    strategy: str
+    error_type: str
+    detail: str = ""
+
+
+def _validate_timeout(timeout: float | None) -> None:
+    if timeout is not None and (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise AssemblerLayerError(
+            "timeout must be a finite positive number or None"
+        )
+
+
+def _collect_candidates(
+    ordered: tuple[CandidatePlan, CandidatePlan],
+    executor: Callable[[CandidatePlan], CandidateOutcome],
+    timeout: float | None,
+) -> tuple[dict[str, CandidateOutcome], dict[str, BaseException], list[str]]:
+    """Run both candidates at once; return results, errors and unfinished names.
+
+    Both calls are submitted before any result is collected, so they run
+    concurrently. Nothing is judged here: the caller decides whether an
+    executor error is fatal (``run_candidates``) or a recorded failure
+    (``run_candidates_tolerant``).
+    """
+    pool = ThreadPoolExecutor(
+        max_workers=len(ordered), thread_name_prefix="candidate"
+    )
+    try:
+        futures = {plan.name: pool.submit(executor, plan) for plan in ordered}
+        _, not_done = wait(futures.values(), timeout=timeout)
+        unfinished = [name for name, future in futures.items() if future in not_done]
+        results: dict[str, CandidateOutcome] = {}
+        errors: dict[str, BaseException] = {}
+        for plan in ordered:
+            future = futures[plan.name]
+            if future in not_done:
+                continue
+            try:
+                results[plan.name] = future.result()
+            except BaseException as exc:  # noqa: BLE001 - callers decide
+                errors[plan.name] = exc
+        return results, errors, unfinished
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def run_candidates(
     candidates: Sequence[CandidatePlan],
     executor: Callable[[CandidatePlan], CandidateOutcome],
@@ -420,47 +499,81 @@ def run_candidates(
     ordered = validate_candidates(candidates)
     if not callable(executor):
         raise AssemblerLayerError("executor must be callable")
-    if timeout is not None and (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout <= 0
-    ):
+    _validate_timeout(timeout)
+    results, errors, unfinished = _collect_candidates(ordered, executor, timeout)
+    if unfinished:
         raise AssemblerLayerError(
-            "timeout must be a finite positive number or None"
+            f"candidates did not finish within {timeout} seconds: "
+            + ", ".join(unfinished)
         )
+    if errors:
+        name, exc = next(iter(errors.items()))
+        detail = _safe(str(exc))[:200]
+        suffix = f": {detail}" if detail else ""
+        raise AssemblerLayerError(
+            f"candidate {name} executor failed ({type(exc).__name__}){suffix}"
+        ) from exc
+    return validate_outcomes([results[plan.name] for plan in ordered])
 
-    pool = ThreadPoolExecutor(
-        max_workers=len(ordered), thread_name_prefix="candidate"
-    )
-    try:
-        futures = {plan.name: pool.submit(executor, plan) for plan in ordered}
-        _, not_done = wait(futures.values(), timeout=timeout)
-        if not_done:
-            unfinished = [
-                name for name, future in futures.items() if future in not_done
-            ]
-            raise AssemblerLayerError(
-                f"candidates did not finish within {timeout} seconds: "
-                + ", ".join(unfinished)
+
+def run_candidates_tolerant(
+    candidates: Sequence[CandidatePlan],
+    executor: Callable[[CandidatePlan], CandidateOutcome],
+    *,
+    timeout: float | None = None,
+) -> tuple[tuple[CandidateOutcome, ...], tuple["CandidateFailure", ...]]:
+    """Run both candidates in parallel; keep the survivor of a failed call.
+
+    Each executor call is one task-runner template call. Unlike
+    ``run_candidates``, an executor error (or a call that misses
+    ``timeout``) is recorded per candidate instead of aborting the run: with
+    one failure the other candidate's outcome is still returned, in A, B
+    order. Successful results are validated as usual -- invalid result data
+    is a bug, not a candidate failure, so it still fails closed, and the
+    model/strategy pair rules apply when both survive. Both failing is left
+    to the caller (``assemble``), which fails closed.
+    """
+    ordered = validate_candidates(candidates)
+    if not callable(executor):
+        raise AssemblerLayerError("executor must be callable")
+    _validate_timeout(timeout)
+    results, errors, unfinished = _collect_candidates(ordered, executor, timeout)
+    failures: list[CandidateFailure] = []
+    for plan in ordered:
+        if plan.name in unfinished:
+            failures.append(
+                CandidateFailure(
+                    name=plan.name,
+                    model=plan.model,
+                    strategy=plan.strategy,
+                    error_type="TimeoutError",
+                    detail=f"did not finish within {timeout} seconds",
+                )
             )
-        results: list[CandidateOutcome] = []
-        errors: list[tuple[str, BaseException]] = []
-        for plan in ordered:
-            try:
-                results.append(futures[plan.name].result())
-            except BaseException as exc:  # noqa: BLE001 - re-raised below
-                errors.append((plan.name, exc))
-        if errors:
-            name, exc = errors[0]
-            detail = _safe(str(exc))[:200]
-            suffix = f": {detail}" if detail else ""
+        elif plan.name in errors:
+            exc = errors[plan.name]
+            failures.append(
+                CandidateFailure(
+                    name=plan.name,
+                    model=plan.model,
+                    strategy=plan.strategy,
+                    error_type=type(exc).__name__,
+                    detail=_safe(str(exc))[:200],
+                )
+            )
+    survivors = [results[plan.name] for plan in ordered if plan.name in results]
+    for outcome in survivors:
+        if not isinstance(outcome, CandidateOutcome):
+            raise AssemblerLayerError("candidate result must be a CandidateOutcome")
+        if outcome.name not in CANDIDATE_NAMES:
             raise AssemblerLayerError(
-                f"candidate {name} executor failed ({type(exc).__name__}){suffix}"
-            ) from exc
-        return validate_outcomes(results)
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+                "candidate result name must be one of "
+                f"{CANDIDATE_NAMES}, got {outcome.name!r}"
+            )
+        _validate_outcome(outcome)
+    if len(survivors) == 2:
+        survivors = list(validate_outcomes(survivors))
+    return tuple(survivors), tuple(failures)
 
 
 # --------------------------------------------------------------------------- assembler
@@ -833,3 +946,228 @@ def build_candidate_report(
         },
     }
     return _redact_obj(report)
+
+
+# --------------------------------------------------------------------------- assembly
+@dataclass(frozen=True)
+class AssemblyRun:
+    """One assembly pass: surviving outcomes, failures, decision, artifact."""
+
+    outcomes: tuple[CandidateOutcome, ...]
+    failures: tuple[CandidateFailure, ...]
+    decision: AssemblerDecision
+    final_patch: bytes
+    report: Mapping[str, Any]
+
+
+def build_assembly_report(
+    outcomes: Sequence[CandidateOutcome],
+    failures: Sequence[CandidateFailure],
+    decision: AssemblerDecision,
+    final_patch: bytes,
+    *,
+    assembler: AssemblerOutput | None = None,
+) -> dict[str, Any]:
+    """Build the redacted assembly artifact (``harness2-assembly/v1``).
+
+    Every candidate is recorded exactly once, either as an ``ok`` entry
+    (verify + patch size/sha256) or as a ``failed`` entry (error type and
+    already-redacted detail). The decision block fixes the choice: decision,
+    source, rationale, notes and the final patch source/size/sha256. All
+    strings are redacted again here; patch contents are never included.
+    """
+    if not isinstance(decision, AssemblerDecision):
+        raise AssemblerLayerError("decision must be an AssemblerDecision")
+    patch = _patch_bytes(final_patch, "final")
+    if not patch.strip():
+        raise AssemblerLayerError("final patch is empty")
+
+    by_outcome: dict[str, CandidateOutcome] = {}
+    for outcome in outcomes:
+        if not isinstance(outcome, CandidateOutcome):
+            raise AssemblerLayerError("candidate result must be a CandidateOutcome")
+        if outcome.name not in CANDIDATE_NAMES:
+            raise AssemblerLayerError(
+                "candidate result name must be one of "
+                f"{CANDIDATE_NAMES}, got {outcome.name!r}"
+            )
+        if outcome.name in by_outcome:
+            raise AssemblerLayerError(f"duplicate candidate result: {outcome.name}")
+        by_outcome[outcome.name] = outcome
+    by_failure: dict[str, CandidateFailure] = {}
+    for failure in failures:
+        if not isinstance(failure, CandidateFailure):
+            raise AssemblerLayerError("candidate failure must be a CandidateFailure")
+        if failure.name not in CANDIDATE_NAMES:
+            raise AssemblerLayerError(
+                "candidate failure name must be one of "
+                f"{CANDIDATE_NAMES}, got {failure.name!r}"
+            )
+        if failure.name in by_failure:
+            raise AssemblerLayerError(f"duplicate candidate failure: {failure.name}")
+        by_failure[failure.name] = failure
+    overlap = sorted(set(by_outcome) & set(by_failure))
+    if overlap:
+        raise AssemblerLayerError(
+            "candidate has both result and failure: " + ", ".join(overlap)
+        )
+    missing = [
+        name
+        for name in CANDIDATE_NAMES
+        if name not in by_outcome and name not in by_failure
+    ]
+    if missing:
+        raise AssemblerLayerError(
+            "candidate has neither result nor failure: " + ", ".join(missing)
+        )
+
+    entries: list[dict[str, Any]] = []
+    for name in CANDIDATE_NAMES:
+        if name in by_outcome:
+            entries.append({"status": "ok", **_candidate_summary(by_outcome[name])})
+        else:
+            failure = by_failure[name]
+            entries.append(
+                {
+                    "name": failure.name,
+                    "model": failure.model,
+                    "strategy": failure.strategy,
+                    "status": "failed",
+                    "error": {
+                        "type": failure.error_type,
+                        "detail": failure.detail,
+                    },
+                }
+            )
+
+    ranking: list[dict[str, Any]] = []
+    if len(by_outcome) == 2:
+        ranking = rank_candidates(tuple(by_outcome[name] for name in CANDIDATE_NAMES))
+
+    report = {
+        "schema": ASSEMBLY_SCHEMA,
+        "candidates": entries,
+        "assembler": _assembler_summary(assembler, decision),
+        "decision": decision.decision,
+        "decision_source": decision.source,
+        "fallback_decision": decision.fallback_decision,
+        "rationale": decision.rationale,
+        "notes": list(decision.notes),
+        "ranking": ranking,
+        "final_patch": {
+            "source": decision.final_patch_source,
+            "bytes": len(patch),
+            "sha256": hashlib.sha256(patch).hexdigest(),
+        },
+    }
+    return _redact_obj(report)
+
+
+def assemble(
+    candidates: Sequence[CandidatePlan],
+    executor: Callable[[CandidatePlan], CandidateOutcome],
+    assembler: AssemblerOutput | None = None,
+    *,
+    contract: Any = _AUTO,
+    timeout: float | None = None,
+) -> AssemblyRun:
+    """One assembly pass above the template: run, compare, choose, record.
+
+    Both candidates run in parallel through ``executor`` (one template call
+    each, with/without memory). With two survivors the assembler verdict is
+    applied through ``decide`` (deterministic ranking is the fallback); with
+    one survivor that candidate is used and the comparison is recorded as
+    skipped; with no survivors the pass fails closed with both error types.
+    The returned report is the artifact ``write_assembly_artifact`` persists.
+    """
+    outcomes, failures = run_candidates_tolerant(
+        candidates, executor, timeout=timeout
+    )
+    if not outcomes:
+        raise AssemblerLayerError(
+            "both candidates failed: "
+            + ", ".join(
+                f"{failure.name} ({failure.error_type})" for failure in failures
+            )
+        )
+    if len(outcomes) == 1:
+        survivor = outcomes[0]
+        failed = failures[0]
+        decision = AssemblerDecision(
+            decision=survivor.name,
+            source="fallback",
+            final_patch_source=survivor.name,
+            fallback_decision=survivor.name,
+            rationale=_safe(
+                f"candidate {failed.name} failed ({failed.error_type}); "
+                f"using surviving candidate {survivor.name}"
+            ),
+            notes=(
+                "assembler comparison skipped: only one candidate produced a result",
+            ),
+        )
+        final_patch = bytes(survivor.patch)
+        report_assembler: AssemblerOutput | None = None
+    else:
+        decision = decide(outcomes, assembler, contract=contract)
+        _, final_patch = select_final_patch(outcomes, assembler, decision)
+        report_assembler = assembler
+    report = build_assembly_report(
+        outcomes,
+        failures,
+        decision,
+        final_patch,
+        assembler=report_assembler,
+    )
+    return AssemblyRun(
+        outcomes=tuple(outcomes),
+        failures=tuple(failures),
+        decision=decision,
+        final_patch=final_patch,
+        report=report,
+    )
+
+
+def write_assembly_artifact(run_dir: str | Path, run: AssemblyRun) -> Path:
+    """Write the assembly artifact atomically and return the directory.
+
+    Layout: ``assembly-report.json`` (the redacted decision record) and
+    ``patch.diff`` (the exact final patch). Everything is staged and only
+    then swapped in, so a failed write never leaves a partial directory and
+    an existing artifact is replaced as a whole. Invalid input writes
+    nothing.
+    """
+    if not isinstance(run, AssemblyRun):
+        raise AssemblerLayerError("run must be an AssemblyRun")
+    target = Path(run_dir)
+    if not target.name:
+        raise AssemblerLayerError("run_dir must name a directory")
+    patch = _patch_bytes(run.final_patch, "final")
+    if not patch.strip():
+        raise AssemblerLayerError("final patch is empty")
+    if not isinstance(run.report, Mapping):
+        raise AssemblerLayerError("run report must be a mapping")
+
+    staging = target.parent / f".{target.name}.tmp-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    try:
+        (staging / ASSEMBLY_REPORT_FILE).write_text(
+            json.dumps(
+                dict(run.report),
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (staging / ASSEMBLY_PATCH_FILE).write_bytes(patch)
+        if target.exists():
+            shutil.rmtree(target)
+        os.replace(staging, target)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return target

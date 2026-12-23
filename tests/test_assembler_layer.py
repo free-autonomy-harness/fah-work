@@ -15,12 +15,19 @@ from unittest import mock
 
 import scripts.assembler_layer as assembler_layer
 from scripts.assembler_layer import (
+    ASSEMBLY_PATCH_FILE,
+    ASSEMBLY_REPORT_FILE,
+    ASSEMBLY_SCHEMA,
     REPORT_SCHEMA,
     AssemblerDecision,
     AssemblerLayerError,
     AssemblerOutput,
+    AssemblyRun,
+    CandidateFailure,
     CandidateOutcome,
     CandidatePlan,
+    assemble,
+    build_assembly_report,
     build_candidate_plan,
     build_candidate_report,
     decide,
@@ -28,9 +35,11 @@ from scripts.assembler_layer import (
     parse_decision,
     rank_candidates,
     run_candidates,
+    run_candidates_tolerant,
     select_final_patch,
     validate_candidates,
     validate_outcomes,
+    write_assembly_artifact,
 )
 
 
@@ -407,6 +416,111 @@ class RunCandidatesTest(unittest.TestCase):
                         lambda candidate: outcome(candidate.name),
                         timeout=bad,  # type: ignore[arg-type]
                     )
+
+
+class TolerantRunTest(unittest.TestCase):
+    def test_a_failing_keeps_b(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "A":
+                raise RuntimeError("boom")
+            return outcome(
+                "B", model=candidate.model, strategy=candidate.strategy
+            )
+
+        survivors, failures = run_candidates_tolerant(plans(), executor)
+        self.assertEqual([result.name for result in survivors], ["B"])
+        self.assertEqual(
+            [(failure.name, failure.error_type) for failure in failures],
+            [("A", "RuntimeError")],
+        )
+        self.assertEqual(failures[0].detail, "boom")
+
+    def test_b_failing_keeps_a(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "B":
+                raise ValueError("no result")
+            return outcome(
+                "A", model=candidate.model, strategy=candidate.strategy
+            )
+
+        survivors, failures = run_candidates_tolerant(plans(), executor)
+        self.assertEqual([result.name for result in survivors], ["A"])
+        self.assertEqual(
+            [(failure.name, failure.error_type) for failure in failures],
+            [("B", "ValueError")],
+        )
+
+    def test_both_succeed_in_ab_order(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            return outcome(
+                candidate.name, model=candidate.model, strategy=candidate.strategy
+            )
+
+        survivors, failures = run_candidates_tolerant(plans(), executor)
+        self.assertEqual([result.name for result in survivors], ["A", "B"])
+        self.assertEqual(failures, ())
+
+    def test_candidates_still_run_in_parallel(self):
+        barrier = threading.Barrier(2, timeout=5)
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            barrier.wait()
+            return outcome(
+                candidate.name, model=candidate.model, strategy=candidate.strategy
+            )
+
+        survivors, failures = run_candidates_tolerant(plans(), executor)
+        self.assertEqual([result.name for result in survivors], ["A", "B"])
+        self.assertEqual(failures, ())
+
+    def test_timeout_keeps_finished_candidate(self):
+        release = threading.Event()
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "A":
+                release.wait(timeout=5)
+            return outcome(
+                candidate.name, model=candidate.model, strategy=candidate.strategy
+            )
+
+        try:
+            survivors, failures = run_candidates_tolerant(
+                plans(), executor, timeout=0.2
+            )
+        finally:
+            release.set()
+        self.assertEqual([result.name for result in survivors], ["B"])
+        self.assertEqual(
+            [(failure.name, failure.error_type) for failure in failures],
+            [("A", "TimeoutError")],
+        )
+
+    def test_invalid_survivor_result_fails_closed(self):
+        def executor(candidate: CandidatePlan):
+            if candidate.name == "A":
+                raise RuntimeError("boom")
+            return {"name": "B"}
+
+        with self.assertRaisesRegex(AssemblerLayerError, "CandidateOutcome"):
+            run_candidates_tolerant(plans(), executor)
+
+    def test_invalid_pair_fails_closed(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            return outcome("A")  # both calls claim to be A
+
+        with self.assertRaisesRegex(AssemblerLayerError, "duplicate"):
+            run_candidates_tolerant(plans(), executor)
+
+    def test_candidates_are_validated_before_running(self):
+        started: list[str] = []
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            started.append(candidate.name)
+            return outcome(candidate.name)
+
+        with self.assertRaises(AssemblerLayerError):
+            run_candidates_tolerant((plan("A"),), executor)
+        self.assertEqual(started, [])
 
 
 class ParseDecisionTest(unittest.TestCase):
@@ -902,6 +1016,238 @@ class ReportTest(unittest.TestCase):
         second = build_candidate_report(outcomes, decision=decision)
         self.assertEqual(first, second)
         self.assertEqual(decision, decide(outcomes, contract=None))
+
+
+class AssembleTest(unittest.TestCase):
+    def ok(self, candidate: CandidatePlan) -> CandidateOutcome:
+        return outcome(
+            candidate.name, model=candidate.model, strategy=candidate.strategy
+        )
+
+    def test_assembler_choice_wins(self):
+        run = assemble(
+            plans(),
+            self.ok,
+            AssemblerOutput(text="DECISION: B\nB is cleaner"),
+            contract=None,
+        )
+        self.assertEqual(run.decision.decision, "B")
+        self.assertEqual(run.decision.source, "assembler")
+        self.assertEqual(run.final_patch, outcome("B").patch)
+        self.assertEqual(run.report["decision"], "B")
+        self.assertEqual(run.report["final_patch"]["source"], "B")
+
+    def test_verify_pass_wins_over_candidate_name(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            return outcome(
+                candidate.name,
+                verdict="fail" if candidate.name == "A" else "pass",
+                model=candidate.model,
+                strategy=candidate.strategy,
+            )
+
+        run = assemble(plans(), executor, contract=None)
+        self.assertEqual(run.decision.decision, "B")
+        self.assertEqual(run.decision.source, "fallback")
+        self.assertEqual(run.final_patch, outcome("B").patch)
+
+    def test_tie_break_prefers_a_deterministically(self):
+        run = assemble(plans(), self.ok, contract=None)
+        self.assertEqual(run.decision.decision, "A")
+        self.assertEqual(run.decision.final_patch_source, "A")
+        self.assertEqual(
+            [entry["name"] for entry in run.report["ranking"]], ["A", "B"]
+        )
+        self.assertEqual(run.final_patch, outcome("A").patch)
+
+    def test_one_failure_uses_the_survivor(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "A":
+                raise RuntimeError("boom")
+            return self.ok(candidate)
+
+        run = assemble(
+            plans(),
+            executor,
+            AssemblerOutput(text="DECISION: A"),
+            contract=None,
+        )
+        self.assertEqual(run.decision.decision, "B")
+        self.assertEqual(run.decision.source, "fallback")
+        self.assertEqual(run.decision.final_patch_source, "B")
+        self.assertEqual(run.final_patch, outcome("B").patch)
+        self.assertEqual([failure.name for failure in run.failures], ["A"])
+        self.assertIn("skipped", " ".join(run.decision.notes))
+        entries = {entry["name"]: entry for entry in run.report["candidates"]}
+        self.assertEqual(entries["A"]["status"], "failed")
+        self.assertEqual(entries["A"]["error"]["type"], "RuntimeError")
+        self.assertEqual(entries["B"]["status"], "ok")
+        self.assertEqual(run.report["ranking"], [])
+        # Nothing to compare against: the assembler output is not consulted.
+        self.assertIsNone(run.report["assembler"])
+
+    def test_both_failures_fail_closed(self):
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "A":
+                raise RuntimeError("a boom")
+            raise ValueError("b boom")
+
+        with self.assertRaisesRegex(
+            AssemblerLayerError,
+            r"both candidates failed: A \(RuntimeError\), B \(ValueError\)",
+        ):
+            assemble(plans(), executor)
+
+    def test_both_failures_message_is_redacted(self):
+        secret = "assemble-secret-value-456"
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            raise RuntimeError(f"auth failed: {secret}")
+
+        with mock.patch.dict(os.environ, {"ASSEMBLE_TEST_API_KEY": secret}):
+            with self.assertRaises(AssemblerLayerError) as caught:
+                assemble(plans(), executor)
+        self.assertNotIn(secret, str(caught.exception))
+
+    def test_run_fields_are_ab_ordered(self):
+        run = assemble(plans(), self.ok, contract=None)
+        self.assertIsInstance(run, AssemblyRun)
+        self.assertEqual([result.name for result in run.outcomes], ["A", "B"])
+        self.assertEqual(run.failures, ())
+
+
+class AssemblyReportTest(unittest.TestCase):
+    def test_result_and_failure_for_same_candidate_is_rejected(self):
+        decision = AssemblerDecision(
+            decision="A",
+            source="fallback",
+            final_patch_source="A",
+            fallback_decision="A",
+            rationale="",
+        )
+        failure = CandidateFailure(
+            name="A", model="m", strategy="s", error_type="RuntimeError"
+        )
+        with self.assertRaisesRegex(AssemblerLayerError, "both result and failure"):
+            build_assembly_report(
+                (outcome("A"),), (failure,), decision, outcome("A").patch
+            )
+
+    def test_missing_candidate_is_rejected(self):
+        decision = AssemblerDecision(
+            decision="A",
+            source="fallback",
+            final_patch_source="A",
+            fallback_decision="A",
+            rationale="",
+        )
+        with self.assertRaisesRegex(AssemblerLayerError, "neither result nor failure"):
+            build_assembly_report((outcome("A"),), (), decision, outcome("A").patch)
+
+    def test_empty_final_patch_is_rejected(self):
+        decision = AssemblerDecision(
+            decision="A",
+            source="fallback",
+            final_patch_source="A",
+            fallback_decision="A",
+            rationale="",
+        )
+        failure = CandidateFailure(
+            name="B", model="m", strategy="s", error_type="RuntimeError"
+        )
+        with self.assertRaisesRegex(AssemblerLayerError, "final patch is empty"):
+            build_assembly_report((outcome("A"),), (failure,), decision, b"  \n")
+
+
+class ArtifactTest(unittest.TestCase):
+    def run_ok(self) -> AssemblyRun:
+        return assemble(
+            plans(),
+            lambda candidate: outcome(
+                candidate.name,
+                model=candidate.model,
+                strategy=candidate.strategy,
+            ),
+            contract=None,
+        )
+
+    def test_layout_and_determinism(self):
+        run = self.run_ok()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "run"
+            returned = write_assembly_artifact(target, run)
+            self.assertEqual(returned, target)
+            report_text = (target / ASSEMBLY_REPORT_FILE).read_text(encoding="utf-8")
+            report = json.loads(report_text)
+            self.assertEqual(report["schema"], ASSEMBLY_SCHEMA)
+            self.assertEqual(report["decision"], "A")
+            self.assertEqual(report["final_patch"]["source"], "A")
+            self.assertEqual(
+                (target / ASSEMBLY_PATCH_FILE).read_bytes(), run.final_patch
+            )
+            # A second write of the same run is byte-identical.
+            write_assembly_artifact(target, run)
+            self.assertEqual(
+                (target / ASSEMBLY_REPORT_FILE).read_text(encoding="utf-8"),
+                report_text,
+            )
+
+    def test_existing_artifact_is_replaced_as_a_whole(self):
+        run = self.run_ok()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "run"
+            target.mkdir()
+            (target / "stale.txt").write_text("old", encoding="utf-8")
+            write_assembly_artifact(target, run)
+            self.assertFalse((target / "stale.txt").exists())
+            self.assertTrue((target / ASSEMBLY_REPORT_FILE).is_file())
+
+    def test_failure_detail_is_redacted_in_artifact(self):
+        secret = "artifact-secret-value-987"
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "B":
+                raise RuntimeError(f"auth failed for {secret}")
+            return outcome(
+                "A", model=candidate.model, strategy=candidate.strategy
+            )
+
+        with mock.patch.dict(os.environ, {"ARTIFACT_TEST_API_KEY": secret}):
+            run = assemble(plans(), executor, contract=None)
+            with tempfile.TemporaryDirectory() as tmp:
+                target = write_assembly_artifact(Path(tmp) / "run", run)
+                blob = (target / ASSEMBLY_REPORT_FILE).read_text(encoding="utf-8")
+        self.assertNotIn(secret, blob)
+        self.assertIn("***", blob)
+        self.assertEqual(run.decision.decision, "A")
+
+    def test_invalid_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "run"
+            with self.assertRaisesRegex(AssemblerLayerError, "AssemblyRun"):
+                write_assembly_artifact(target, "not a run")
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_non_mapping_report_writes_nothing(self):
+        run = AssemblyRun(
+            outcomes=(),
+            failures=(),
+            decision=AssemblerDecision(
+                decision="A",
+                source="fallback",
+                final_patch_source="A",
+                fallback_decision="A",
+                rationale="",
+            ),
+            final_patch=b"diff --git a/x b/x\n+1\n",
+            report="not a mapping",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "run"
+            with self.assertRaisesRegex(AssemblerLayerError, "mapping"):
+                write_assembly_artifact(target, run)
+            self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":
