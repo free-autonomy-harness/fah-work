@@ -876,14 +876,9 @@ def nvidia_vision_call(
     return str(message.get("content") or "")
 
 
-DEFAULT_MODEL_CHAIN = (
-    "nvidia/nemotron-3.5-super-vl-120b-a12b,"  # vision: скриншоты
-    "moonshotai/kimi-k3.1-pro,"                # текст: дайджест HTML
-    "minimaxai/minimax-m3.1-flash,"
-    # mistral-large-4 снят провайдером (HTTP 410 Gone, run 50422936582);
-    # заменён на GLM 5.3 Flash из model_chain.json.
-    "z-ai/glm-5.3-flash,"
-)
+# Решение владельца 2026-12-22: все NVIDIA-модели харнеса заменены одной
+# Nemotron. Один id покрывает и vision (скриншоты), и текст (дайджест HTML).
+DEFAULT_MODEL_CHAIN = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 # Nemotron VL — reasoning-модель: при max_tokens=2048 всё съедало мышление
 # (finish_reason=length, content пустой). Даём запас.
 REVIEW_MAX_TOKENS = 6144

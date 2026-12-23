@@ -92,13 +92,13 @@ class CheckModelsRoutesTest(unittest.TestCase):
                 self.assertIn(f'matrix=["{route}"]', output)
 
     def test_dotted_name_is_accepted(self) -> None:
-        """Именно живой баг: точка в `minimax-m3.1-flash-nvidia`."""
-        code, output, err = _run(self.script, "minimax-m3.1-flash-nvidia")
+        """Именно живой баг: точка в имени маршрута (`subq-savant-1.4-direct`)."""
+        code, output, err = _run(self.script, "subq-savant-1.4-direct")
         self.assertEqual(code, 0, err)
-        self.assertIn("minimax-m3.1-flash-nvidia", output)
+        self.assertIn("subq-savant-1.4-direct", output)
 
     def test_unknown_route_is_rejected(self) -> None:
-        for route in ("not-a-route", "minimax-m3.1", "kimi-k31-pro-nvidia "):
+        for route in ("not-a-route", "subq-savant-1.4", "nemotron-super-vl-nvidia "):
             with self.subTest(route=route):
                 code, output, err = _run(self.script, route)
                 self.assertNotEqual(code, 0, f"неизвестный route принят: {route!r}")
