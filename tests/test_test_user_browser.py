@@ -736,26 +736,51 @@ class ModuleBoundariesTest(unittest.TestCase):
 
 
 class WorkflowIntegrationTest(unittest.TestCase):
-    """Интеграция opt-in: default false, отдельный шаг, артефакты в out/."""
+    """Интеграция: browser-шаги по умолчанию, отдельный шаг, артефакты в out/."""
 
     def setUp(self) -> None:
         text = (ROOT / ".github" / "workflows" / "test-user.yml").read_text(encoding="utf-8")
         self.text = text
         self.doc = yaml.safe_load(text)
 
-    def test_browser_steps_input_defaults_false(self) -> None:
-        triggers = self.doc[True] if True in self.doc else self.doc["on"]
-        inputs = triggers["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["browser_steps"]["type"], "boolean")
-        self.assertIs(inputs["browser_steps"]["default"], False)
-
-    def test_probe_step_exists_and_is_opt_in(self) -> None:
+    def _probe(self) -> dict:
         steps = self.doc["jobs"]["review"]["steps"]
         probe = [s for s in steps if s.get("name") == "Browser-driven multi-step probe"]
         self.assertEqual(len(probe), 1)
-        self.assertEqual(probe[0]["if"], "github.event.inputs.browser_steps == 'true'")
-        self.assertIn("scripts/test_user_browser.py", probe[0]["run"])
-        self.assertNotIn("continue-on-error", probe[0])
+        return probe[0]
+
+    def test_browser_steps_input_defaults_true(self) -> None:
+        # Владелец 2026-12-23: daily dispatch не передаёт browser_steps --
+        # browser-driven test-user обязан идти по умолчанию.
+        triggers = self.doc[True] if True in self.doc else self.doc["on"]
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["browser_steps"]["type"], "boolean")
+        self.assertIs(inputs["browser_steps"]["default"], True)
+
+    def test_probe_step_runs_by_default_and_has_opt_out(self) -> None:
+        probe = self._probe()
+        # Default-on: шаг идёт, пока input явно не false (browser_steps: false).
+        self.assertEqual(probe["if"], "github.event.inputs.browser_steps != 'false'")
+        self.assertIn("scripts/test_user_browser.py", probe["run"])
+        self.assertNotIn("continue-on-error", probe)
+
+    def test_probe_receives_live_url_key_and_project_allowlist(self) -> None:
+        # Нужные inputs: live_url, Q2-ключ (без новых секретов) и allowlist
+        # проекта, иначе не-fain проект (console) падал бы на default fain.
+        probe = self._probe()
+        # Значения, не только наличие ключей: probe обязан получить live_url
+        # прогона и тот же Q2-ключ, что и review-шаг.
+        self.assertEqual(
+            probe["env"]["LIVE_URL"], "${{ github.event.inputs.live_url }}"
+        )
+        self.assertEqual(
+            probe["env"]["NVIDIA_API_KEY"],
+            "${{ secrets[steps.nvidia-key.outputs.name] }}",
+        )
+        self.assertIn('PREFIX=$(python scripts/live_url_prefix.py "$LIVE_URL")', probe["run"])
+        self.assertIn('--live-url "$LIVE_URL"', probe["run"])
+        self.assertIn('--allow-prefix "$PREFIX"', probe["run"])
+        self.assertIn("--out-dir out", probe["run"])
 
     def test_review_step_and_artifacts_untouched(self) -> None:
         # Существующие шаги ревью и upload не изменились семантически.

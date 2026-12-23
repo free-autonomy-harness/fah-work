@@ -17,9 +17,12 @@ NVIDIA_API_KEY=... python scripts/test_user_browser.py \
 текущий URL fain из `core/targets/fain.yml`), `--model`, `--timeout`,
 `--no-stream`.
 
-CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
-(default `false`); при `true` выполняется отдельный шаг после ревью,
-артефакты попадают в тот же upload `out/`.
+CI: workflow `work / test-user` выполняет browser-шаги по умолчанию
+(`browser_steps` default `true`; opt-out -- `browser_steps: false`) отдельным
+шагом после ревью, артефакты попадают в тот же upload `out/`. Шагу передаётся
+allowlist из base-пути live_url проекта (`scripts/live_url_prefix.py`), иначе
+не-fain проект (console) упирался бы в default-префикс fain Pages; отсутствие
+browser runtime -- честный skip (см. ниже), а не красный прогон.
 
 ## Цикл и артефакты
 
