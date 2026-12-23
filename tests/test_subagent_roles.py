@@ -37,12 +37,12 @@ from scripts.subagent_protocol import (  # noqa: E402
     write_request,
 )
 
-# Стек 2026-12-14 (core/AGENTS.md): Savant — читатель/ревьюер, Muse — кодер.
-SAVANT_MODEL = "opencode/subq-savant-1.4-free"
-MUSE_MODEL = "opencode/muse-ember-1.1-free"
-CODER_MODEL = MUSE_MODEL
-READER_MODEL = SAVANT_MODEL
-REVIEWER_MODEL = SAVANT_MODEL
+# Решение владельца 2026-12-23: всё на Nemotron (единственная
+# NVIDIA-модель харнеса), включая все роли субагентов.
+NEMOTRON_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+CODER_MODEL = NEMOTRON_MODEL
+READER_MODEL = NEMOTRON_MODEL
+REVIEWER_MODEL = NEMOTRON_MODEL
 
 ALL_ROLE_MODELS = (
     CODER_MODEL,
@@ -50,13 +50,16 @@ ALL_ROLE_MODELS = (
     REVIEWER_MODEL,
 )
 
+# Неролевая модель для проверок «чужой vs свой»: не входит в ROLE_MODELS.
+NON_ROLE_MODEL = "chain/first"
+
 # Общая цепочка монитора — allow-list для ролевых вызовов. Роли обязаны
 # найти свои модели в этом списке, иначе роль отклонится fail-closed.
-# Muse первой: тест порядка цепочки проверяет, что reviewer идёт не в
-# первую модель цепочки, а в свою (Savant).
+# Первой стоит неролевая модель: тест порядка цепочки проверяет, что
+# reviewer идёт не в первую модель цепочки, а в свою (Nemotron).
 CHAIN_MODELS = (
-    MUSE_MODEL,
-    SAVANT_MODEL,
+    NON_ROLE_MODEL,
+    NEMOTRON_MODEL,
 )
 
 
@@ -73,15 +76,15 @@ class RoleTagsTest(unittest.TestCase):
             },
         )
 
-    def test_no_legacy_nvidia_defaults(self) -> None:
-        # Дрейф стека-2026-12-14: в дефолтах ролей и резервов не остаётся
-        # строк старой NVIDIA-цепочки.
+    def test_role_defaults_are_nemotron(self) -> None:
+        # Решение владельца 2026-12-23: в дефолтах ролей и резервов только
+        # Nemotron — никаких строк прежнего стека.
         defaults = list(ROLE_MODELS.values()) + [
             model for fallbacks in ROLE_FALLBACKS.values() for model in fallbacks
         ]
         for model in defaults:
             with self.subTest(model=model):
-                self.assertIn(model, (SAVANT_MODEL, MUSE_MODEL))
+                self.assertEqual(model, NEMOTRON_MODEL)
 
     def test_valid_roles_exactly_three(self) -> None:
         self.assertEqual(set(VALID_ROLES), {"coder", "reader", "reviewer"})
@@ -176,8 +179,8 @@ class SelfCallGuardTest(unittest.TestCase):
     """Агент не может вызвать субагента на своей же модели."""
 
     def test_self_call_without_same_role_alternative_fails_closed(self) -> None:
-        # В стеке Savant+Muse у роли нет второй одноролевой модели:
-        # своя же модель — единственный кандидат, вызова быть не должно.
+        # Все роли на одной модели Nemotron: у роли нет второй одноролевой
+        # модели, своя же модель — единственный кандидат, вызова быть не должно.
         with self.assertRaises(SelfCallError):
             role_models("reader", caller_model=READER_MODEL)
 
@@ -202,7 +205,7 @@ class SelfCallGuardTest(unittest.TestCase):
             role_models("reader", caller_model=READER_MODEL, allowed=[READER_MODEL])
 
     def test_other_model_allowed(self) -> None:
-        models = role_models("reader", caller_model=CODER_MODEL)
+        models = role_models("reader", caller_model=NON_ROLE_MODEL)
         self.assertEqual(models[0], READER_MODEL)
 
 
@@ -232,8 +235,8 @@ class MonitorRoleRoutingTest(unittest.TestCase):
         self.assertEqual(models[0], READER_MODEL)
 
     def test_role_request_does_not_use_shared_chain_order(self) -> None:
-        # Общая цепочка начинается с модели кодера; роль "reviewer"
-        # обязана пойти в свою модель (Savant), а не в первую цепочки.
+        # Общая цепочка начинается с неролевой модели; роль "reviewer"
+        # обязана пойти в свою модель (Nemotron), а не в первую цепочки.
         request = self._request(role="reviewer")
         models = self.monitor._models_for(request)
         self.assertEqual(models[0], REVIEWER_MODEL)
