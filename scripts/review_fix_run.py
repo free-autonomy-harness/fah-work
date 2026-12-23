@@ -623,10 +623,15 @@ def _attempt_summary(attempt: dict[str, Any]) -> dict[str, Any]:
 
 
 # Классификация попытки для retry-пасса. Маркеры ищутся в тексте ошибки,
-# который уже прошёл redact, поэтому секреты сюда не попадают. Числа статусов
-# требуют границы слова и не считаются, если это миллисекунды (duration_ms=401).
-_HTTP_5XX_RE = re.compile(r"(?<![\w._=])5\d{2}\b(?!\s*(?:ms|milliseconds))")
-_HTTP_4XX_RE = re.compile(r"(?<![\w._=])4\d{2}\b(?!\s*(?:ms|milliseconds))")
+# который уже прошёл redact, поэтому секреты сюда не попадают.
+# Статус провайдера: "HTTP 503", "503 Service Unavailable", "status=503",
+# "code: 429". "=" без status-префикса не принимается, а число не считается
+# статусом, если это миллисекунды (duration_ms=401).
+_HTTP_STATUS_RE = re.compile(
+    r"(?:^|(?:(?:http(?:[_ ]status)?|status|code)\s*[=:]\s*|[^\w._=]))"
+    r"([45]\d{2})\b(?!\s*(?:ms|milliseconds))",
+    re.IGNORECASE | re.MULTILINE,
+)
 _HTTP_RATE_LIMIT_RE = re.compile(r"\b429\b|too many requests|rate limit", re.IGNORECASE)
 _TIMEOUT_TEXT_RE = re.compile(
     r"timeout|timed out|deadline|no progress|idle limit", re.IGNORECASE
@@ -659,6 +664,11 @@ def classify_attempt(attempt: dict[str, Any]) -> str:
     return "infra"
 
 
+def _http_statuses(text: str) -> list[int]:
+    """HTTP-статусы из текста ошибки (4xx/5xx), без ложных чисел из duration_ms."""
+    return [int(match.group(1)) for match in _HTTP_STATUS_RE.finditer(text)]
+
+
 def is_retryable_attempt(attempt: dict[str, Any]) -> bool:
     """Retryable-класс: только провайдерные 5xx/timeout/сеть.
 
@@ -669,14 +679,17 @@ def is_retryable_attempt(attempt: dict[str, Any]) -> bool:
     if classify_attempt(attempt) != "infra":
         return False
     error = str(attempt.get("error") or "")
-    if _HTTP_4XX_RE.search(error) and not _HTTP_5XX_RE.search(error):
+    statuses = _http_statuses(error)
+    has_5xx = any(500 <= status <= 599 for status in statuses)
+    has_4xx = any(400 <= status <= 499 for status in statuses)
+    if has_4xx and not has_5xx:
         return False
-    if _HTTP_RATE_LIMIT_RE.search(error) and not _HTTP_5XX_RE.search(error):
+    if _HTTP_RATE_LIMIT_RE.search(error) and not has_5xx:
         return False
     if attempt.get("idle_killed"):
         return True
     return bool(
-        _HTTP_5XX_RE.search(error)
+        has_5xx
         or _TIMEOUT_TEXT_RE.search(error)
         or _NETWORK_TEXT_RE.search(error)
     )
@@ -687,6 +700,23 @@ def _retry_delay(pass_index: int, base: float, cap: float) -> float:
     # exponent ограничен: 2**большое не должно переполнять float.
     delay = float(base) * (2 ** min(max(0, pass_index), 16))
     return max(0.0, min(delay, float(cap)))
+
+
+def _log_attempt(name: str, attempt: dict[str, Any]) -> None:
+    """Честная строка попытки: класс считается по её финальному итогу.
+
+    Вызывается ПОСЛЕ check: иначе exit=0 с пустым patch логировался бы как
+    success, а следом шло бы «produced nothing usable».
+    """
+    duration = attempt.get("duration_s")
+    error_text = run_chain.redact(str(attempt.get("error") or ""))[:200]
+    run_chain.log(
+        f"{name}: {attempt.get('route')} ({attempt.get('model')}) "
+        f"class={classify_attempt(attempt)} "
+        f"retryable={is_retryable_attempt(attempt)} "
+        f"duration={duration if duration is not None else 'n/a'}s"
+        + (f" error={error_text}" if error_text else "")
+    )
 
 
 def _pass_record(
@@ -834,18 +864,9 @@ def run_phase(
             attempt["kind"] = "route"
             attempts.append(attempt)
             pass_attempts.append(attempt)
-            klass = classify_attempt(attempt)
-            retryable = is_retryable_attempt(attempt)
-            duration = attempt.get("duration_s")
-            error_text = run_chain.redact(str(attempt.get("error") or ""))[:200]
-            run_chain.log(
-                f"{name}: {attempt['route']} ({attempt['model']}) class={klass} "
-                f"retryable={retryable} "
-                f"duration={duration if duration is not None else 'n/a'}s"
-                + (f" error={error_text}" if error_text else "")
-            )
             if attempt.get("exit") == 0:
                 artifact = None
+                check_error: str | None = None
                 if check is not None:
                     try:
                         artifact = check(route)
@@ -853,11 +874,16 @@ def run_phase(
                         # exit=0 без пригодного результата -- не успех: следующий
                         # маршрут продолжит с накопленного workspace.
                         attempt["error"] = str(exc)
-                        run_chain.log(
-                            f"{name}: route {route['name']} produced nothing "
-                            f"usable: {run_chain.redact(str(exc))}"
-                        )
-                        continue
+                        check_error = run_chain.redact(str(exc))
+                # Лог только по финальному итогу: при ошибке check'а класс уже
+                # content, а не success.
+                _log_attempt(name, attempt)
+                if check_error is not None:
+                    run_chain.log(
+                        f"{name}: route {route['name']} produced nothing "
+                        f"usable: {check_error}"
+                    )
+                    continue
                 passes.append(
                     _pass_record(pass_index, pass_attempts, status="success")
                 )
@@ -874,6 +900,9 @@ def run_phase(
                     "passes": passes,
                     "stats": _phase_stats(passes, attempts),
                 }
+            # Сюда доходит только неуспешный маршрут: лог честный, без
+            # преждевременного success.
+            _log_attempt(name, attempt)
         record = _pass_record(pass_index, pass_attempts, status="failed")
         passes.append(record)
         if record["retryable"] and pass_index + 1 < passes_limit:

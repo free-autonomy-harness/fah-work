@@ -714,6 +714,66 @@ class ReviewFixRunTest(unittest.TestCase):
         self.assertEqual(delays[:4], [30.0, 60.0, 120.0, 240.0])
         self.assertEqual(delays[4:], [300.0, 300.0, 300.0, 300.0])
 
+    def test_implement_infra_failure_does_not_publish_patch(self) -> None:
+        """Implement исчерпал passes на 5xx: out/patch.diff не публикуется."""
+        transport = self.success_transport(
+            error_calls={1: "HTTP 503", 2: "HTTP 503"}
+        )
+        code, _ = self.run_main(self.make_task(), transport=transport)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
+        result = self.result()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_class"], "infra")
+        self.assertIsNone(result["patch"])
+        self.assertFalse((self.out / "patch.diff").exists())
+        implement = result["phases"][1]
+        self.assertEqual(implement["error_class"], "infra")
+        self.assertEqual(implement["stats"]["passes"], 2)
+        self.assertEqual(implement["stats"]["retryable"], 2)
+
+    def test_attempt_log_reports_content_after_failed_check(self) -> None:
+        """Пустой patch логируется как content, без преждевременного success."""
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code, _ = self.run_main(self.make_task())
+
+        self.assertEqual(code, 1)
+        implement_lines = [
+            line
+            for line in buffer.getvalue().splitlines()
+            if "implement:" in line and "class=" in line
+        ]
+        self.assertTrue(implement_lines, "implement attempt must be logged")
+        self.assertIn("class=content", implement_lines[0])
+        self.assertNotIn("class=success", implement_lines[0])
+
+    def test_status_heuristic_accepts_status_eq_and_ignores_ms(self) -> None:
+        # status=503 -- настоящий 5xx, retryable (раньше "=" прятал статус).
+        self.assertTrue(
+            review_fix_run.is_retryable_attempt(
+                {"exit": 1, "error": "provider said status=503"}
+            )
+        )
+        # duration_ms=401 -- не HTTP 401: timeout остаётся retryable.
+        self.assertTrue(
+            review_fix_run.is_retryable_attempt(
+                {"exit": None, "error": "timeout after 600s (duration_ms=401)"}
+            )
+        )
+        # Настоящий 401 по-прежнему не ретраится.
+        self.assertFalse(
+            review_fix_run.is_retryable_attempt(
+                {"exit": 1, "error": "HTTP 401 Unauthorized"}
+            )
+        )
+        self.assertEqual(review_fix_run._http_statuses("HTTP 503"), [503])
+        self.assertEqual(review_fix_run._http_statuses("status=503"), [503])
+        self.assertEqual(review_fix_run._http_statuses("duration_ms=401"), [])
+
     def test_retry_log_is_honest_and_does_not_leak_secrets(self) -> None:
         secret = "tok-super-secret-value-123"
         transport = self.success_transport(
