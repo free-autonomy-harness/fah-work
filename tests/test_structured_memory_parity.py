@@ -53,7 +53,7 @@ EXPECTED_SHA256 = (
     "a23d99d3724907a6fe8db50b79edb7537886ea5d5a55640bc3ce50fe67887316"
 )
 # Reviewed bytes of this work copy (retrieval subset of the pin above).
-WORK_SHA256 = "7140d40aced9977770b460930c8e10bd819b1bd6269d3c5de0afa6ec27fb1c83"
+WORK_SHA256 = "49a732a50dcad01c551bf849284cc1747282c23ff278ebf2075e34366ad94fc5"
 
 # Schema surface of the canonical copy pinned by EXPECTED_SHA256.
 CANONICAL_REQUIRED = {
