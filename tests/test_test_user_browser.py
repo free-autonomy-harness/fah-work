@@ -768,9 +768,17 @@ class WorkflowIntegrationTest(unittest.TestCase):
         # Нужные inputs: live_url, Q2-ключ (без новых секретов) и allowlist
         # проекта, иначе не-fain проект (console) падал бы на default fain.
         probe = self._probe()
-        self.assertIn("LIVE_URL", probe["env"])
-        self.assertIn("NVIDIA_API_KEY", probe["env"])
+        # Значения, не только наличие ключей: probe обязан получить live_url
+        # прогона и тот же Q2-ключ, что и review-шаг.
+        self.assertEqual(
+            probe["env"]["LIVE_URL"], "${{ github.event.inputs.live_url }}"
+        )
+        self.assertEqual(
+            probe["env"]["NVIDIA_API_KEY"],
+            "${{ secrets[steps.nvidia-key.outputs.name] }}",
+        )
         self.assertIn('PREFIX=$(python scripts/live_url_prefix.py "$LIVE_URL")', probe["run"])
+        self.assertIn('--live-url "$LIVE_URL"', probe["run"])
         self.assertIn('--allow-prefix "$PREFIX"', probe["run"])
         self.assertIn("--out-dir out", probe["run"])
 

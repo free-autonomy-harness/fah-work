@@ -27,6 +27,14 @@ class LiveUrlPrefixTest(unittest.TestCase):
             "https://free-autonomy-harness.github.io/fah-console/",
         )
 
+    def test_dotless_last_segment_is_a_project_directory(self) -> None:
+        # Ревью #122: без завершающего / префикс не должен сужаться до host/.
+        self.assertEqual(
+            lup.live_url_prefix("https://free-autonomy-harness.github.io/fah-console"),
+            "https://free-autonomy-harness.github.io/fah-console/",
+        )
+        self.assertEqual(lup.live_url_prefix("https://host/a/b"), "https://host/a/b/")
+
     def test_query_and_fragment_are_dropped(self) -> None:
         self.assertEqual(
             lup.live_url_prefix("https://host/fain/settings.html?token=x#top"),

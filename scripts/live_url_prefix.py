@@ -14,9 +14,18 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 def live_url_prefix(live_url: str) -> str:
-    """https://host/base/page.html?q#f -> https://host/base/ (idempotent)."""
+    """https://host/base/page.html?q#f -> https://host/base/ (idempotent).
+
+    Сегмент без точки (``/fah-console``) считается директорией проекта и
+    получает завершающий ``/``: иначе префикс сузился бы до ``https://host/``
+    и allowlist стал бы шире проекта. Сегмент с точкой (``index.html``) --
+    страница, от неё берётся директория.
+    """
     parts = urlsplit(live_url.strip())
-    path = parts.path if parts.path.endswith("/") else parts.path.rsplit("/", 1)[0] + "/"
+    path = parts.path
+    if not path.endswith("/"):
+        head, _, last = path.rpartition("/")
+        path = head + "/" if "." in last else path + "/"
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
