@@ -2,7 +2,7 @@
 
 **Что это.** `fah-work` — воркер автономного
 конвейера FAH. Он получает задачу из `fah-core`, запускает модель (цепочка
-маршрутов NVIDIA с fallback) в Docker, и отдаёт готовый патч артефактом.
+маршрутов SubQ → NVIDIA с fallback) в Docker, и отдаёт готовый патч артефактом.
 Код пишет только воркер; `fah-core` выбирает задачу и делает PR/merge, а
 `fah-manage-settings` только настраивает GitHub.
 
@@ -43,13 +43,16 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 ## Секреты и права, которые реально нужны
 
-- **`NVIDIA_API_KEY`** — ключ моделей для цепочки агентов (org secret, visibility
-  на `fah-work`). Опционально несколько ключей `NVIDIA_API_KEY_1..N` +
-  переменная `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
+- **`SUBQ_API_KEY`** — ключ прямого SubQ-маршрута `subq-savant-1.4-direct`
+  (основной маршрут цепочки).
+- **`NVIDIA_API_KEY`** — ключ NVIDIA-маршрута цепочки
+  (`nemotron-super-vl-nvidia`; org secret, visibility на `fah-work`).
+  Опционально несколько ключей `NVIDIA_API_KEY_1..N` + переменная
+  `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
   без нумерованных ключей параллелизма нет).
 - **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
-  mistral для FreeLLMAPI-роутера); прямой маршрут `mistral-large-4` ходит
-  напрямую на `api.mistral.ai`.
+  mistral для FreeLLMAPI-роутера и provider-smoke); прямой провайдер mistral
+  поддержан в `run_chain.py`, но в боевой цепочке маршрута нет.
 - **`FREELLMAPI_KEY`** — ключ агрегатора FreeLLMAPI (роутер
   `scripts/model_chain.freellmapi.json`, model `auto`). В харнесе два
   агрегатора — NVIDIA и FreeLLMAPI; сторонние upstream'ы подключаются только
@@ -71,20 +74,21 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 - Доступ к целевому репо для бота настраивается владельцем (UI GitHub);
   артефакт патча доставляется через `repository_dispatch` от `fah-core`.
 
-## Цепочка моделей агента (2026-12-21)
+## Цепочка моделей агента (2026-12-22)
 
-Порядок в `scripts/model_chain.json` (закреплён тестом `tests/test_model_stack.py`):
+Порядок в `scripts/model_chain.json` (закреплён тестами
+`tests/test_model_stack.py` и `tests/test_nemotron_chain_guard.py`) — ровно
+два маршрута:
 
-1. `minimax-m3.1-flash-nvidia` (NVIDIA_API_KEY).
-2. `inkling-2-small-nvidia` (NVIDIA_API_KEY).
-3. `mistral-large-4` — прямой `https://api.mistral.ai/v1`, ключ
-   `MISTRAL_API_KEY_1` (тот же, что слот mistral в FreeLLMAPI; NVIDIA-вариант
-   mistral-large-4 отдал 410 Gone и удалён).
-4. `glm-5.3-flash-nvidia` — **только последний резерв** («пока не используем»,
-   решение владельца); вызывается, только если 1–3 упали. Запрет glm касался
-   только OpenCode-субагентов: в харнес-цепочке fah-work он допустим (решение
-   владельца 2026-12-22), в том числе на вершине лестницы сложности.
+1. `subq-savant-1.4-direct` — прямой SubQ (`subq-savant-1.4`, ключ
+   `SUBQ_API_KEY`, `reasoning_effort=max`): основной маршрут.
+2. `nemotron-super-vl-nvidia` — `nvidia/nemotron-3.5-super-vl-120b-a12b`
+   (NVIDIA_API_KEY): единственный NVIDIA-маршрут, fallback.
 
+- Лестница сложности `scripts/complexity.py` схлопнута до этих же двух
+  моделей: Nemotron занимает нижний уровень, прямой SubQ — вершину
+  (уровень 6). Уровни 1–5 стартуют с Nemotron и падают только вверх, в SubQ;
+  уровень 6 стартует сразу с SubQ.
 - **Выдуманные прямые маршруты сторонних агрегаторов удалены** (факт владельца
   2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; внешние
   upstream'ы подключаются только внутри FreeLLMAPI, отдельного провайдера и
@@ -93,18 +97,21 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   не идентифицировать, и deepseek-маршрут не заведён в основной цепочке; при
   `llm: freellmapi` используется `scripts/model_chain.freellmapi.json`
   (provider `freellmapi`, model `auto`, ключ `FREELLMAPI_KEY`).
-- Прямой провайдер mistral ходит на свой endpoint
-  (`DIRECT_PROVIDER_ENDPOINTS` в `scripts/run_chain.py`), не через
-  `HERMES_BASE_URL`; нет ключа → preflight пропускает маршрут, цепочка не
-  падает и чужой ключ не подставляется (key_env зафиксирован в валидаторе).
-- `kimi-k3.1-pro` и `nvidia/nemotron-3.5-super-vl-120b-a12b` убраны из
-  цепочки и из allowlist (решение владельца); лестница сложности
-  `scripts/complexity.py` пересобрана: inkling=1 → minimax=3 → glm=6.
-- Kilo `kilo/nvidia/nemotron-3.5-super-vl:free` — **осознанно отключён**:
-  в контуре нет endpoint'а kilo (нет провайдера в `provider_smoke.py`,
-  workflow и секретах). Когда endpoint будет заведён, kilo подключается
-  ПОСЛЕДНИМ аварийным резервом (после glm), секрет — `KILO_API_KEY`.
-  Endpoint не выдумываем: до явного подключения цепочка его не содержит.
+- Прямой провайдер mistral остаётся поддержанным в `scripts/run_chain.py`
+  (`DIRECT_PROVIDER_ENDPOINTS`) и ходит на свой endpoint, не через
+  `HERMES_BASE_URL`; в боевой цепочке его больше нет. Нет ключа маршрута →
+  preflight пропускает маршрут, цепочка не падает и чужой ключ не
+  подставляется (key_env зафиксирован в валидаторе).
+- Исторический контекст: `kimi-k3.1-pro` выведен из цепочки и allowlist
+  решением владельца 2026-12-21. Nemotron-консолидация 2026-12-22 (#104)
+  заменила остальные NVIDIA-маршруты (`minimax-m3.1-flash`,
+  `inkling-2-small`, `glm-5.3-flash`) одной
+  `nvidia/nemotron-3.5-super-vl-120b-a12b` и убрала из боевой цепочки прямой
+  `mistral-large-4` (его NVIDIA-вариант отдал 410 Gone и удалён раньше).
+  Kilo `kilo/nvidia/nemotron-3.5-super-vl:free` осознанно не подключён: в
+  контуре нет endpoint'а kilo (нет провайдера в `provider_smoke.py`, workflow
+  и секретах). Когда endpoint будет заведён, kilo подключается отдельным
+  решением, секрет — `KILO_API_KEY`; endpoint не выдумываем.
 
 ## Что здесь лежит (кратко)
 
@@ -112,7 +119,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 |---|---|
 | `scripts/run_agent.sh`, `scripts/run_chain.py` | Docker + цепочка моделей + fallback; watchdog простоя маршрута (`HARNESS_ROUTE_IDLE_SECONDS`, default 1200 с, 0 = off) считает прогрессом и mtime файлов, и вывод контейнера |
 | `scripts/model_chain.json` | единый список моделей для агента и субагентов |
-| `scripts/preflight_once.py` | короткий preflight NVIDIA перед каждым маршрутом |
+| `scripts/preflight_once.py` | короткий preflight перед каждым маршрутом (endpoint маршрута: NVIDIA, SubQ или роутер) |
 | `scripts/make_patch.sh` | патч из workspace без `.git` |
 | `scripts/fetch_issue.py` | промпт из issue + state + команды verify |
 | `scripts/notify.py` | dispatch `core/publish`, structured-диагностика |
