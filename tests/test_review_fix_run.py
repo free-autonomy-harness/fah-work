@@ -6,12 +6,14 @@ reset workspace, сборку docker-команды и запись route-*.md/j
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +60,8 @@ class FakeTransport:
         fail_calls: set[int] | None = None,
         empty_calls: set[int] | None = None,
         no_edit_calls: set[int] | None = None,
+        error_calls: dict[int, str] | None = None,
+        timeout_calls: set[int] | None = None,
     ) -> None:
         self.workspace = workspace
         self.plan = plan
@@ -66,6 +70,10 @@ class FakeTransport:
         self.fail_calls = fail_calls or set()
         self.empty_calls = empty_calls or set()
         self.no_edit_calls = no_edit_calls or set()
+        # error_calls: номер вызова -> stderr провайдерной ошибки (HTTP 503...),
+        # timeout_calls: номер вызова -> subprocess.TimeoutExpired.
+        self.error_calls = error_calls or {}
+        self.timeout_calls = timeout_calls or set()
         self.calls: list[dict] = []
 
     def __call__(self, cmd, **kwargs):
@@ -83,6 +91,15 @@ class FakeTransport:
             "model": "fake-model",
             "session_id": "fake-session",
         }
+        if index in self.timeout_calls:
+            raise subprocess.TimeoutExpired(cmd, 1)
+        if index in self.error_calls:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=1,
+                stdout=json.dumps(init) + "\n",
+                stderr=self.error_calls[index],
+            )
         if index in self.fail_calls:
             return subprocess.CompletedProcess(
                 args=cmd,
@@ -180,6 +197,7 @@ class ReviewFixRunTest(unittest.TestCase):
         transport: FakeTransport | None = None,
         extra: tuple[str, ...] = (),
         chain: Path | None = None,
+        sleep: list[float] | None = None,
     ) -> tuple[int, FakeTransport]:
         task_path = self.root / "task.json"
         task_path.write_text(
@@ -203,8 +221,14 @@ class ReviewFixRunTest(unittest.TestCase):
             *extra,
         ]
         env = {"NVIDIA_API_KEY": "test-secret-key-value"}
+        # Fake clock: настоящий time.sleep в тестах не выполняется никогда,
+        # а задержки backoff записываются для проверки.
+        self.sleep_calls = sleep if sleep is not None else []
         with mock.patch.dict(os.environ, env, clear=False), \
-                mock.patch.object(run_chain, "run_streaming", fake):
+                mock.patch.object(run_chain, "run_streaming", fake), \
+                mock.patch.object(
+                    review_fix_run.time, "sleep", self.sleep_calls.append
+                ):
             code = review_fix_run.main(argv)
         return code, fake
 
@@ -517,6 +541,196 @@ class ReviewFixRunTest(unittest.TestCase):
         self.assertEqual(phases[0]["route"], "second-route")
         self.assertEqual(len(phases[0]["attempts"]), 2)
         self.assertEqual(phases[0]["attempts"][0]["exit"], 1)
+
+    # -- provider retry passes -------------------------------------------
+
+    def test_retryable_5xx_retries_pass_then_succeeds(self) -> None:
+        """503 на единственном маршруте: backoff, второй проход, успех."""
+        transport = self.success_transport(
+            error_calls={0: "HTTP 503: Service Unavailable"}
+        )
+        code, fake = self.run_main(self.make_task(), transport=transport)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
+        result = self.result()
+        self.assertEqual(result["status"], "success")
+        self.assertIsNone(result["error_class"])
+        phase = result["phases"][0]
+        self.assertEqual(phase["status"], "success")
+        self.assertEqual([p["pass"] for p in phase["passes"]], [1, 2])
+        self.assertEqual(phase["passes"][0]["error_class"], "infra")
+        self.assertTrue(phase["passes"][0]["retryable"])
+        self.assertEqual(
+            phase["passes"][0]["backoff_s"],
+            review_fix_run.RETRY_BACKOFF_BASE_SECONDS,
+        )
+        self.assertEqual(phase["attempts"][0]["class"], "infra")
+        self.assertTrue(phase["attempts"][0]["retryable"])
+        self.assertEqual(phase["stats"]["passes"], 2)
+        self.assertEqual(phase["stats"]["retryable"], 1)
+        # plan: 503 -> plan ok -> implement ok
+        self.assertEqual(
+            [c["phase"] for c in fake.calls], ["plan", "plan", "implement"]
+        )
+
+    def test_exhausted_passes_report_infra_with_stats(self) -> None:
+        """Все проходы -- 5xx: явный abort с error_class=infra и статистикой."""
+        transport = FakeTransport(
+            workspace=self.workspace,
+            error_calls={0: "HTTP 503", 1: "HTTP 502 Bad Gateway"},
+        )
+        code, fake = self.run_main(self.make_task(), transport=transport)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
+        result = self.result()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error_class"], "infra")
+        self.assertIn("infra/unconfirmed", result["error"])
+        self.assertIsNone(result["patch"])
+        self.assertFalse((self.out / "patch.diff").exists())
+        phase = result["phases"][0]
+        self.assertEqual(phase["error_class"], "infra")
+        self.assertEqual(phase["stats"]["passes"], 2)
+        self.assertEqual(phase["stats"]["attempts"], 2)
+        self.assertEqual(phase["stats"]["infra"], 2)
+        self.assertEqual(phase["stats"]["retryable"], 2)
+        self.assertEqual(
+            phase["stats"]["backoff_s"],
+            review_fix_run.RETRY_BACKOFF_BASE_SECONDS,
+        )
+        self.assertEqual([p["attempts"] for p in phase["passes"]], [1, 1])
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_auth_401_is_not_retried(self) -> None:
+        """401 -- провайдерная причина (infra), но не retryable."""
+        transport = FakeTransport(
+            workspace=self.workspace,
+            error_calls={0: "HTTP 401 Unauthorized: invalid api key"},
+        )
+        code, fake = self.run_main(self.make_task(), transport=transport)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sleep_calls, [])
+        result = self.result()
+        self.assertEqual(result["error_class"], "infra")
+        phase = result["phases"][0]
+        self.assertEqual(phase["stats"]["passes"], 1)
+        self.assertEqual(phase["attempts"][0]["class"], "infra")
+        self.assertFalse(phase["attempts"][0]["retryable"])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_retry_only_after_all_routes_exhausted(self) -> None:
+        """Retry стартует только после обхода ВСЕХ маршрутов прохода."""
+        transport = self.success_transport(
+            error_calls={0: "HTTP 503", 1: "HTTP 503"}
+        )
+        code, fake = self.run_main(
+            self.make_task(), transport=transport, chain=self.two_route_chain()
+        )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
+        phase = self.result()["phases"][0]
+        self.assertEqual(phase["route"], "first-route")
+        self.assertEqual(
+            phase["passes"][0]["routes"], ["first-route", "second-route"]
+        )
+        self.assertEqual(phase["passes"][0]["attempts"], 2)
+        # 2 упавших маршрута в первом проходе, затем plan+implement во втором.
+        self.assertEqual(len(fake.calls), 4)
+
+    def test_mixed_5xx_and_401_does_not_retry(self) -> None:
+        transport = FakeTransport(
+            workspace=self.workspace,
+            error_calls={0: "HTTP 503", 1: "HTTP 401"},
+        )
+        code, _ = self.run_main(
+            self.make_task(), transport=transport, chain=self.two_route_chain()
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sleep_calls, [])
+        phase = self.result()["phases"][0]
+        self.assertEqual(phase["stats"]["passes"], 1)
+        self.assertEqual(phase["error_class"], "infra")
+        self.assertFalse(phase["passes"][0]["retryable"])
+
+    def test_content_failure_stops_retry_even_after_5xx(self) -> None:
+        """Пустой answer -- контентный провал: retry-пасс не запускается."""
+        transport = FakeTransport(
+            workspace=self.workspace,
+            error_calls={0: "HTTP 503"},
+            empty_calls={1, 2},
+        )
+        code, _ = self.run_main(
+            self.make_task(), transport=transport, chain=self.two_route_chain()
+        )
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sleep_calls, [])
+        phase = self.result()["phases"][0]
+        self.assertEqual(phase["stats"]["passes"], 1)
+        self.assertEqual(phase["error_class"], "content")
+        self.assertEqual(
+            [a["class"] for a in phase["attempts"]], ["infra", "content"]
+        )
+        self.assertFalse(phase["passes"][0]["retryable"])
+
+    def test_empty_patch_is_not_retried(self) -> None:
+        """exit=0 без patch -- контентный провал, а не провайдерный retry."""
+        code, _ = self.run_main(self.make_task())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.sleep_calls, [])
+        phase = self.result()["phases"][1]
+        self.assertEqual(phase["error_class"], "content")
+        self.assertEqual(phase["stats"]["passes"], 1)
+
+    def test_timeout_is_retryable(self) -> None:
+        transport = self.success_transport(timeout_calls={0})
+        code, _ = self.run_main(self.make_task(), transport=transport)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
+        phase = self.result()["phases"][0]
+        self.assertEqual(phase["attempts"][0]["class"], "infra")
+        self.assertTrue(phase["attempts"][0]["retryable"])
+        self.assertIn("timeout", phase["attempts"][0]["error"])
+
+    def test_retry_backoff_is_exponential_and_capped(self) -> None:
+        base = review_fix_run.RETRY_BACKOFF_BASE_SECONDS
+        cap = review_fix_run.RETRY_BACKOFF_MAX_SECONDS
+        delays = [review_fix_run._retry_delay(i, base, cap) for i in range(8)]
+        self.assertEqual(delays[:4], [30.0, 60.0, 120.0, 240.0])
+        self.assertEqual(delays[4:], [300.0, 300.0, 300.0, 300.0])
+
+    def test_retry_log_is_honest_and_does_not_leak_secrets(self) -> None:
+        secret = "tok-super-secret-value-123"
+        transport = self.success_transport(
+            error_calls={0: f"HTTP 503 key={secret}"},
+        )
+        buffer = io.StringIO()
+        with mock.patch.dict(os.environ, {"LEAKY_TOKEN": secret}, clear=False), \
+                redirect_stdout(buffer):
+            code, _ = self.run_main(self.make_task(), transport=transport)
+
+        self.assertEqual(code, 0)
+        logs = buffer.getvalue()
+        self.assertIn("class=infra", logs)
+        self.assertIn("retryable=True", logs)
+        self.assertIn("duration=", logs)
+        self.assertIn("retrying the full chain", logs)
+        self.assertNotIn(secret, logs)
 
     # -- leaks -----------------------------------------------------------
 
