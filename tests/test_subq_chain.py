@@ -1,11 +1,10 @@
 """Прямой SubQ как провайдер цепочки (решение владельца 2026-12-18).
 
 Контракт (в части цепочки репозитория актуализирован 2026-12-22:
-целевой стек владельца: minimax → inkling → mistral → glm,
-SubQ в цепочке нет):
-- в ``model_chain.json`` SubQ-маршрута нет (убран 2026-12-21);
-  прямой mistral использует тот же OpenAI-compatible механизм; сторонние
-  upstream-провайдеры в цепочку не заводятся (только внутри FreeLLMAPI);
+канон владельца: subq-savant-1.4-direct + nemotron-super-vl-nvidia):
+- в ``model_chain.json`` SubQ-маршрут идёт первым, за ним единственный
+  NVIDIA-маршрут Nemotron; сторонние upstream-провайдеры в цепочку не
+  заводятся (только внутри FreeLLMAPI);
 - provider ``subq`` не требует ``HERMES_BASE_URL``: endpoint свой
   (``HARNESS_SUBQ_BASE_URL`` или ``https://api.subq.ai/v1``) и не подменяется
   роутером;
@@ -55,7 +54,7 @@ def nvidia_route(**overrides):
     base = {
         "name": "nvidia-fallback",
         "provider": "nvidia",
-        "model": run_chain.NVIDIA_GLM53_FLASH,
+        "model": run_chain.NVIDIA_NEMOTRON,
         "key_env": "NVIDIA_API_KEY",
         "timeout_seconds": 3300,
     }
@@ -68,31 +67,21 @@ class RepositoryChainTest(unittest.TestCase):
         self.chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
     def test_repository_chain_matches_owner_stack(self) -> None:
-        # Целевой стек владельца (2026-12-21): minimax → inkling → mistral →
-        # glm (glm — последний, «пока не используем», резерв).
-        # SubQ/Savant-маршрута в цепочке нет; direct-провайдеры ограничены
-        # реально существующими (mistral), выдуманных не заводим.
+        # Канон владельца (2026-12-22): прямой SubQ первым, единственный
+        # NVIDIA-маршрут Nemotron за ним. Выдуманных провайдеров не заводим.
         first = self.chain[0]
-        self.assertEqual(first["name"], "minimax-m3.1-flash-nvidia")
-        self.assertEqual(first["provider"], "nvidia")
-        self.assertEqual(first["key_env"], "NVIDIA_API_KEY")
-        self.assertEqual(self.chain[-1]["name"], "glm-5.3-flash-nvidia")
-        self.assertEqual([r["provider"] for r in self.chain].count("subq"), 0)
+        self.assertEqual(first["name"], "subq-savant-1.4-direct")
+        self.assertEqual(first["provider"], "subq")
+        self.assertEqual(first["key_env"], "SUBQ_API_KEY")
+        self.assertEqual(self.chain[-1]["name"], "nemotron-super-vl-nvidia")
+        self.assertEqual([r["provider"] for r in self.chain].count("nvidia"), 1)
 
     def test_chain_order(self) -> None:
         self.assertEqual(
             [r["model"] for r in self.chain],
-            [
-                run_chain.NVIDIA_MINIMAX_M31_FLASH,
-                run_chain.NVIDIA_INKLING_2_SMALL,
-                "mistral-large-4",
-                run_chain.NVIDIA_GLM53_FLASH,
-            ],
+            ["subq-savant-1.4", run_chain.NVIDIA_NEMOTRON],
         )
-        self.assertEqual(
-            [r["provider"] for r in self.chain],
-            ["nvidia", "nvidia", "mistral", "nvidia"],
-        )
+        self.assertEqual([r["provider"] for r in self.chain], ["subq", "nvidia"])
 
     def test_repository_chain_valid_with_and_without_router(self) -> None:
         for env in (

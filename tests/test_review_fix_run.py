@@ -30,7 +30,7 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def make_route(name: str, model: str = run_chain.NVIDIA_GLM53_FLASH) -> dict:
+def make_route(name: str, model: str = run_chain.NVIDIA_NEMOTRON) -> dict:
     return {
         "name": name,
         "provider": "nvidia",
@@ -228,8 +228,8 @@ class ReviewFixRunTest(unittest.TestCase):
         chain.write_text(
             json.dumps(
                 [
-                    make_route("first-route", run_chain.NVIDIA_GLM53_FLASH),
-                    make_route("second-route", run_chain.NVIDIA_MINIMAX_M31_FLASH),
+                    make_route("first-route", run_chain.NVIDIA_NEMOTRON),
+                    make_route("second-route", run_chain.NVIDIA_NEMOTRON),
                 ]
             ),
             encoding="utf-8",
@@ -496,8 +496,8 @@ class ReviewFixRunTest(unittest.TestCase):
         chain.write_text(
             json.dumps(
                 [
-                    make_route("first-route", run_chain.NVIDIA_GLM53_FLASH),
-                    make_route("second-route", run_chain.NVIDIA_MINIMAX_M31_FLASH),
+                    make_route("first-route", run_chain.NVIDIA_NEMOTRON),
+                    make_route("second-route", run_chain.NVIDIA_NEMOTRON),
                 ]
             ),
             encoding="utf-8",

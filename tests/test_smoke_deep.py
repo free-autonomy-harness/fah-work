@@ -30,7 +30,7 @@ class DeepSmokeTest(unittest.TestCase):
 
             with mock.patch.object(smoke_model, "run_route", side_effect=fake_run_route):
                 rc = smoke_model.main(
-                    ["--route", "minimax-m3.1-flash-nvidia", "--deep", "--json-out", str(result_path)]
+                    ["--route", "nemotron-super-vl-nvidia", "--deep", "--json-out", str(result_path)]
                 )
 
             self.assertEqual(rc, 0)
@@ -50,7 +50,7 @@ class DeepSmokeTest(unittest.TestCase):
 
             with mock.patch.object(smoke_model, "run_route", side_effect=fake_run_route):
                 rc = smoke_model.main(
-                    ["--route", "minimax-m3.1-flash-nvidia", "--deep", "--json-out", str(result_path)]
+                    ["--route", "nemotron-super-vl-nvidia", "--deep", "--json-out", str(result_path)]
                 )
 
             self.assertEqual(rc, 1)
@@ -60,7 +60,7 @@ class DeepSmokeTest(unittest.TestCase):
 
     def test_deep_smoke_and_preflight_are_mutually_exclusive(self) -> None:
         with self.assertRaises(SystemExit) as raised:
-            smoke_model.main(["--route", "minimax-m3.1-flash-nvidia", "--deep", "--preflight"])
+            smoke_model.main(["--route", "nemotron-super-vl-nvidia", "--deep", "--preflight"])
         self.assertEqual(raised.exception.code, 2)
 
 

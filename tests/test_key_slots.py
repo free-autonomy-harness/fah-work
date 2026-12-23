@@ -269,7 +269,7 @@ class RunChainKeySlotTest(unittest.TestCase):
             prompt_file.write_text("do the task", encoding="utf-8")
             chain_file = root / "chain.json"
             chain_file.write_text(json.dumps([{
-                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]), encoding="utf-8")
             argv = [
