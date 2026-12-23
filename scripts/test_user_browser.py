@@ -26,17 +26,27 @@
   нарушена схема решения);
 - ``non_stream`` — нарушение целостности ответа: стрим закончился без
   finish_reason, битый chunk, тело не JSON;
-- ``action``     — политика allowlist (fail-closed), отсутствие browser
-  runtime, ошибки исполнителя (элемент не найден, навигация, screenshot).
+- ``action``     — политика allowlist (fail-closed), ошибки исполнителя
+  (элемент не найден, навигация, screenshot), HTTP-ошибка страницы
+  (``source="page"``: статус >= 400, uncaught page error) и отсутствие
+  browser runtime (``source="runtime"``).
+
+Отсутствие browser runtime (playwright/chromium не установлены) — не ошибка
+страницы: CLI пишет manifest со ``stopped_reason="skipped"``, ``skipped=true``
+и причиной ``skip_reason``, печатает причину и выходит с кодом 0. Реальные
+ошибки страницы (HTTP >= 400, uncaught JS error) наоборот fail-closed: шаг
+``error``, сессия останавливается.
 
 Артефакты (в ``--out-dir``, рядом с ledger/dedup/findings):
 - ``test-user-browser-trace.jsonl`` — по строке на шаг;
 - ``test-user-browser-manifest.json`` — итог сессии, включая ``evidence[]``
   (T40-c): по записи на реальный шаг click/scroll/back/stop со ссылками на
   строку трассы и скриншот, в форме ``dict[str, str]`` для дедупа test-user;
-- ``browser-steps/step-NNN.png`` — скриншот каждого шага.
+- ``browser-steps/step-NNN.png`` — скриншот каждого шага; в trace/manifest
+  только относительный путь и размер, без URL/query и base64-данных.
 
-Exit code: 0 — чистый stop/max_steps; 2 — любая ошибка (класс в артефактах).
+Exit code: 0 — чистый stop/max_steps или явный skip без browser runtime;
+2 — любая ошибка (класс в артефактах).
 """
 from __future__ import annotations
 
@@ -77,7 +87,16 @@ MAX_STREAM_LINE_BYTES = 64_000  # одна SSE-строка: решение мо
 MAX_SCREENSHOT_DATA_URL = 3_500_000  # как в test_user: тяжёлое не прикрепляем
 MAX_TEXT_CAPTURE = 1500
 MAX_ELEMENTS = 30
+MAX_PAGE_EVENTS = 5  # uncaught page errors / dialogs на шаг: обрезаем, не копим
+NAV_SETTLE_TIMEOUT_MS = 2000  # best-effort networkidle после навигации
 SELECTOR_MAX_LEN = 300
+# Маркеры «браузера нет» в тексте launch-ошибки Playwright: это skip-причина,
+# а не сбой страницы. Остальные launch-ошибки остаются action/fail-closed.
+MISSING_BROWSER_MARKERS = (
+    "executable doesn't exist",
+    "playwright install",
+    "browser is not installed",
+)
 TRACE_NAME = "test-user-browser-trace.jsonl"
 MANIFEST_NAME = "test-user-browser-manifest.json"
 STEPS_DIR = "browser-steps"
@@ -114,6 +133,18 @@ class BrowserUserError(Exception):
             "source": self.source,
             "message": scrub(str(self.message))[:400],
         }
+
+
+class BrowserUnavailable(BrowserUserError):
+    """Browser runtime отсутствует (playwright/chromium не установлены).
+
+    Не ошибка страницы и не повод красить прогон: CLI превращает это в явный
+    skip с причиной. Остаётся BrowserUserError (класс ``action``), чтобы
+    артефакт ошибки был машинно-читаемым там, где skip не поддерживается.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__("action", message, source="runtime")
 
 
 def _utc_now() -> str:
@@ -324,8 +355,10 @@ class PlaywrightDriver(BrowserDriver):
     """Production-адаптер: headless Chromium через playwright (sync API).
 
     Playwright уже ставится в workflow test-user; отдельных зависимостей модуль
-    не добавляет. Нет runtime (импорт/launch) — fail-closed: BrowserUserError
-    класса action, никаких частичных действий.
+    не добавляет. Нет runtime (playwright/chromium не установлены) —
+    ``BrowserUnavailable``: CLI превращает это в явный skip с причиной. Прочие
+    launch-сбои и ошибки шага остаются fail-closed ``BrowserUserError`` класса
+    action, без частичных действий.
     """
 
     def __init__(self, *, headless: bool = True, timeout_s: float = 30.0) -> None:
@@ -333,6 +366,9 @@ class PlaywrightDriver(BrowserDriver):
         self._pw: Any = None
         self._browser: Any = None
         self._page: Any = None
+        self._nav_responses: list[dict[str, Any]] = []
+        self._page_errors: list[str] = []
+        self._dialogs: list[str] = []
         self._start(headless)
 
     @staticmethod
@@ -345,22 +381,30 @@ class PlaywrightDriver(BrowserDriver):
         try:
             sync_playwright = self._import_sync_api()
         except ImportError as exc:
-            raise BrowserUserError(
-                "action",
-                f"browser runtime unavailable: playwright is not installed ({exc})",
+            raise BrowserUnavailable(
+                f"browser runtime unavailable: playwright is not installed ({exc})"
             ) from exc
         try:
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.launch(headless=headless)
             self._page = self._browser.new_page()
             self._page.set_default_timeout(int(self._timeout_s * 1000))
+            self._install_observers()
         except Exception as exc:  # noqa: BLE001 — любой launch-сбой = fail-closed
             self.close()
-            raise BrowserUserError("action", f"browser launch failed: {exc}") from exc
+            message = str(exc)
+            if any(marker in message.lower() for marker in MISSING_BROWSER_MARKERS):
+                raise BrowserUnavailable(
+                    "browser runtime unavailable: chromium is not installed "
+                    f"({message[:300]})"
+                ) from exc
+            raise BrowserUserError("action", f"browser launch failed: {message}") from exc
 
     def _state(self) -> dict[str, Any]:
         page = self._page
         try:
+            page_url = record_url(page.url)
+            title = str(page.title() or "")[:200]
             scroll_y = int(page.evaluate("window.scrollY || 0"))
             scroll_max = int(
                 page.evaluate(
@@ -383,9 +427,15 @@ class PlaywrightDriver(BrowserDriver):
             )
         except Exception as exc:  # noqa: BLE001
             raise BrowserUserError("action", f"state read failed: {exc}") from exc
+        page_errors, dialogs = self._take_page_events()
+        if page_errors:
+            # Реальная ошибка страницы (uncaught JS) — fail-closed, не тихий ok.
+            raise BrowserUserError(
+                "action", f"page error: {'; '.join(page_errors)}", source="page"
+            )
         return {
-            "url": record_url(page.url),
-            "title": str(page.title() or "")[:200],
+            "url": page_url,
+            "title": title,
             "scroll_y": scroll_y,
             "scroll_max_y": scroll_max,
             "elements": [
@@ -397,18 +447,30 @@ class PlaywrightDriver(BrowserDriver):
                 for e in (elements or [])
             ],
             "digest": digest[:MAX_TEXT_CAPTURE],
+            "dialogs": dialogs,
         }
 
     def goto(self, url: str) -> dict[str, Any]:
+        self._nav_responses = []
         try:
-            self._page.goto(
+            response = self._page.goto(
                 url, timeout=int(self._timeout_s * 1000), wait_until="domcontentloaded"
             )
         except Exception as exc:  # noqa: BLE001
             raise BrowserUserError("action", f"goto failed: {exc}") from exc
+        self._nav_responses = []  # статус навигации уже известен из response
+        status = getattr(response, "status", None) if response is not None else None
+        if isinstance(status, int) and status >= 400:
+            # Playwright не бросает на HTTP-ошибке: 404/500 — реальная ошибка
+            # страницы, а не успешная observation.
+            raise BrowserUserError(
+                "action", f"goto HTTP {status}: {record_url(url)}", source="page"
+            )
+        self._settle()
         return self._state()
 
     def click(self, selector: str) -> dict[str, Any]:
+        self._nav_responses = []
         try:
             self._page.locator(selector).click(timeout=int(self._timeout_s * 1000))
             try:
@@ -417,6 +479,10 @@ class PlaywrightDriver(BrowserDriver):
                 pass
         except Exception as exc:  # noqa: BLE001
             raise BrowserUserError("action", f"click failed: {exc}") from exc
+        nav_error = self._take_nav_error()
+        if nav_error is not None:
+            raise nav_error
+        self._settle()
         return self._state()
 
     def scroll(self, amount: int) -> dict[str, Any]:
@@ -428,15 +494,88 @@ class PlaywrightDriver(BrowserDriver):
         return self._state()
 
     def back(self) -> dict[str, Any]:
+        self._nav_responses = []
         try:
-            self._page.go_back(timeout=int(self._timeout_s * 1000))
+            response = self._page.go_back(timeout=int(self._timeout_s * 1000))
             try:
                 self._page.wait_for_load_state("domcontentloaded", timeout=5000)
             except Exception:  # noqa: BLE001
                 pass
         except Exception as exc:  # noqa: BLE001
             raise BrowserUserError("action", f"back failed: {exc}") from exc
+        self._nav_responses = []
+        status = getattr(response, "status", None) if response is not None else None
+        if isinstance(status, int) and status >= 400:
+            raise BrowserUserError("action", f"back HTTP {status}", source="page")
+        self._settle()
         return self._state()
+
+    def _install_observers(self) -> None:
+        """Слушатели страницы: навигационные статусы, page errors, dialogs.
+
+        Наблюдатели не должны ломать запуск: любая их ошибка гасится, шаг
+        остаётся рабочим (fail-closed на сами действия, не на телеметрию).
+        """
+        page = self._page
+        try:
+            page.on("response", self._on_response)
+            page.on("pageerror", self._on_page_error)
+            page.on("dialog", self._on_dialog)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_response(self, response: Any) -> None:
+        try:
+            request = getattr(response, "request", None)
+            if getattr(request, "resource_type", "") != "document":
+                return
+            frame = getattr(response, "frame", None)
+            main_frame = getattr(self._page, "main_frame", None)
+            if frame is not None and main_frame is not None and frame != main_frame:
+                return
+            self._nav_responses.append(
+                {
+                    "url": record_url(str(getattr(response, "url", "") or "")),
+                    "status": int(getattr(response, "status", 0) or 0),
+                }
+            )
+        except Exception:  # noqa: BLE001
+            return
+
+    def _on_page_error(self, exc: Any) -> None:
+        self._page_errors.append(str(exc)[:300])
+
+    def _on_dialog(self, dialog: Any) -> None:
+        # alert/confirm блокирует страницу до ответа: всегда закрываем, иначе
+        # следующий шаг повиснет на таймауте.
+        try:
+            self._dialogs.append(str(getattr(dialog, "message", "") or "")[:200])
+            dialog.dismiss()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _take_page_events(self) -> tuple[list[str], list[str]]:
+        errors, self._page_errors = self._page_errors[:MAX_PAGE_EVENTS], []
+        dialogs, self._dialogs = self._dialogs[:MAX_PAGE_EVENTS], []
+        return errors, dialogs
+
+    def _take_nav_error(self) -> BrowserUserError | None:
+        responses, self._nav_responses = self._nav_responses, []
+        for item in responses:
+            if item["status"] >= 400:
+                return BrowserUserError(
+                    "action",
+                    f"page HTTP {item['status']}: {item['url']}",
+                    source="page",
+                )
+        return None
+
+    def _settle(self) -> None:
+        """Best-effort дождаться сети после навигации; таймаут — не ошибка шага."""
+        try:
+            self._page.wait_for_load_state("networkidle", timeout=NAV_SETTLE_TIMEOUT_MS)
+        except Exception:  # noqa: BLE001
+            pass
 
     def screenshot_png(self) -> bytes:
         try:
@@ -482,6 +621,12 @@ def _public_obs(obs: dict[str, Any]) -> dict[str, Any]:
         "scroll_max_y": obs.get("scroll_max_y"),
         "elements": elements,
         "digest_head": str(obs.get("digest") or "")[:400],
+        "page_errors": [
+            str(e)[:300] for e in (obs.get("page_errors") or [])
+        ][:MAX_PAGE_EVENTS],
+        "dialogs": [str(d)[:200] for d in (obs.get("dialogs") or [])][
+            :MAX_PAGE_EVENTS
+        ],
     }
 
 
@@ -820,6 +965,8 @@ def new_manifest(
         "trace_path": TRACE_NAME,
         "actions_seen": {},
         "stopped_reason": "unknown",
+        "skipped": False,
+        "skip_reason": None,
         "ok": False,
         "error": None,
         "started_at": _utc_now(),
@@ -1175,6 +1322,44 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         driver = PlaywrightDriver()
+    except BrowserUnavailable as exc:
+        # Браузера нет (playwright/chromium не установлены): это не ошибка
+        # страницы и не повод красить прогон. Явный skip с причиной в manifest.
+        manifest = new_manifest(
+            live_url=args.live_url,
+            allowed_prefixes=prefixes,
+            max_steps=args.max_steps,
+            model_name=args.model,
+        )
+        manifest["stopped_reason"] = "skipped"
+        manifest["skipped"] = True
+        manifest["skip_reason"] = scrub(str(exc.message))[:400]
+        manifest["ok"] = True
+        manifest["finished_at"] = _utc_now()
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / MANIFEST_NAME).write_text(
+                json.dumps(redact_obj(manifest), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as write_exc:
+            print(
+                f"[test-user-browser] cannot write manifest: {write_exc}",
+                file=sys.stderr,
+            )
+        print(f"[test-user-browser] skipped: {manifest['skip_reason']}", file=sys.stderr)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "skipped": True,
+                    "skip_reason": manifest["skip_reason"],
+                    "steps": 0,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
     except BrowserUserError as exc:
         return fail_manifest(exc.to_dict())
 
@@ -1195,6 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(
             {
                 "ok": manifest["ok"],
+                "skipped": manifest.get("skipped", False),
                 "stopped_reason": manifest["stopped_reason"],
                 "steps": manifest["steps"],
                 "error": manifest["error"],

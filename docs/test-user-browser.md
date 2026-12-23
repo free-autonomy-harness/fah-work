@@ -52,6 +52,22 @@ CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
 
 `error.class`: `transport` (сеть/HTTP/таймаут провайдера, нет ключа),
 `model` (решение не извлекается), `non_stream` (стрим без `finish_reason`,
-битый chunk/тело), `action` (политика allowlist, нет browser runtime, сбой
-исполнителя). Первая ошибка останавливает сессию; exit code 2, артефакты
-записаны. `max_steps_reached` — явная остановка по бюджету, не ошибка.
+битый chunk/тело), `action` (политика allowlist, сбой исполнителя,
+HTTP-ошибка страницы `source=page`, нет browser runtime `source=runtime`).
+Первая ошибка останавливает сессию; exit code 2, артефакты записаны.
+`max_steps_reached` — явная остановка по бюджету, не ошибка.
+
+Реальные ошибки страницы fail-closed: `goto`/`back`/навигация после `click`
+со статусом >= 400 и uncaught JS error дают шаг `error` (класс `action`,
+`source=page`), а не «успешную» observation. Отсутствие browser runtime
+(playwright/chromium не установлены) — не ошибка страницы: CLI пишет manifest
+`{stopped_reason: "skipped", skipped: true, skip_reason, ok: true}`, печатает
+причину и выходит с кодом 0, чтобы прогон не краснел без страницы.
+
+## Наблюдение и артефакты
+
+Observation шага: `url` (без query/fragment/userinfo), `title`,
+`scroll_y`/`scroll_max_y`, `elements[]`, `digest_head`, `dialogs[]`
+(alert/confirm закрываются автоматически и записываются). Скриншоты лежат
+файлами `browser-steps/step-NNN.png`; в trace/manifest только относительный
+путь и размер — без URL/query, base64 и data-URL.
