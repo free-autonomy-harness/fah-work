@@ -78,7 +78,7 @@ class NoIssueChainTest(unittest.TestCase):
         self.chain = self.root / "chain.json"
         self.chain.write_text(json.dumps([{
             "name": "only", "provider": "nvidia",
-            "model": run_chain.NVIDIA_GLM53_FLASH,
+            "model": run_chain.NVIDIA_NEMOTRON,
             "key_env": "NVIDIA_API_KEY", "timeout_seconds": 600,
         }]), encoding="utf-8")
 

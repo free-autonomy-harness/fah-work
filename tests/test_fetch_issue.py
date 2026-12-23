@@ -27,13 +27,17 @@ class FetchIssueTest(unittest.TestCase):
         )
         for route in chain:
             self.assertIn(route["model"], text, route["name"])
-        self.assertIn("thinkingmachines/inkling-2-small", text)
-        self.assertIn("z-ai/glm-5.3-flash", text)
-        self.assertIn("minimaxai/minimax-m3.1-flash", text)
-        self.assertIn("mistral-large-4", text)
-        self.assertNotIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
-        self.assertNotIn("moonshotai/kimi-k3.1-pro", text)
-        self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b", text)
+        self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
+        self.assertIn("subq-savant-1.4", text)
+        for retired in (
+            "thinkingmachines/inkling-2-small",
+            "z-ai/glm-5.3-flash",
+            "minimaxai/minimax-m3.1-flash",
+            "mistral-large-4",
+            "moonshotai/kimi-k3.1-pro",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+        ):
+            self.assertNotIn(retired, text)
 
     def test_verify_checks_renders_commands(self) -> None:
         text = fetch_issue.verify_checks(

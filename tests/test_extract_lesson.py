@@ -749,7 +749,8 @@ class NvidiaPayloadTest(unittest.TestCase):
         finally:
             extractor.post_json = original
         payload = stub.payloads[0]
-        self.assertEqual(payload["model"], "minimaxai/minimax-m3.1-flash")
+        self.assertEqual(payload["model"], extractor.DEFAULT_MODEL)
+        self.assertEqual(payload["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertGreaterEqual(payload["max_tokens"], 8192)
         self.assertEqual(payload["messages"][0]["role"], "system")
         self.assertIn("СТРОГО JSON", payload["messages"][0]["content"])
@@ -758,14 +759,14 @@ class NvidiaPayloadTest(unittest.TestCase):
 
     def test_model_override_via_env(self) -> None:
         previous = os.environ.get("LESSON_MODEL")
-        os.environ["LESSON_MODEL"] = "nvidia/thinkingmachines/inkling-2-small"
+        os.environ["LESSON_MODEL"] = "nvidia/nemotron-3.5-super-vl-120b-a12b"
         try:
             self.assertEqual(
-                extractor.resolve_model(), "nvidia/thinkingmachines/inkling-2-small"
+                extractor.resolve_model(), "nvidia/nemotron-3.5-super-vl-120b-a12b"
             )
             self.assertEqual(
-                extractor.resolve_model("nvidia/moonshotai/kimi-k3.1-pro"),
-                "nvidia/moonshotai/kimi-k3.1-pro",
+                extractor.resolve_model("custom/lesson-model"),
+                "custom/lesson-model",
             )
         finally:
             if previous is None:
@@ -773,9 +774,12 @@ class NvidiaPayloadTest(unittest.TestCase):
             else:
                 os.environ["LESSON_MODEL"] = previous
 
-    def test_default_model_is_minimax(self) -> None:
+    def test_default_model_is_nemotron(self) -> None:
         previous = os.environ.pop("LESSON_MODEL", None)
         try:
+            self.assertEqual(
+                extractor.resolve_model(), "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            )
             self.assertEqual(extractor.resolve_model(), extractor.DEFAULT_MODEL)
         finally:
             if previous is not None:
