@@ -28,8 +28,8 @@ class FetchIssueTest(unittest.TestCase):
         for route in chain:
             self.assertIn(route["model"], text, route["name"])
         self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
-        self.assertIn("subq-savant-1.4", text)
         for retired in (
+            "subq-savant-1.4",
             "thinkingmachines/inkling-2-small",
             "z-ai/glm-5.3-flash",
             "minimaxai/minimax-m3.1-flash",

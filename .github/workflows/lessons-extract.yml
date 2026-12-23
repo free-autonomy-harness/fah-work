@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       lesson_model:
-        description: "модель извлечения (по умолчанию minimax; при 429 — glm/mistral)"
+        description: "модель извлечения (по умолчанию Nemotron 3.5 Super NVIDIA)"
         required: false
         type: string
         default: ""

@@ -1,13 +1,13 @@
-"""Канон цепочки владельца (2026-12-22): subq-savant-1.4-direct + nemotron.
+"""Канон цепочки владельца (2026-12-23): единственный маршрут Nemotron.
 
 Контракт:
 - в харнесе два агрегатора, NVIDIA и FreeLLMAPI; сторонние upstream'ы
   подключаются только внутри FreeLLMAPI, отдельными провайдерами харнеса не
   бывают. deepseek через FreeLLMAPI (model auto) — отдельное решение:
   scripts/model_chain.freellmapi.json при llm: freellmapi;
-- порядок цепочки закреплён владельцем: сначала прямой SubQ
-  (subq-savant-1.4-direct), затем единственный NVIDIA-маршрут
-  nemotron-super-vl-nvidia; kilo не подключён (см. ниже);
+- цепочка fah-work состоит из одного NVIDIA-маршрута
+  nemotron-super-vl-nvidia (2026-12-23: модели везде Nemotron, SubQ-ключ
+  в харнес не возвращается); kilo не подключён (см. ниже);
 - прямой провайдер mistral остаётся поддержанным в run_chain
   (DIRECT_PROVIDER_ENDPOINTS) и ходит на свой endpoint, а не на
   HERMES_BASE_URL и не через FreeLLMAPI; в боевой цепочке его больше нет;
@@ -60,7 +60,6 @@ class OwnerStackOrderTest(unittest.TestCase):
         self.assertEqual(
             [(r["name"], r["provider"], r["key_env"]) for r in CHAIN],
             [
-                ("subq-savant-1.4-direct", "subq", "SUBQ_API_KEY"),
                 ("nemotron-super-vl-nvidia", "nvidia", "NVIDIA_API_KEY"),
             ],
         )

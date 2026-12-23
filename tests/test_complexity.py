@@ -27,7 +27,7 @@ import run_chain  # noqa: E402
 
 
 def full_chain() -> list[dict]:
-    """Baseline-цепочка из репозитория: subq-savant-1.4-direct + nemotron."""
+    """Baseline-цепочка из репозитория: единственный маршрут Nemotron."""
     return json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
 
@@ -101,10 +101,9 @@ class LabelOverrideTest(unittest.TestCase):
 
 
 class GradedChainTest(unittest.TestCase):
-    # Канон (2026-12-22): в лестнице способностей осталась одна NVIDIA-модель
-    # Nemotron (уровень 1); вершину (уровень 6) занимает прямой SubQ.
+    # Канон (2026-12-23): в лестнице способностей одна NVIDIA-модель
+    # Nemotron (уровень 1); уровни 1..6 отображаются на неё.
     LADDER = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
-    SUBQ_NAME = complexity.SUBQ_ROUTE_NAME
     NEMOTRON_ROUTE = "nemotron-super-vl-nvidia"
     # Синтетическая лестница для проверки самого алгоритма градации: в боевой
     # конфигурации уровней больше нет, но start-выбор и пропуски обязаны
@@ -116,13 +115,9 @@ class GradedChainTest(unittest.TestCase):
         return [str(r["model"]) for r in routes if r.get("provider") == "nvidia"]
 
     @staticmethod
-    def subq_indexes(routes: list[dict]) -> list[int]:
-        return [i for i, r in enumerate(routes) if r.get("name") == complexity.SUBQ_ROUTE_NAME]
-
-    @staticmethod
     def subq_route() -> dict:
         return {
-            "name": complexity.SUBQ_ROUTE_NAME,
+            "name": "subq-savant-1.4-direct",
             "provider": "subq",
             "model": "subq-savant-1.4",
             "key_env": "SUBQ_API_KEY",
@@ -146,38 +141,16 @@ class GradedChainTest(unittest.TestCase):
         # Уровень 1 стартует с единственной NVIDIA-модели лестницы.
         self.assertEqual(graded[0]["model"], self.LADDER[0])
         self.assertEqual(self.nvidia_models(graded), self.LADDER)
-        # SubQ (вершина) замыкает fallback.
-        self.assertEqual(self.subq_indexes(graded), [len(graded) - 1])
 
-    def test_levels_one_to_five_start_at_nemotron(self) -> None:
-        for level in range(1, 6):
+    def test_all_levels_resolve_to_the_single_route(self) -> None:
+        # Модели везде Nemotron (2026-12-23): любому уровню соответствует
+        # один и тот же маршрут, fallback'а вверх больше нет.
+        for level in range(1, 7):
             with self.subTest(level=level):
                 self.assertEqual(
                     [r["name"] for r in complexity.graded_chain(full_chain(), level)],
-                    [self.NEMOTRON_ROUTE, self.SUBQ_NAME],
+                    [self.NEMOTRON_ROUTE],
                 )
-
-    def test_level_six_is_single_most_capable_route(self) -> None:
-        # Вершина лестницы: ровно один маршрут — самый способный (SubQ).
-        graded = complexity.graded_chain(full_chain(), 6)
-        self.assertEqual([route["name"] for route in graded], [self.SUBQ_NAME])
-        self.assertEqual(graded[0]["provider"], "subq")
-
-    def test_subq_is_top_and_last_resort(self) -> None:
-        """SubQ: замыкает fallback уровней 1..5 и остаётся один на уровне 6."""
-        for level in (1, 5):
-            with self.subTest(level=level):
-                graded = complexity.graded_chain(full_chain(), level)
-                self.assertEqual(self.subq_indexes(graded), [len(graded) - 1])
-        self.assertEqual(self.subq_indexes(complexity.graded_chain(full_chain(), 6)), [0])
-
-    def test_every_level_keeps_exact_nvidia_gradation(self) -> None:
-        for level in range(1, 7):
-            with self.subTest(level=level):
-                graded = complexity.graded_chain(full_chain(), level)
-                # Уровень 6 стартует сразу с вершины (SubQ) — NVIDIA-ступени в нём нет.
-                expected = [] if level == 6 else self.LADDER
-                self.assertEqual(self.nvidia_models(graded), expected)
 
     def test_synthetic_ladder_start_and_gap(self) -> None:
         """Общий алгоритм: старт от ближайшего уровня снизу, пропуски не ломают."""
@@ -222,8 +195,8 @@ class GradedChainTest(unittest.TestCase):
                 ["test/strong"],
             )
 
-    def test_other_non_nvidia_routes_are_not_promoted(self) -> None:
-        """Не-NVIDIA маршрут, кроме SubQ, не поднимается (и не подменяет старт)."""
+    def test_non_nvidia_routes_are_not_promoted(self) -> None:
+        """SubQ и прочие не-NVIDIA маршруты не поднимаются и не подменяют старт."""
         other = {
             "name": "other-provider-route",
             "provider": "openrouter",
@@ -231,26 +204,11 @@ class GradedChainTest(unittest.TestCase):
             "key_env": "OPENROUTER_API_KEY",
             "timeout_seconds": 60,
         }
-        # Чужой маршрут стоит первым во входной цепочке, SubQ в середине:
-        # порядок входа не даёт ни одному из них права на подъём. Две позиции
-        # SubQ (сразу за чужим маршрутом и глубже) проверяют, что результат не
-        # зависит от входного порядка.
-        for subq_position in (1, 3):
-            with self.subTest(subq_position=subq_position):
-                chain = [other] + [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
-                chain.insert(subq_position, self.subq_route())
-                graded = complexity.graded_chain(chain, 1)
-                names = [r["name"] for r in graded]
-                self.assertNotIn("other-provider-route", names)
-                self.assertEqual(self.subq_indexes(graded), [1])
-                self.assertEqual(graded[0]["model"], self.LADDER[0])
-
-    def test_chain_without_subq_is_pure_ladder(self) -> None:
-        chain = [r for r in full_chain() if r["name"] != self.SUBQ_NAME]
-        for level in range(1, 7):
-            with self.subTest(level=level):
-                graded = complexity.graded_chain(chain, level)
-                self.assertEqual([route["model"] for route in graded], self.LADDER)
+        # Чужие маршруты стоят перед NVIDIA-маршрутом: порядок входа не даёт
+        # им права на подъём.
+        chain = [other, self.subq_route()] + full_chain()
+        graded = complexity.graded_chain(chain, 1)
+        self.assertEqual([r["name"] for r in graded], [self.NEMOTRON_ROUTE])
 
     def test_invalid_level_rejected(self) -> None:
         for level in (0, 7, -1, "3"):
@@ -275,13 +233,12 @@ class GradedChainTest(unittest.TestCase):
                 self.nvidia_models(complexity.graded_chain(chain, 6)), ["test-mid"]
             )
 
-    def test_chain_without_nemotron_keeps_subq_top(self) -> None:
-        """SubQ-only цепочка не пуста (вершина), а пустая входная — ValueError."""
-        subq = self.subq_route()
+    def test_chain_without_nemotron_is_loud(self) -> None:
+        """SubQ-only цепочка не градируется, а пустая входная — ValueError."""
         for level in (1, 6):
             with self.subTest(level=level):
-                graded = complexity.graded_chain([subq], level)
-                self.assertEqual([r["name"] for r in graded], [self.SUBQ_NAME])
+                with self.assertRaises(ValueError):
+                    complexity.graded_chain([self.subq_route()], level)
         with self.assertRaises(ValueError):
             complexity.graded_chain([], 1)
 
@@ -296,9 +253,8 @@ class GradedChainTest(unittest.TestCase):
         self.assertEqual(levels[0], complexity.MIN_LEVEL)
         for level in levels:
             self.assertTrue(complexity.MIN_LEVEL <= level <= complexity.MAX_LEVEL)
-        # Вершину лестницы занимает SubQ отдельной константой: NVIDIA-карта
-        # до MAX_LEVEL не обязана доходить.
-        self.assertEqual(complexity.SUBQ_CAPABILITY_LEVEL, complexity.MAX_LEVEL)
+        # Отдельной SubQ-вершины в лестнице больше нет (2026-12-23).
+        self.assertFalse(hasattr(complexity, "SUBQ_CAPABILITY_LEVEL"))
 
     def test_repository_chain_covers_all_routes(self) -> None:
         chain = full_chain()
@@ -309,10 +265,10 @@ class GradedChainTest(unittest.TestCase):
                 self.assertTrue(graded)
                 # Градация не выдумывает маршрутов: только из входной цепочки.
                 self.assertLessEqual({r["name"] for r in graded}, route_names)
-        # Уровень 1 покрывает все NVIDIA-маршруты и SubQ-вершину.
+        # Уровень 1 покрывает единственный маршрут цепочки.
         self.assertEqual(
             [r["name"] for r in complexity.graded_chain(chain, 1)],
-            [self.NEMOTRON_ROUTE, self.SUBQ_NAME],
+            [self.NEMOTRON_ROUTE],
         )
 
 
@@ -385,47 +341,37 @@ class RunChainComplexityTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), [])
             self.assertEqual(code, 0)
-            # Baseline-цепочка (канон 2026-12-22) стартует с прямого SubQ.
-            self.assertEqual(tried, ["subq-savant-1.4-direct"])
+            # Baseline-цепочка (канон 2026-12-23) — единственный маршрут Nemotron.
+            self.assertEqual(tried, ["nemotron-super-vl-nvidia"])
             self.assertNotIn("complexity_level", meta)
 
     def test_complexity_selects_start_route_and_falls_forward(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), ["--complexity", "3"])
             self.assertEqual(code, 0)
-            # Уровень 3: старт с Nemotron (единственная NVIDIA-ступень),
-            # SubQ остаётся fallback'ом.
+            # Уровень 3 отображается на единственный маршрут Nemotron.
             self.assertEqual(tried, ["nemotron-super-vl-nvidia"])
             self.assertEqual(meta["complexity_level"], 3)
 
-    def test_disabled_start_route_falls_to_next_capable(self) -> None:
-        """Стартовая модель отключена → следующая по лестнице (SubQ)."""
-        with tempfile.TemporaryDirectory() as tmp:
-            code, meta, tried = self.run_chain_with(
-                Path(tmp), ["--complexity", "3"],
-                disabled_routes="nemotron-super-vl-nvidia",
-            )
-            self.assertEqual(code, 0)
-            self.assertEqual(tried, ["subq-savant-1.4-direct"])
-            self.assertEqual(meta["complexity_level"], 3)
-
-    def test_all_graded_routes_disabled_tries_all(self) -> None:
-        """Дизейбл всех маршрутов уровня не оставляет цепочку пустой."""
+    def test_disabled_single_route_tries_all_instead_of_empty_chain(self) -> None:
+        """Дизейбл единственного маршрута не оставляет цепочку пустой."""
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(
                 Path(tmp), ["--complexity", "6"],
-                disabled_routes="subq-savant-1.4-direct",
+                disabled_routes="nemotron-super-vl-nvidia",
             )
             self.assertEqual(code, 0)
-            self.assertEqual(tried, ["subq-savant-1.4-direct"])
+            # run_chain игнорирует disabled-список, если он выключает все
+            # маршруты (явный WARNING, не тихий пустой прогон).
+            self.assertEqual(tried, ["nemotron-super-vl-nvidia"])
             self.assertEqual(meta["complexity_level"], 6)
 
-    def test_level_six_tries_only_the_most_capable(self) -> None:
-        """Уровень 6 = одна самая способная модель (SubQ)."""
+    def test_level_six_tries_the_single_capable_route(self) -> None:
+        """Уровень 6 = единственная способная модель (Nemotron)."""
         with tempfile.TemporaryDirectory() as tmp:
             code, meta, tried = self.run_chain_with(Path(tmp), ["--complexity", "6"])
             self.assertEqual(code, 0)
-            self.assertEqual(tried, ["subq-savant-1.4-direct"])
+            self.assertEqual(tried, ["nemotron-super-vl-nvidia"])
             self.assertEqual(meta["complexity_level"], 6)
 
     def test_invalid_complexity_fails_loud(self) -> None:

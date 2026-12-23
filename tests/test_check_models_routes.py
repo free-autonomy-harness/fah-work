@@ -92,10 +92,32 @@ class CheckModelsRoutesTest(unittest.TestCase):
                 self.assertIn(f'matrix=["{route}"]', output)
 
     def test_dotted_name_is_accepted(self) -> None:
-        """Именно живой баг: точка в имени маршрута (`subq-savant-1.4-direct`)."""
-        code, output, err = _run(self.script, "subq-savant-1.4-direct")
+        """Именно живой баг: точка в имени маршрута (`subq-savant-1.4-direct`).
+
+        В боевой цепочке 2026-12-23 точечных имён не осталось (единственный
+        Nemotron-маршрут), поэтому маршрут с точкой объявляется временным
+        chain-файлом: whitelist обязан принимать точку из списка, а не
+        regex [a-z0-9-].
+        """
+        extra = ROOT / "scripts" / "model_chain.zz-dotted-test.json"
+        extra.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "dotted-test-route-1.4",
+                        "provider": "nvidia",
+                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        "key_env": "NVIDIA_API_KEY",
+                        "timeout_seconds": 600,
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        self.addCleanup(extra.unlink)
+        code, output, err = _run(self.script, "dotted-test-route-1.4")
         self.assertEqual(code, 0, err)
-        self.assertIn("subq-savant-1.4-direct", output)
+        self.assertIn('matrix=["dotted-test-route-1.4"]', output)
 
     def test_unknown_route_is_rejected(self) -> None:
         for route in ("not-a-route", "subq-savant-1.4", "nemotron-super-vl-nvidia "):
