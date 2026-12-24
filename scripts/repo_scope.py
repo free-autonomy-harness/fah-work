@@ -29,7 +29,9 @@ import re
 import sys
 from typing import NoReturn
 
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REPO_RE = re.compile(
+    r"^(?!\.(?:/|\Z))(?!.*/\.\Z)(?!.*\.\.)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z"
+)
 DEFAULT_IMMUNE_REPOS = (
     "free-autonomy-harness/fah-manage-settings",
     "free-autonomy-harness/fah-verify",
@@ -45,6 +47,14 @@ def fail(message: str) -> NoReturn:
     raise SystemExit(2)
 
 
+def is_valid_repo_slug(repo: str) -> bool:
+    """Проверить строгий формат ``owner/name`` без ``.``/``..`` и ``..`` внутри сегментов."""
+    if not REPO_RE.match(repo):
+        return False
+    owner_part, name_part = repo.split("/", 1)
+    return all(seg not in (".", "..") and ".." not in seg for seg in (owner_part, name_part))
+
+
 def parse_immune_list(raw: str) -> list[str]:
     """Comma-separated immune-list -> нормализованные ``owner/name`` (lower).
 
@@ -55,7 +65,7 @@ def parse_immune_list(raw: str) -> list[str]:
         item = item.strip()
         if not item:
             fail("--immune-list contains an empty entry (refusing to run without the immune filter)")
-        if not REPO_RE.match(item):
+        if not is_valid_repo_slug(item):
             fail(f"--immune-list entry {item!r} is not in 'owner/name' format")
         entries.append(item.lower())
     return entries
@@ -82,7 +92,7 @@ def validate_repo(
     repo = (value or "").strip()
     if not repo:
         fail(f"{flag} is empty (expected 'owner/name')")
-    if not REPO_RE.match(repo):
+    if not is_valid_repo_slug(repo):
         fail(f"{flag} {repo!r} is not in 'owner/name' format (^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$)")
     if immune and repo.lower() in immune:
         exempt = (pr_fix_repo or "").strip().lower()
