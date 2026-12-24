@@ -84,6 +84,35 @@ class RedactTest(unittest.TestCase):
             self.assertEqual(redact(""), "")
             self.assertEqual(redact(None), "")
 
+    def test_redacts_indexed_env_suffixes(self) -> None:
+        env = {
+            "NVIDIA_API_KEY_1": "nvapi-key-0001",
+            "NVIDIA_API_KEY_16": "nvapi-key-0016",
+            "SUBQ_API_KEY_2": "subq-key-0002",
+            "CUSTOM_TOKEN_3": "cust-tok-0003",
+            "APP_SECRET_4": "app-sec-0004",
+            "DEPLOY_PRIVATE_KEY_5": "priv-key-0005",
+            "lowercase_token_6": "low-tok-0006",
+            "FOO_BAR_1": "not-a-secret-1",
+            "API_KEY_": "not-a-secret-2",
+            "API_KEY_1A": "not-a-secret-3",
+            "API_KEY_²": "not-a-secret-4",
+            "SHORT_KEY_1": "1234567",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            out = redact(
+                "n1=nvapi-key-0001 n16=nvapi-key-0016 s2=subq-key-0002 "
+                "c3=cust-tok-0003 a4=app-sec-0004 p5=priv-key-0005 l6=low-tok-0006 "
+                "ok1=not-a-secret-1 ok2=not-a-secret-2 ok3=not-a-secret-3 "
+                "ok4=not-a-secret-4 short=1234567"
+            )
+        self.assertEqual(
+            out,
+            "n1=*** n16=*** s2=*** c3=*** a4=*** p5=*** l6=*** "
+            "ok1=not-a-secret-1 ok2=not-a-secret-2 ok3=not-a-secret-3 "
+            "ok4=not-a-secret-4 short=1234567",
+        )
+
     def test_no_secrets_returns_text_unchanged(self) -> None:
         with mock.patch.dict(os.environ, {"HOME": "/home/user"}, clear=True):
             self.assertEqual(redact("hello world"), "hello world")
