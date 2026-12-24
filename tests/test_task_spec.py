@@ -1335,7 +1335,7 @@ class WorkflowContractTest(unittest.TestCase):
                 self.assertFalse(block.get("required", False))
 
     def test_chain_steps_receive_the_subq_key(self) -> None:
-        """Первый маршрут цепочки -- SubQ: ключ объявлен и доходит до шагов."""
+        """Цепочка nemotron-only; SUBQ_API_KEY передаётся шагам для direct-провайдера subq."""
         steps = {step.get("name"): step for step in self.doc["jobs"]["task"]["steps"]}
         for name in ("Run agent chain (issue)", "Run agent chain (issue-less)"):
             with self.subTest(step=name):
