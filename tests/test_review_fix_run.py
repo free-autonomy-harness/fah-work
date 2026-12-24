@@ -12,6 +12,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -221,14 +223,23 @@ class ReviewFixRunTest(unittest.TestCase):
             *extra,
         ]
         env = {"NVIDIA_API_KEY": "test-secret-key-value"}
-        # Fake clock: настоящий time.sleep в тестах не выполняется никогда,
-        # а задержки backoff записываются для проверки.
+        # Fake clock: в потоке теста настоящий time.sleep не выполняется,
+        # а задержки backoff записываются для проверки; вызовы из фоновых
+        # потоков (например, stdlib Popen.wait) пропускаются в оригинальный
+        # time.sleep без записи в self.sleep_calls.
         self.sleep_calls = sleep if sleep is not None else []
+        test_thread_id = threading.get_ident()
+        real_sleep = review_fix_run.time.sleep
+
+        def fake_sleep(seconds: float) -> None:
+            if threading.get_ident() == test_thread_id:
+                self.sleep_calls.append(seconds)
+            else:
+                real_sleep(seconds)
+
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(run_chain, "run_streaming", fake), \
-                mock.patch.object(
-                    review_fix_run.time, "sleep", self.sleep_calls.append
-                ):
+                mock.patch.object(review_fix_run.time, "sleep", fake_sleep):
             code = review_fix_run.main(argv)
         return code, fake
 
@@ -822,6 +833,34 @@ class ReviewFixRunTest(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertNotIn("Point A", result_text)
         self.assertNotIn("Fix the README bug", result_text)
+
+    def test_background_thread_sleep_does_not_pollute_sleep_calls(self) -> None:
+        """Вызовы time.sleep из фонового потока не попадают в sleep_calls."""
+        bg_errors: list[BaseException] = []
+
+        def background_sleep_worker() -> None:
+            try:
+                time.sleep(0.001)
+            except BaseException as exc:  # pragma: no cover - defensive
+                bg_errors.append(exc)
+
+        def implement_with_bg_thread(workspace: Path) -> None:
+            thread = threading.Thread(target=background_sleep_worker)
+            thread.start()
+            thread.join()
+            (workspace / "README.md").write_text("fixed\n", encoding="utf-8")
+
+        transport = FakeTransport(
+            workspace=self.workspace,
+            implement=implement_with_bg_thread,
+            error_calls={0: "HTTP 503"},
+        )
+        code, _ = self.run_main(self.make_task(), transport=transport)
+        self.assertEqual(code, 0)
+        self.assertEqual(bg_errors, [])
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
 
 
 if __name__ == "__main__":
