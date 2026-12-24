@@ -32,8 +32,10 @@ CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
   `result`, `error` (`{class, source, message}`);
 - `browser-steps/step-NNN.png` — скриншот шага;
 - `test-user-browser-manifest.json` — итог: `stopped_reason`
-  (`model_stop` / `max_steps_reached` / `error`), `ok`, `error`,
-  `actions_seen`, allowlists.
+  (`model_stop` / `max_steps_reached` / `error` / `skipped`), `ok`, `error`,
+  `actions_seen`, allowlists; при skip дополнительно `skipped: true`,
+  `skip_reason`, а `trace_path`/`steps_dir` = `null` (trace и скриншоты в
+  этом прогоне не пишутся, stale-артефакты прошлого прогона удаляются).
 
 ## Безопасность
 
@@ -46,12 +48,31 @@ CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
 - Cookies/localStorage/заголовки не читаются; URL в артефактах без
   query/fragment; весь текст артефактов через `redact()`.
 - Тесты — на мок-драйвере (`tests/test_test_user_browser.py`), без Chrome;
-  production-адаптер — Playwright (уже в workflow), без него fail-closed.
+  production-адаптер — Playwright (уже в workflow). Если playwright/chromium
+  не установлены, прогон не краснеет: manifest со `stopped_reason=skipped` и
+  `skip_reason`, exit code 0. Прочие сбои запуска браузера остаются
+  fail-closed.
 
 ## Ошибки (machine-readable, не тихий skip)
 
 `error.class`: `transport` (сеть/HTTP/таймаут провайдера, нет ключа),
 `model` (решение не извлекается), `non_stream` (стрим без `finish_reason`,
-битый chunk/тело), `action` (политика allowlist, нет browser runtime, сбой
-исполнителя). Первая ошибка останавливает сессию; exit code 2, артефакты
-записаны. `max_steps_reached` — явная остановка по бюджету, не ошибка.
+битый chunk/тело), `action` (политика allowlist, сбой исполнителя,
+HTTP-ошибка страницы `source=page`, нет browser runtime `source=runtime`).
+Первая ошибка останавливает сессию; exit code 2, артефакты записаны.
+`max_steps_reached` — явная остановка по бюджету, не ошибка.
+
+Реальные ошибки страницы fail-closed: `goto`/`back`/навигация после `click`
+со статусом >= 400 и uncaught JS error дают шаг `error` (класс `action`,
+`source=page`), а не «успешную» observation. Отсутствие browser runtime
+(playwright/chromium не установлены) — не ошибка страницы: CLI пишет manifest
+`{stopped_reason: "skipped", skipped: true, skip_reason, ok: true}`, печатает
+причину и выходит с кодом 0, чтобы прогон не краснел без страницы.
+
+## Наблюдение и артефакты
+
+Observation шага: `url` (без query/fragment/userinfo), `title`,
+`scroll_y`/`scroll_max_y`, `elements[]`, `digest_head`, `dialogs[]`
+(alert/confirm закрываются автоматически и записываются). Скриншоты лежат
+файлами `browser-steps/step-NNN.png`; в trace/manifest только относительный
+путь и размер — без URL/query, base64 и data-URL.

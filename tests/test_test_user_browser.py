@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sys
+import types
 import unittest
 import urllib.error
 from pathlib import Path
@@ -40,6 +41,7 @@ class FakeDriver(tub.BrowserDriver):
         self.calls: list[tuple] = []
         self.shot_calls = 0
         self.screenshot_fail = False
+        self.pending_events_data: tuple[list[str], list[str]] = ([], [])
         self.png = b"\x89PNG-fake-bytes"
         self._home = {
             "url": FAIN_URL,
@@ -92,6 +94,10 @@ class FakeDriver(tub.BrowserDriver):
         self.calls.append(("back", None))
         self.state = dict(self._home)
         return self._snap()
+
+    def pending_events(self) -> tuple[list[str], list[str]]:
+        events, self.pending_events_data = self.pending_events_data, ([], [])
+        return events
 
     def screenshot_png(self) -> bytes:
         self.shot_calls += 1
@@ -1273,6 +1279,466 @@ class RereviewFixes47Test(unittest.TestCase):
             for leak in ("bob", "p4ssw0rd", "tok12345"):
                 self.assertNotIn(leak, trace_text)
                 self.assertNotIn(leak, manifest_text)
+
+
+class FakeResponse:
+    """Ответ навигации для fake Playwright: только поля, которые читает драйвер."""
+
+    def __init__(self, status: int, url: str, *, resource_type: str = "document") -> None:
+        self.status = status
+        self.url = url
+        self.frame = None
+        self.request = types.SimpleNamespace(resource_type=resource_type)
+
+
+class FakePage:
+    """Мок Playwright page: детерминированные state/навигация/события."""
+
+    def __init__(self) -> None:
+        self.url = FAIN_URL
+        self.main_frame = object()
+        self.handlers: dict[str, list] = {}
+        self.goto_response: FakeResponse | None = FakeResponse(200, FAIN_URL)
+        self.click_response: FakeResponse | None = None
+        self.back_response: FakeResponse | None = FakeResponse(200, FAIN_URL)
+        self.settle_response: FakeResponse | None = None
+        self.settle_timeouts: list[int] = []
+        self.default_timeout: int | None = None
+
+    def on(self, event: str, handler) -> None:
+        self.handlers.setdefault(event, []).append(handler)
+
+    def emit(self, event: str, arg) -> None:
+        for handler in self.handlers.get(event, []):
+            handler(arg)
+
+    def goto(self, url: str, timeout=None, wait_until=None):
+        self.url = url
+        return self.goto_response
+
+    def locator(self, selector: str):
+        page = self
+
+        class _Locator:
+            def click(self, timeout=None):
+                if page.click_response is not None:
+                    page.emit("response", page.click_response)
+
+        return _Locator()
+
+    def go_back(self, timeout=None):
+        return self.back_response
+
+    def screenshot(self) -> bytes:
+        return b"\x89PNG-fake"
+
+    def title(self) -> str:
+        return "Fain"
+
+    def set_default_timeout(self, ms: int) -> None:
+        self.default_timeout = ms
+
+    def wait_for_load_state(self, state: str, timeout=None) -> None:
+        self.settle_timeouts.append(timeout if timeout is not None else -1)
+        if state == "networkidle" and self.settle_response is not None:
+            response, self.settle_response = self.settle_response, None
+            self.emit("response", response)
+
+    def wait_for_timeout(self, ms: int) -> None:
+        return None
+
+    def evaluate(self, expr: str):
+        if "scrollBy" in expr:
+            return None
+        if "scrollY" in expr:
+            return 25
+        if "scrollHeight" in expr:
+            return 525
+        return "Fain feed text"
+
+    def eval_on_selector_all(self, selector: str, script: str):
+        return [{"tag": "a", "text": "Settings", "href": "settings.html"}]
+
+
+class FakeBrowser:
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+        self.closed = False
+
+    def new_page(self) -> FakePage:
+        return self.page
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeChromium:
+    def __init__(self, page: FakePage) -> None:
+        self.page = page
+
+    def launch(self, headless: bool = True) -> FakeBrowser:
+        return FakeBrowser(self.page)
+
+
+class FakePlaywright:
+    def __init__(self, page: FakePage) -> None:
+        self.chromium = FakeChromium(page)
+        self.stopped = False
+
+    def start(self) -> "FakePlaywright":
+        return self
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class PlaywrightDriverPageTest(unittest.TestCase):
+    """Драйвер на fake page (без живого браузера), детерминированно."""
+
+    def _driver(self, page: FakePage | None = None):
+        page = page or FakePage()
+        patcher = mock.patch.object(
+            tub.PlaywrightDriver,
+            "_import_sync_api",
+            return_value=lambda: FakePlaywright(page),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return tub.PlaywrightDriver(timeout_s=5), page
+
+    def test_goto_returns_observation(self) -> None:
+        driver, _ = self._driver()
+        obs = driver.goto(FAIN_URL)
+        self.assertEqual(obs["url"], FAIN_URL)
+        self.assertEqual(obs["title"], "Fain")
+        self.assertEqual(obs["scroll_y"], 25)
+        self.assertEqual(obs["elements"][0]["text"], "Settings")
+        self.assertIn("Fain feed text", obs["digest"])
+        self.assertEqual(obs["dialogs"], [])
+
+    def test_goto_http_error_is_page_error(self) -> None:
+        page = FakePage()
+        page.goto_response = FakeResponse(503, FAIN_URL + "down")
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.goto(FAIN_URL + "down")
+        self.assertEqual(ctx.exception.error_class, "action")
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 503", ctx.exception.message)
+
+    def test_click_navigation_http_error_fails_closed(self) -> None:
+        page = FakePage()
+        page.click_response = FakeResponse(404, FAIN_URL + "missing.html")
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.click("text=Settings")
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 404", ctx.exception.message)
+
+    def test_back_http_error_fails_closed(self) -> None:
+        page = FakePage()
+        page.back_response = FakeResponse(500, FAIN_URL)
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.back()
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 500", ctx.exception.message)
+
+    def test_http_error_during_settle_after_click_is_not_lost(self) -> None:
+        """JS/meta redirect во время networkidle: 404 не теряется после settle."""
+        page = FakePage()
+        page.settle_response = FakeResponse(404, FAIN_URL + "meta-redirect")
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.click("text=Settings")
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 404", ctx.exception.message)
+
+    def test_http_error_during_settle_after_goto_is_not_lost(self) -> None:
+        page = FakePage()
+        page.settle_response = FakeResponse(500, FAIN_URL + "js-redirect")
+        driver, _ = self._driver(page)
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.goto(FAIN_URL)
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("HTTP 500", ctx.exception.message)
+
+    def test_page_error_fails_closed(self) -> None:
+        driver, page = self._driver()
+        page.emit("pageerror", RuntimeError("Cannot read properties of undefined"))
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            driver.goto(FAIN_URL)
+        self.assertEqual(ctx.exception.source, "page")
+        self.assertIn("page error", ctx.exception.message)
+        self.assertIn("Cannot read properties", ctx.exception.message)
+
+    def test_dialog_is_dismissed_and_recorded(self) -> None:
+        class Dialog:
+            message = "Leave page?"
+
+            def __init__(self) -> None:
+                self.dismissed = False
+
+            def dismiss(self) -> None:
+                self.dismissed = True
+
+        driver, page = self._driver()
+        dialog = Dialog()
+        page.emit("dialog", dialog)
+        obs = driver.goto(FAIN_URL)
+        self.assertTrue(dialog.dismissed)
+        self.assertEqual(obs["dialogs"], ["Leave page?"])
+
+    def test_missing_chromium_is_unavailable_not_error(self) -> None:
+        class MissingChromium:
+            def launch(self, headless: bool = True):
+                raise RuntimeError(
+                    "Executable doesn't exist at /home/runner/.cache/ms-playwright/"
+                    "chromium/headless_shell: please run playwright install"
+                )
+
+        class Pw:
+            chromium = MissingChromium()
+
+            def start(self):
+                return self
+
+            def stop(self) -> None:
+                pass
+
+        with mock.patch.object(
+            tub.PlaywrightDriver, "_import_sync_api", return_value=lambda: Pw()
+        ):
+            with self.assertRaises(tub.BrowserUnavailable) as ctx:
+                tub.PlaywrightDriver()
+        self.assertIsInstance(ctx.exception, tub.BrowserUserError)
+        self.assertEqual(ctx.exception.error_class, "action")
+        self.assertEqual(ctx.exception.source, "runtime")
+        self.assertIn("browser runtime unavailable", ctx.exception.message)
+
+    def test_missing_playwright_is_unavailable_with_reason(self) -> None:
+        with mock.patch.object(
+            tub.PlaywrightDriver,
+            "_import_sync_api",
+            side_effect=ImportError("no playwright"),
+        ):
+            with self.assertRaises(tub.BrowserUnavailable) as ctx:
+                tub.PlaywrightDriver()
+        self.assertEqual(ctx.exception.source, "runtime")
+        self.assertIn("playwright is not installed", ctx.exception.message)
+
+
+class BrowserSkipTest(unittest.TestCase):
+    """Нет браузера = явный skip с причиной, а не красный прогон."""
+
+    def test_main_skips_with_reason_when_browser_unavailable(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k" * 20}),
+                mock.patch.object(
+                    tub,
+                    "PlaywrightDriver",
+                    side_effect=tub.BrowserUnavailable(
+                        "browser runtime unavailable: chromium is not installed"
+                    ),
+                ),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = tub.main(["--live-url", FAIN_URL, "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            manifest = json.loads(
+                (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            self.assertTrue(manifest["skipped"])
+            self.assertEqual(manifest["stopped_reason"], "skipped")
+            self.assertIn("chromium is not installed", manifest["skip_reason"])
+            self.assertIsNone(manifest["error"])
+            self.assertTrue(manifest["ok"])
+            self.assertIn("skipped", stderr.getvalue())
+            summary = json.loads(stdout.getvalue().strip().splitlines()[-1])
+            self.assertTrue(summary["skipped"])
+            self.assertEqual(summary["steps"], 0)
+
+    def test_main_normal_run_is_not_skipped(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(tub, "PlaywrightDriver", return_value=FakeDriver()),
+                mock.patch.object(
+                    tub,
+                    "NvidiaDecisionModel",
+                    return_value=FakeModel([{"action": "stop", "reason": "done"}]),
+                ),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = tub.main(["--live-url", FAIN_URL, "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            summary = json.loads(stdout.getvalue().strip().splitlines()[-1])
+            self.assertFalse(summary["skipped"])
+            self.assertTrue(summary["ok"])
+            manifest = json.loads(
+                (Path(tmp) / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            self.assertFalse(manifest["skipped"])
+            self.assertIsNone(manifest["skip_reason"])
+
+    def test_skip_does_not_claim_or_leave_stale_trace(self) -> None:
+        """Skip не объявляет trace/steps и не оставляет stale-артефакты."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            stale_trace = out_dir / tub.TRACE_NAME
+            stale_trace.write_text('{"step": 9, "action": "stop"}\n', encoding="utf-8")
+            stale_shot = out_dir / tub.STEPS_DIR / "step-009.png"
+            stale_shot.parent.mkdir(parents=True)
+            stale_shot.write_bytes(b"\x89PNG-stale")
+            with (
+                mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k" * 20}),
+                mock.patch.object(
+                    tub,
+                    "PlaywrightDriver",
+                    side_effect=tub.BrowserUnavailable(
+                        "browser runtime unavailable: chromium is not installed"
+                    ),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = tub.main(["--live-url", FAIN_URL, "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+            manifest = json.loads(
+                (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            self.assertIsNone(manifest["trace_path"])
+            self.assertIsNone(manifest["steps_dir"])
+            self.assertFalse(stale_trace.exists())
+            self.assertFalse((out_dir / tub.STEPS_DIR).exists())
+
+
+class StopPageEventsTest(unittest.TestCase):
+    """События страницы на stop не теряются: нет тихого ok."""
+
+    def _run(self, driver, decisions):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name)
+        manifest = tub.run_browser_session(
+            driver,
+            FakeModel(decisions),
+            out_dir,
+            live_url=FAIN_URL,
+            allowed_prefixes=[FAIN_URL],
+            max_steps=4,
+        )
+        return manifest, read_trace(out_dir)
+
+    def test_page_error_before_stop_is_explicit_error(self) -> None:
+        driver = FakeDriver()
+        driver.pending_events_data = (["boom"], ["confirm leave?"])
+        manifest, steps = self._run(driver, [{"action": "stop", "reason": "done"}])
+        self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "error")
+        self.assertEqual(manifest["error"]["source"], "page")
+        self.assertIn("boom", manifest["error"]["message"])
+        stop_step = steps[1]
+        self.assertEqual(stop_step["action"], "stop")
+        self.assertEqual(stop_step["result"], "error")
+        self.assertEqual(stop_step["observation"]["dialogs"], ["confirm leave?"])
+
+    def test_dialogs_on_stop_are_recorded_without_error(self) -> None:
+        driver = FakeDriver()
+        driver.pending_events_data = ([], ["confirm leave?"])
+        manifest, steps = self._run(driver, [{"action": "stop", "reason": "done"}])
+        self.assertTrue(manifest["ok"])
+        self.assertEqual(steps[1]["observation"]["dialogs"], ["confirm leave?"])
+
+
+class ArtifactSafetyTest(unittest.TestCase):
+    """Скриншот-артефакты: только относительные пути, без base64/URL/секретов."""
+
+    def test_screenshot_refs_are_relative_opaque_paths(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel(
+                    [
+                        {"action": "scroll", "target": "100", "reason": "down"},
+                        {"action": "stop", "reason": "done"},
+                    ]
+                ),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=5,
+            )
+            self.assertTrue(manifest["ok"])
+            steps = read_trace(out_dir)
+            refs = [s["screenshot"] for s in steps]
+            self.assertTrue(all(refs))
+            for ref in refs:
+                self.assertRegex(ref, r"^browser-steps/step-\d{3}\.png$")
+                self.assertNotIn("?", ref)
+                self.assertNotIn("@", ref)
+            text = (out_dir / tub.TRACE_NAME).read_text(
+                "utf-8"
+            ) + (out_dir / tub.MANIFEST_NAME).read_text("utf-8")
+            self.assertNotIn("data:image", text)
+            self.assertNotIn("iVBOR", text)  # base64 PNG не встраивается в артефакты
+            self.assertNotIn("base64", text)
+
+    def test_error_message_secret_is_scrubbed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            manifest = tub.run_browser_session(
+                FakeDriver(),
+                FakeModel(
+                    [tub.BrowserUserError("action", f"page error: leaked {SECRET}")]
+                ),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertNotIn(SECRET, json.dumps(manifest))
+            self.assertNotIn(
+                SECRET, (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            )
+
+    def test_dialogs_are_scrubbed_in_trace(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            driver = FakeDriver()
+            driver.state["dialogs"] = [f"confirm {SECRET}"]
+            manifest = tub.run_browser_session(
+                driver,
+                FakeModel([{"action": "stop", "reason": "done"}]),
+                out_dir,
+                live_url=FAIN_URL,
+                allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertTrue(manifest["ok"])
+            text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
+            self.assertIn("dialogs", text)
+            self.assertNotIn(SECRET, text)
 
 
 if __name__ == "__main__":
