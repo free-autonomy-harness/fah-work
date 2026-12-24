@@ -776,5 +776,241 @@ class TestUserWorkflowQueueTest(unittest.TestCase):
         self.assertNotIn("nvapi", raw.lower())
 
 
+class TwoQueueConfigTest(unittest.TestCase):
+    """T106: единый queue-selector и двухочередный fah.config.yml."""
+
+    Q1_ALIAS = "SECRET-LEAK-MARKER-Q1-ALIAS-1a2b3c"
+    Q1_ODD = "SECRET-LEAK-MARKER-Q1-ODD-4d5e6f"
+    Q2_ALIAS = "SECRET-LEAK-MARKER-Q2-ALIAS-7a8b9c"
+    Q2_OTHER = "SECRET-LEAK-MARKER-Q2-OTHER-0d1e2f"
+
+    def _run_cli(
+        self,
+        *argv: str,
+        env: dict[str, str],
+        github_output: Path | None = None,
+    ) -> tuple[int, str, str]:
+        patch = dict(env)
+        patch.pop("ALL_SECRETS_JSON", None)
+        if github_output is not None:
+            patch["GITHUB_OUTPUT"] = str(github_output)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, patch, clear=True), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = key_slots.select_queue_cli(["select-queue", *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_repo_config_declares_two_named_nvidia_entries(self) -> None:
+        cfg = key_slots.load_key_config(ROOT / "fah.config.yml")
+        issue = cfg["providers"]["nvidia-issue"]
+        service = cfg["providers"]["nvidia-service"]
+        self.assertEqual(issue["secret"], "NVIDIA_API_KEY")
+        self.assertEqual(issue["queue"], "issue")
+        self.assertEqual(service["secret"], "NVIDIA_API_KEY_2")
+        self.assertEqual(service["queue"], "service")
+        # Selector выбирает provider-entry по запрошенной queue.
+        self.assertEqual(key_slots.resolve_queue_alias(cfg, "issue"), "NVIDIA_API_KEY")
+        self.assertEqual(key_slots.resolve_queue_alias(cfg, "service"), "NVIDIA_API_KEY_2")
+
+    def test_cli_selects_alias_for_both_named_queues(self) -> None:
+        env = clean_env(
+            NVIDIA_API_KEY=self.Q1_ALIAS,
+            NVIDIA_API_KEY_3=self.Q1_ODD,
+            NVIDIA_API_KEY_2=self.Q2_ALIAS,
+            NVIDIA_API_KEY_4=self.Q2_OTHER,
+        )
+        for queue, expected in (
+            ("issue", "NVIDIA_API_KEY"),
+            ("service", "NVIDIA_API_KEY_2"),
+        ):
+            with self.subTest(queue=queue), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "github-output.txt"
+                code, out, err = self._run_cli(
+                    "--queue", queue, "--discriminator", "1",
+                    "--config", str(ROOT / "fah.config.yml"),
+                    env=env, github_output=output,
+                )
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out, "")
+                self.assertEqual(output.read_text(encoding="utf-8"), f"name={expected}\n")
+                for value in (self.Q1_ALIAS, self.Q1_ODD, self.Q2_ALIAS, self.Q2_OTHER):
+                    self.assertNotIn(value, out + err)
+
+    def test_single_entry_nvidia_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n"
+                "  nvidia:\n"
+                "    secret: NVIDIA_API_KEY_3\n"
+                "    queue: issue\n"
+                "    limit: 5\n",
+                encoding="utf-8",
+            )
+            cfg = key_slots.load_key_config(config)
+            self.assertEqual(key_slots.resolve_queue_alias(cfg, "issue"), "NVIDIA_API_KEY_3")
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_cli(
+                "--queue", "issue", "--discriminator", "0",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY_3": self.Q1_ODD,
+                     "NVIDIA_API_KEY_5": "SECRET-LEAK-MARKER-OTHER-9z8y7x"},
+                github_output=output,
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_3\n")
+            self.assertNotIn(self.Q1_ODD, out + err)
+
+    def test_multiple_matches_for_one_queue_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n"
+                "  nvidia-issue:\n"
+                "    secret: NVIDIA_API_KEY_2\n"
+                "    queue: service\n"
+                "    limit: 5\n"
+                "  nvidia-service:\n"
+                "    secret: NVIDIA_API_KEY_4\n"
+                "    queue: service\n"
+                "    limit: 5\n",
+                encoding="utf-8",
+            )
+            cfg = key_slots.load_key_config(config)
+            with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                key_slots.resolve_queue_alias(cfg, "service")
+            self.assertIn("ambiguous", str(cm.exception))
+            self.assertNotIn(self.Q2_OTHER, str(cm.exception))
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_cli(
+                "--queue", "service", "--discriminator", "0",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY_2": self.Q2_ALIAS,
+                     "NVIDIA_API_KEY_4": self.Q2_OTHER},
+                github_output=output,
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("ambiguous", err)
+            self.assertEqual(out, "")
+            self.assertFalse(output.exists())
+            for value in (self.Q2_ALIAS, self.Q2_OTHER):
+                self.assertNotIn(value, out + err)
+
+    def test_no_match_for_queue_is_clean_dynamic_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n"
+                "  nvidia-issue:\n"
+                "    secret: NVIDIA_API_KEY\n"
+                "    queue: issue\n"
+                "    limit: 5\n",
+                encoding="utf-8",
+            )
+            cfg = key_slots.load_key_config(config)
+            # Для service нет match → пустой alias, чистая динамика.
+            self.assertEqual(key_slots.resolve_queue_alias(cfg, "service"), "")
+            output = Path(tmp) / "github-output.txt"
+            code, _, err = self._run_cli(
+                "--queue", "service", "--discriminator", "1",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY": self.Q1_ALIAS,
+                     "NVIDIA_API_KEY_2": self.Q2_ALIAS,
+                     "NVIDIA_API_KEY_4": self.Q2_OTHER},
+                github_output=output,
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(output.read_text(encoding="utf-8"), "name=NVIDIA_API_KEY_4\n")
+            # Q2 пуст, есть только Q1 → fail-closed, никакого Q2→Q1 fallback.
+            code, out, err = self._run_cli(
+                "--queue", "service", "--discriminator", "1",
+                "--config", str(config),
+                env={"NVIDIA_API_KEY": self.Q1_ALIAS},
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("Q2", err)
+            self.assertNotIn(self.Q1_ALIAS, out + err)
+
+    def test_auto_add_odd_three_to_q1_and_even_four_to_q2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            absent = str(Path(tmp) / "absent-fah.config.yml")
+            # Q1: base сам по себе; после добавления _3 появляется в динамике.
+            base_only = clean_env(NVIDIA_API_KEY=self.Q1_ALIAS)
+            for disc in ("0", "1", "7"):
+                with self.subTest(stage="base", disc=disc):
+                    self.assertEqual(
+                        key_slots.select_queue_key_name(
+                            "issue", disc, base_only,
+                            config=key_slots.load_key_config(absent),
+                        ),
+                        "NVIDIA_API_KEY",
+                    )
+            with_three = clean_env(
+                NVIDIA_API_KEY=self.Q1_ALIAS,
+                NVIDIA_API_KEY_3=self.Q1_ODD,
+            )
+            for disc in ("0", "5"):
+                with self.subTest(stage="add_3", disc=disc):
+                    self.assertEqual(
+                        key_slots.select_queue_key_name(
+                            "issue", disc, with_three,
+                            config=key_slots.load_key_config(absent),
+                        ),
+                        "NVIDIA_API_KEY_3",
+                    )
+            # Q2: добавление _4 расширяет ротацию без правок конфига/кода.
+            two_only = clean_env(NVIDIA_API_KEY_2=self.Q2_ALIAS)
+            with_four = clean_env(
+                NVIDIA_API_KEY_2=self.Q2_ALIAS,
+                NVIDIA_API_KEY_4=self.Q2_OTHER,
+            )
+            self.assertEqual(
+                key_slots.select_queue_key_name(
+                    "service", 1, two_only,
+                    config=key_slots.load_key_config(absent),
+                ),
+                "NVIDIA_API_KEY_2",
+            )
+            self.assertEqual(
+                key_slots.select_queue_key_name(
+                    "service", 1, with_four,
+                    config=key_slots.load_key_config(absent),
+                ),
+                "NVIDIA_API_KEY_4",
+            )
+
+    def test_empty_queue_is_explicit_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            code, out, err = self._run_cli(
+                "--queue", "", "--discriminator", "0",
+                "--config", str(Path(tmp) / "absent-fah.config.yml"),
+                env={"NVIDIA_API_KEY_2": self.Q2_ALIAS},
+                github_output=output,
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("unknown queue", err)
+            self.assertEqual(out, "")
+            self.assertFalse(output.exists())
+            self.assertNotIn(self.Q2_ALIAS, out + err)
+            with self.assertRaises(ValueError):
+                key_slots.resolve_queue_alias({}, "")
+
+    def test_legacy_single_entry_mismatch_still_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n"
+                "  nvidia:\n"
+                "    secret: NVIDIA_API_KEY_2\n"
+                "    queue: service\n",
+                encoding="utf-8",
+            )
+            cfg = key_slots.load_key_config(config)
+            with self.assertRaises(key_slots.QueueSelectionError):
+                key_slots.resolve_queue_alias(cfg, "issue")
+
+
 if __name__ == "__main__":
     unittest.main()

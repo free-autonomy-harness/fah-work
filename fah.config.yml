@@ -3,8 +3,15 @@
 # (issue = Q1, service = Q2, subq = Q4/Q5/Q6), limit — сколько задач
 # одновременно выдерживает ОДИН ключ провайдера (источник истины;
 # env-override: HARNESS_KEY_LIMIT_<PROVIDER>).
+# Две именованные записи NVIDIA для одного repo: nvidia-issue (Q1) и
+# nvidia-service (Q2). Selector выбирает запись по запрошенной queue;
+# старая single-entry форма providers.nvidia тоже принимается.
 providers:
-  nvidia:
+  nvidia-issue:
+    secret: NVIDIA_API_KEY
+    queue: issue
+    limit: 5
+  nvidia-service:
     secret: NVIDIA_API_KEY_2
     queue: service
     limit: 5
