@@ -223,16 +223,22 @@ class ReviewFixRunTest(unittest.TestCase):
             *extra,
         ]
         env = {"NVIDIA_API_KEY": "test-secret-key-value"}
-        # Fake clock: в потоке теста настоящий time.sleep не выполняется,
-        # а задержки backoff записываются для проверки; вызовы из фоновых
-        # потоков (например, stdlib Popen.wait) пропускаются в оригинальный
-        # time.sleep без записи в self.sleep_calls.
+        # Fake clock: в потоке теста настоящий time.sleep из review_fix_run.py не
+        # выполняется, а задержки backoff записываются для проверки; вызовы из
+        # других модулей (например, stdlib subprocess.Popen._wait в том же
+        # потоке) и фоновых потоков пропускаются в оригинальный time.sleep
+        # без записи в self.sleep_calls.
         self.sleep_calls = sleep if sleep is not None else []
         test_thread_id = threading.get_ident()
+        review_fix_run_file = os.path.abspath(review_fix_run.__file__)
         real_sleep = review_fix_run.time.sleep
 
         def fake_sleep(seconds: float) -> None:
-            if threading.get_ident() == test_thread_id:
+            caller_file = os.path.abspath(sys._getframe(1).f_code.co_filename)
+            if (
+                threading.get_ident() == test_thread_id
+                and caller_file == review_fix_run_file
+            ):
                 self.sleep_calls.append(seconds)
             else:
                 real_sleep(seconds)
@@ -858,6 +864,29 @@ class ReviewFixRunTest(unittest.TestCase):
         code, _ = self.run_main(self.make_task(), transport=transport)
         self.assertEqual(code, 0)
         self.assertEqual(bg_errors, [])
+        self.assertEqual(
+            self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
+        )
+
+    def test_same_thread_subprocess_timeout_does_not_pollute_sleep_calls(
+        self,
+    ) -> None:
+        """Polling subprocess.run(..., timeout=...) в том же потоке не попадает в sleep_calls."""
+        def implement_with_subprocess_timeout(workspace: Path) -> None:
+            subprocess.run(
+                [sys.executable, "-c", "import time; time.sleep(0.05)"],
+                timeout=1,
+                check=True,
+            )
+            (workspace / "README.md").write_text("fixed\n", encoding="utf-8")
+
+        transport = FakeTransport(
+            workspace=self.workspace,
+            implement=implement_with_subprocess_timeout,
+            error_calls={0: "HTTP 503"},
+        )
+        code, _ = self.run_main(self.make_task(), transport=transport)
+        self.assertEqual(code, 0)
         self.assertEqual(
             self.sleep_calls, [review_fix_run.RETRY_BACKOFF_BASE_SECONDS]
         )
