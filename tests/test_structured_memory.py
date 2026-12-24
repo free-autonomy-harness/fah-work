@@ -474,3 +474,15 @@ class ProvenanceTest(unittest.TestCase):
     def test_source_issue_bool_rejected_without_provenance(self) -> None:
         with self.assertRaisesRegex(ValueError, "source_issue"):
             memory.validate_lesson(lesson(source_issue=False))
+
+    def test_ttl_days_must_be_real_positive_int(self) -> None:
+        # JSON true/false, дробные и строковые значения не являются TTL:
+        # bool -- подкласс int, поэтому без явной проверки true прошёл бы
+        # как 1 день (parity с fah-shell: там bool отвергается).
+        for value in (True, False, 0, -1, 1.5, "3"):
+            with self.subTest(ttl_days=value), self.assertRaisesRegex(
+                ValueError, "ttl_days"
+            ):
+                memory.validate_lesson(lesson(ttl_days=value))
+        validated = memory.validate_lesson(lesson(ttl_days=3))
+        self.assertEqual(validated["ttl_days"], 3)

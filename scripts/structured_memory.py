@@ -153,7 +153,9 @@ def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]
         lesson["provenance"] = _provenance(
             raw["provenance"], lesson["source_run"], lesson.get("source_issue")
         )
-    if "ttl_days" in lesson and (not isinstance(lesson["ttl_days"], int) or lesson["ttl_days"] <= 0):
+    if "ttl_days" in lesson and (
+        not _is_int(lesson["ttl_days"]) or lesson["ttl_days"] <= 0
+    ):
         raise ValueError("ttl_days must be positive int")
     if "supersedes" in lesson and (
         not isinstance(lesson["supersedes"], str)
