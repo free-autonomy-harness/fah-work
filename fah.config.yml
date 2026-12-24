@@ -7,7 +7,7 @@ providers:
   nvidia:
     secret: NVIDIA_API_KEY_2
     queue: service
-    limit: 1
+    limit: 5
   subq:
     secret: SUBQ_API_KEY
     queue: subq

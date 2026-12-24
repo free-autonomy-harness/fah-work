@@ -55,7 +55,7 @@ class AvailableKeysTest(unittest.TestCase):
     def test_numbered_keys_are_read_in_order(self) -> None:
         env = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_3="k3")
         self.assertEqual(key_slots.available_keys(env), {1: "k1", 2: "k2", 3: "k3"})
-        self.assertEqual(key_slots.slot_count(env), 3)
+        self.assertEqual(key_slots.slot_count(env), 15)
 
     def test_numbering_stops_at_first_gap(self) -> None:
         env = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
@@ -68,7 +68,7 @@ class AvailableKeysTest(unittest.TestCase):
     def test_single_key_fallback(self) -> None:
         env = clean_env(NVIDIA_API_KEY="single")
         self.assertEqual(key_slots.available_keys(env), {1: "single"})
-        self.assertEqual(key_slots.slot_count(env), 1)
+        self.assertEqual(key_slots.slot_count(env), 5)
 
     def test_no_keys(self) -> None:
         env = clean_env()
@@ -117,8 +117,8 @@ class ApplyKeySlotTest(unittest.TestCase):
                 env = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_3="k3")
                 info = key_slots.apply_key_slot(issue, env)
                 self.assertEqual(env["NVIDIA_API_KEY"], key)
-                self.assertEqual(info["slot"], issue % 3 or 3)
-                self.assertEqual(info["slots"], 3)
+                self.assertEqual(info["slot"], issue % 15 or 15)
+                self.assertEqual(info["slots"], 15)
                 self.assertTrue(info["configured"])
                 self.assertEqual(info["source"], "numbered")
 
@@ -141,8 +141,8 @@ class ApplyKeySlotTest(unittest.TestCase):
         env = clean_env(NVIDIA_API_KEY="only-key")
         info = key_slots.apply_key_slot(42, env)
         self.assertEqual(env["NVIDIA_API_KEY"], "only-key")
-        self.assertEqual(info["slot"], 1)
-        self.assertEqual(info["slots"], 1)
+        self.assertEqual(info["slot"], 2)
+        self.assertEqual(info["slots"], 5)
         self.assertEqual(info["source"], "single")
         self.assertTrue(info["configured"])
 
@@ -275,7 +275,7 @@ class RunChainKeySlotTest(unittest.TestCase):
             argv = [
                 "--chain", str(chain_file), "--prompt", str(prompt_file),
                 "--base", str(base), "--workspace", str(workspace), "--out", str(out),
-                "--target", "sandbox", "--issue", "4", "--base-sha", "a" * 40,
+                "--target", "sandbox", "--issue", "8", "--base-sha", "a" * 40,
             ]
             env = clean_env(NVIDIA_API_KEY_1="key-one", NVIDIA_API_KEY_2="key-two")
             seen: list[str] = []
@@ -292,10 +292,10 @@ class RunChainKeySlotTest(unittest.TestCase):
             ):
                 self.assertEqual(run_chain._main(argv), 1)
 
-            self.assertEqual(seen, ["key-two"])  # issue 4 % 2 == 0 → слот 2
+            self.assertEqual(seen, ["key-two"])  # issue 8: слот 8 → второй ключ (лимит 5)
             meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
-            self.assertEqual(meta["key_slot"], 2)
-            self.assertEqual(meta["key_slots"], 2)
+            self.assertEqual(meta["key_slot"], 8)
+            self.assertEqual(meta["key_slots"], 10)
 
 
 class QueueKeyNamesTest(unittest.TestCase):
@@ -358,7 +358,7 @@ class QueueKeyNamesTest(unittest.TestCase):
         env = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2")
         info = key_slots.apply_key_slot(4, env)
         self.assertEqual(env["NVIDIA_API_KEY"], "k2")
-        self.assertEqual(info["slot"], 2)
+        self.assertEqual(info["slot"], 4)
         self.assertEqual(info["source"], "numbered")
 
 

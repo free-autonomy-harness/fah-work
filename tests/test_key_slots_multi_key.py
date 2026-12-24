@@ -161,7 +161,7 @@ class DeclarativeLimitTest(unittest.TestCase):
         )
         self.assertEqual(
             key_slots.provider_key_limit("nvidia", clean_env(), config),
-            {"limit": 1, "source": "config:providers.nvidia.limit"},
+            {"limit": 5, "source": "config:providers.nvidia.limit"},
         )
 
     def test_env_override_beats_config(self) -> None:
@@ -419,7 +419,7 @@ class LegacyAgentSlotTest(unittest.TestCase):
 
     def test_forced_slot_beyond_numbered_keys_fails_closed(self) -> None:
         env = clean_env(
-            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", HARNESS_KEY_SLOT="3"
+            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="k2", HARNESS_KEY_SLOT="11"
         )
         with self.assertRaises(key_slots.KeySlotError):
             key_slots.apply_key_slot(1, env)
@@ -445,7 +445,7 @@ class LegacyAgentSlotTest(unittest.TestCase):
         self.assertEqual(key_slots.provider_slot_count("nvidia", env, config={}), 2)
         info = key_slots.apply_key_slot(1, env)
         self.assertEqual(info["slot"], 1)
-        self.assertEqual(info["slots"], 2)
+        self.assertEqual(info["slots"], 10)
         self.assertEqual(env["NVIDIA_API_KEY"], "base-value")
 
     def test_forced_slot_two_is_valid_when_numbering_starts_at_two(self) -> None:
@@ -478,10 +478,10 @@ class LegacyAgentSlotTest(unittest.TestCase):
             key_slots.apply_key_slot(1, env)
 
     def test_empty_numbered_key_is_not_replaced_by_next(self) -> None:
-        # _2 пуст: ёмкость = 1 живой ключ × 1. Forced slot 2 fail-closed,
+        # _2 пуст: ёмкость = 1 живой ключ × лимит 5. Forced slot 6 fail-closed,
         # без подмены пустого слота живым _1.
         env = clean_env(
-            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="", HARNESS_KEY_SLOT="2"
+            NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_2="", HARNESS_KEY_SLOT="6"
         )
         with self.assertRaises(key_slots.KeySlotError):
             key_slots.apply_key_slot(1, env)
@@ -806,7 +806,7 @@ class RepoConfigTest(unittest.TestCase):
         self.assertEqual(subq["secret"], "SUBQ_API_KEY")
         self.assertEqual(subq["queue"], "subq")
         self.assertEqual(subq["limit"], 5)
-        self.assertEqual(cfg["providers"]["nvidia"]["limit"], 1)
+        self.assertEqual(cfg["providers"]["nvidia"]["limit"], 5)
 
     def test_config_providers_are_names_queues_limits(self) -> None:
         doc = yaml.safe_load((ROOT / "fah.config.yml").read_text(encoding="utf-8"))
