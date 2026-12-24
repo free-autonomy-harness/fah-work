@@ -161,7 +161,7 @@ class SubagentStatsTest(unittest.TestCase):
     def test_default_chain_matches_main_agent_order(self) -> None:
         self.assertEqual(
             load_chain_models(),
-            ["subq-savant-1.4", "nvidia/nemotron-3.5-super-vl-120b-a12b"],
+            ["nvidia/nemotron-3.5-super-vl-120b-a12b"],
         )
 
     def test_monitor_uses_same_chain_fallback(self) -> None:

@@ -1,8 +1,9 @@
 # fah-work — воркер агентов FAH
 
 **Что это.** `fah-work` — воркер автономного
-конвейера FAH. Он получает задачу из `fah-core`, запускает модель (цепочка
-маршрутов SubQ → NVIDIA с fallback) в Docker, и отдаёт готовый патч артефактом.
+конвейера FAH. Он получает задачу из `fah-core`, запускает модель
+(единственный маршрут Nemotron (NVIDIA)) в Docker, и отдаёт готовый патч
+артефактом.
 Код пишет только воркер; `fah-core` выбирает задачу и делает PR/merge, а
 `fah-manage-settings` только настраивает GitHub.
 
@@ -43,8 +44,10 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 ## Секреты и права, которые реально нужны
 
-- **`SUBQ_API_KEY`** — ключ прямого SubQ-маршрута `subq-savant-1.4-direct`
-  (основной маршрут цепочки).
+- **`SUBQ_API_KEY`** — ключ провайдера `subq` в key-slots/очередях
+  (Q4/Q5/Q6). В боевой цепочке `fah-work` SubQ-маршрута больше нет
+  (2026-12-23: модели везде Nemotron; ключ в харнес не возвращается),
+  провайдер остаётся декларативным в `fah.config.yml`.
 - **`NVIDIA_API_KEY`** — ключ NVIDIA-маршрута цепочки
   (`nemotron-super-vl-nvidia`; org secret, visibility на `fah-work`).
   Опционально несколько ключей `NVIDIA_API_KEY_1..N` + переменная
@@ -74,21 +77,20 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 - Доступ к целевому репо для бота настраивается владельцем (UI GitHub);
   артефакт патча доставляется через `repository_dispatch` от `fah-core`.
 
-## Цепочка моделей агента (2026-12-22)
+## Цепочка моделей агента (2026-12-23)
 
-Порядок в `scripts/model_chain.json` (закреплён тестами
-`tests/test_model_stack.py` и `tests/test_nemotron_chain_guard.py`) — ровно
-два маршрута:
+`scripts/model_chain.json` (закреплён тестами `tests/test_model_stack.py`,
+`tests/test_nemotron_chain_guard.py` и `tests/test_subq_chain.py`) содержит
+ровно один маршрут:
 
-1. `subq-savant-1.4-direct` — прямой SubQ (`subq-savant-1.4`, ключ
-   `SUBQ_API_KEY`, `reasoning_effort=max`): основной маршрут.
-2. `nemotron-super-vl-nvidia` — `nvidia/nemotron-3.5-super-vl-120b-a12b`
-   (NVIDIA_API_KEY): единственный NVIDIA-маршрут, fallback.
+1. `nemotron-super-vl-nvidia` — `nvidia/nemotron-3.5-super-vl-120b-a12b`
+   (NVIDIA_API_KEY): единственная модель харнеса.
 
-- Лестница сложности `scripts/complexity.py` схлопнута до этих же двух
-  моделей: Nemotron занимает нижний уровень, прямой SubQ — вершину
-  (уровень 6). Уровни 1–5 стартуют с Nemotron и падают только вверх, в SubQ;
-  уровень 6 стартует сразу с SubQ.
+- Лестница сложности `scripts/complexity.py` схлопнута до этой же модели:
+  уровни 1–6 отображаются на Nemotron, более способных маршрутов в лестнице
+  нет. SubQ-ключ в харнес не возвращается (2026-12-23, #114 закрыт);
+  провайдер `subq` остаётся поддержанным в `run_chain.py` (как прямой
+  mistral), но в боевой цепочке его нет.
 - **Выдуманные прямые маршруты сторонних агрегаторов удалены** (факт владельца
   2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; внешние
   upstream'ы подключаются только внутри FreeLLMAPI, отдельного провайдера и
@@ -108,6 +110,8 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   `inkling-2-small`, `glm-5.3-flash`) одной
   `nvidia/nemotron-3.5-super-vl-120b-a12b` и убрала из боевой цепочки прямой
   `mistral-large-4` (его NVIDIA-вариант отдал 410 Gone и удалён раньше).
+  2026-12-23 из цепочки убран и SubQ-маршрут: модели везде Nemotron
+  (решение владельца, SubQ-ключ в харнес не возвращается).
   Kilo `kilo/nvidia/nemotron-3.5-super-vl:free` осознанно не подключён: в
   контуре нет endpoint'а kilo (нет провайдера в `provider_smoke.py`, workflow
   и секретах). Когда endpoint будет заведён, kilo подключается отдельным

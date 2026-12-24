@@ -52,17 +52,17 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        # Канон владельца (2026-12-22): прямой SubQ + единственный
-        # NVIDIA-маршрут Nemotron. Точные параметры маршрутов пинит guard
-        # Nemotron-PR (tests/test_nemotron_chain_guard.py); здесь — валидность
+        # Канон владельца (2026-12-23): единственный маршрут Nemotron.
+        # Точные параметры маршрутов пинит guard Nemotron-PR
+        # (tests/test_nemotron_chain_guard.py); здесь — валидность
         # и то, что чужие модели не вернулись.
         self.assertEqual(
             [r["name"] for r in chain],
-            ["subq-savant-1.4-direct", "nemotron-super-vl-nvidia"],
+            ["nemotron-super-vl-nvidia"],
         )
-        self.assertEqual([r["provider"] for r in chain], ["subq", "nvidia"])
+        self.assertEqual([r["provider"] for r in chain], ["nvidia"])
         self.assertEqual(
-            [r["key_env"] for r in chain], ["SUBQ_API_KEY", "NVIDIA_API_KEY"]
+            [r["key_env"] for r in chain], ["NVIDIA_API_KEY"]
         )
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
         self.assertEqual(len(nvidia_routes), 1)

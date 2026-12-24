@@ -829,30 +829,40 @@ class Harness2Test(unittest.TestCase):
             )
         )
 
-    def test_production_chain_with_unleveled_subq_runs_via_fallback(self) -> None:
+    def test_production_chain_with_unleveled_assembler_runs_via_fallback(self) -> None:
         """Цепочка с unleveled-моделью первым: не exit 2, а fallback-ранг.
 
-        У `subq-savant-1.4` нет уровня в MODEL_CAPABILITY_LEVELS; Harness²
-        обязан предупредить, записать `capability=unknown` и продолжить.
-        DECISION `MERGED` без патча не исполняется: публикуется кандидат из
-        детерминированного ранга. Боевой model_chain.json содержит SubQ
-        первым (канон 2026-12-22) и не имеет уровня в лестнице; третий
-        маршрут добавлен синтетически, потому что Harness² требует минимум
-        три маршрута.
+        У моделей боевой цепочки нет уровня в подменённой на фикстуры
+        MODEL_CAPABILITY_LEVELS; Harness² обязан предупредить, записать
+        `capability=unknown` и продолжить. DECISION `MERGED` без патча не
+        исполняется: публикуется кандидат из детерминированного ранга.
+        Боевой model_chain.json (канон 2026-12-23: единственный
+        Nemotron-маршрут) берётся как база; второй и третий маршруты
+        добавлены синтетически, потому что Harness² требует минимум три
+        маршрута.
         """
         production_chain = json.loads(
             (
                 Path(__file__).resolve().parents[1] / "scripts" / "model_chain.json"
             ).read_text(encoding="utf-8")
         )
-        production_chain.append(
-            {
-                "name": "mistral-large-4",
-                "provider": "mistral",
-                "model": "mistral-large-4",
-                "key_env": "MISTRAL_API_KEY_1",
-                "timeout_seconds": 2400,
-            }
+        production_chain.extend(
+            [
+                {
+                    "name": "subq-savant-1.4-direct",
+                    "provider": "subq",
+                    "model": "subq-savant-1.4",
+                    "key_env": "SUBQ_API_KEY",
+                    "timeout_seconds": 600,
+                },
+                {
+                    "name": "mistral-large-4",
+                    "provider": "mistral",
+                    "model": "mistral-large-4",
+                    "key_env": "MISTRAL_API_KEY_1",
+                    "timeout_seconds": 2400,
+                },
+            ]
         )
         self.write_chain(production_chain)
         with mock.patch.object(run_chain, "log") as log_mock:
@@ -866,7 +876,9 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(meta["status"], "success")
         capabilities = meta["harness2"]["capabilities"]
         self.assertEqual(capabilities["check"], "fallback")
-        self.assertEqual(capabilities["assembler"]["model"], "subq-savant-1.4")
+        self.assertEqual(
+            capabilities["assembler"]["model"], run_chain.NVIDIA_NEMOTRON
+        )
         self.assertEqual(capabilities["assembler"]["capability"], "unknown")
         self.assertIsNone(capabilities["assembler"]["level"])
         # DECISION не исполняется вслепую: без патча MERGED уходит в fallback.

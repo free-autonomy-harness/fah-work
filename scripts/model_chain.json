@@ -1,15 +1,5 @@
 [
   {
-    "name": "subq-savant-1.4-direct",
-    "provider": "subq",
-    "model": "subq-savant-1.4",
-    "key_env": "SUBQ_API_KEY",
-    "timeout_seconds": 600,
-    "preflight_params": {
-      "reasoning_effort": "max"
-    }
-  },
-  {
     "name": "nemotron-super-vl-nvidia",
     "provider": "nvidia",
     "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",

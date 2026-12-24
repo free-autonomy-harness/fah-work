@@ -1,10 +1,12 @@
 """Прямой SubQ как провайдер цепочки (решение владельца 2026-12-18).
 
-Контракт (в части цепочки репозитория актуализирован 2026-12-22:
-канон владельца: subq-savant-1.4-direct + nemotron-super-vl-nvidia):
-- в ``model_chain.json`` SubQ-маршрут идёт первым, за ним единственный
-  NVIDIA-маршрут Nemotron; сторонние upstream-провайдеры в цепочку не
-  заводятся (только внутри FreeLLMAPI);
+Контракт (в части цепочки репозитория актуализирован 2026-12-23: канон
+владельца: единственный маршрут nemotron-super-vl-nvidia, SubQ-ключ в
+харнес не возвращается):
+- в ``model_chain.json`` SubQ-маршрута нет; провайдер ``subq`` остаётся
+  поддержанным в ``run_chain`` (как прямой ``mistral``), но в боевую
+  цепочку не входит; сторонние upstream-провайдеры в цепочку не заводятся
+  (только внутри FreeLLMAPI);
 - provider ``subq`` не требует ``HERMES_BASE_URL``: endpoint свой
   (``HARNESS_SUBQ_BASE_URL`` или ``https://api.subq.ai/v1``) и не подменяется
   роутером;
@@ -66,22 +68,18 @@ class RepositoryChainTest(unittest.TestCase):
     def setUp(self) -> None:
         self.chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
 
-    def test_repository_chain_matches_owner_stack(self) -> None:
-        # Канон владельца (2026-12-22): прямой SubQ первым, единственный
-        # NVIDIA-маршрут Nemotron за ним. Выдуманных провайдеров не заводим.
-        first = self.chain[0]
-        self.assertEqual(first["name"], "subq-savant-1.4-direct")
-        self.assertEqual(first["provider"], "subq")
-        self.assertEqual(first["key_env"], "SUBQ_API_KEY")
-        self.assertEqual(self.chain[-1]["name"], "nemotron-super-vl-nvidia")
-        self.assertEqual([r["provider"] for r in self.chain].count("nvidia"), 1)
+    def test_repository_chain_has_no_subq_route(self) -> None:
+        # Канон владельца (2026-12-23): модели везде Nemotron, SubQ-ключ
+        # в харнес не возвращается. Провайдер subq остаётся поддержанным
+        # в run_chain, но в боевой цепочке его нет.
+        providers = [r["provider"] for r in self.chain]
+        self.assertNotIn("subq", providers)
+        self.assertEqual(len(self.chain), 1)
+        self.assertEqual(self.chain[0]["name"], "nemotron-super-vl-nvidia")
 
     def test_chain_order(self) -> None:
-        self.assertEqual(
-            [r["model"] for r in self.chain],
-            ["subq-savant-1.4", run_chain.NVIDIA_NEMOTRON],
-        )
-        self.assertEqual([r["provider"] for r in self.chain], ["subq", "nvidia"])
+        self.assertEqual([r["model"] for r in self.chain], [run_chain.NVIDIA_NEMOTRON])
+        self.assertEqual([r["provider"] for r in self.chain], ["nvidia"])
 
     def test_repository_chain_valid_with_and_without_router(self) -> None:
         for env in (
