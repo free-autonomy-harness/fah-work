@@ -41,7 +41,11 @@ on:
         required: false
       SUBQ_API_KEY:
         description: >
-          Модельный ключ SubQ -- первого маршрута цепочки (scripts/model_chain.json).
+          Ключ direct-провайдера subq. Цепочка (scripts/model_chain.json) содержит
+          только nemotron-super-vl-nvidia и требует NVIDIA_API_KEY; SubQ-маршрута
+          в боевой цепочке нет. SUBQ_API_KEY опционален: нужен только для прямых
+          subq-маршрутов (direct-провайдер в run_chain.py), не является
+          первым/обязательным маршрутом цепочки.
           Вызывающий передаёт его явным именем (agent.yml/review-fix.yml).
         required: false
 
@@ -332,9 +336,10 @@ jobs:
       # Issue-прогон идёт прежней цепочкой: run_agent.sh -> run_chain.py.
       # Ключ слота вызывающий резолвит сам (как plan в agent.yml) и передаёт
       # уже как NVIDIA_API_KEY; шаблон не подменяет отсутствующий ключ.
-      # SUBQ_API_KEY -- первый маршрут цепочки: без него маршрут падает и
-      # прогон уходит на медленный fallback, поэтому вызывающий обязан его
-      # передать, если ждёт штатную цепочку.
+      # Цепочка (scripts/model_chain.json) -- только nemotron-super-vl-nvidia
+      # и требует NVIDIA_API_KEY. SUBQ_API_KEY опционален: нужен только для
+      # прямых subq-маршрутов (direct-провайдер), не является
+      # первым/обязательным маршрутом цепочки.
       - name: Run agent chain (issue)
         id: chain_issue
         if: steps.validate.outputs.kind == 'issue'
