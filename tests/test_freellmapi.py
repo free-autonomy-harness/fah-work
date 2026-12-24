@@ -238,10 +238,46 @@ class SubagentEndpointTest(unittest.TestCase):
         self.assertEqual(keys, ["NVIDIA_API_KEY"])
 
     def test_resolve_endpoint_uses_base_url_with_key_priority(self) -> None:
-        with mock.patch.dict(os.environ, {"HERMES_BASE_URL": "http://localhost:3001/v1/"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {"HERMES_BASE_URL": "http://localhost:3001/v1/", "HARNESS_SUBAGENT_KEY_ENV": ""},
+            clear=False,
+        ):
             url, keys = subagent_once.resolve_endpoint()
         self.assertEqual(url, "http://localhost:3001/v1/chat/completions")
         self.assertEqual(keys, ["FREELLMAPI_KEY", "NVIDIA_API_KEY"])
+
+    def test_resolve_endpoint_explicit_key_env_is_fail_closed(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {"HERMES_BASE_URL": "http://localhost:3001/v1/", "HARNESS_SUBAGENT_KEY_ENV": "SUBQ_API_KEY"},
+            clear=False,
+        ):
+            url, keys = subagent_once.resolve_endpoint()
+        self.assertEqual(url, "http://localhost:3001/v1/chat/completions")
+        self.assertEqual(keys, ["SUBQ_API_KEY"])
+
+    def test_explicit_key_env_missing_does_not_fallback(self) -> None:
+        stdin = io.StringIO(json.dumps({"model": "auto", "messages": []}))
+        stdout = io.StringIO()
+        env = {
+            "HERMES_BASE_URL": "http://localhost:3001/v1",
+            "HARNESS_SUBAGENT_KEY_ENV": "SUBQ_API_KEY",
+            "SUBQ_API_KEY": "",
+            "FREELLMAPI_KEY": "free-key-should-not-be-used",
+            "NVIDIA_API_KEY": "nvidia-key-should-not-be-used",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch("sys.stdin", stdin), \
+                mock.patch("sys.stdout", stdout), \
+                mock.patch.object(subagent_once.urllib.request, "urlopen") as mock_urlopen:
+            code = subagent_once.main()
+        self.assertEqual(code, 1)
+        mock_urlopen.assert_not_called()
+        data = json.loads(stdout.getvalue())
+        self.assertFalse(data["ok"])
+        self.assertIn("missing API key", data["error"])
+        self.assertIn("SUBQ_API_KEY", data["error"])
 
     def test_resolve_endpoint_rejects_garbage(self) -> None:
         for bad in ("localhost:3001", "ftp://x/v1", "http://"):
