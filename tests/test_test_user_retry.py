@@ -115,6 +115,15 @@ class _ReviewChainTestBase(unittest.TestCase):
         self._patch("BACKOFF_CAP_SECONDS", 10.0)
         self._patch("REVIEW_CHAIN_BUDGET_SECONDS", 720)
         self._patch("REVIEW_BREAKER_THRESHOLD", self.BREAKER_THRESHOLD)
+        self._patch("BREAKER_COOLDOWN_SECONDS", 30.0)
+        self._patch("BREAKER_COOLDOWN_CAP_SECONDS", 300.0)
+        # Jitter детерминирован: cooldown ровно экспонента без случайной добавки.
+        self._patch_random(0.0)
+
+    def _patch_random(self, value: float) -> None:
+        patcher = mock.patch.object(tu.random, "random", return_value=value)
+        patcher.start()
+        self._patchers.append(patcher)
 
     def _patch(self, name: str, value) -> None:
         patcher = mock.patch.object(tu, name, value)
@@ -399,10 +408,12 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
     def test_two_consecutive_503_open_only_that_model_and_next_succeeds(self) -> None:
         # Per-model: 2 подряд 503 у a открывают ТОЛЬКО a (её оставшиеся
         # попытки не жжём), цепь идёт к b, успех b даёт вердикт без abort.
-        transport, (content, used, errors) = self.run_chain(
-            [_http_error(503, '{"detail": "service down"}'), _http_error(503), "ok"],
-            models=("a", "b", "c"),
-        )
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            transport, (content, used, errors) = self.run_chain(
+                [_http_error(503, '{"detail": "service down"}'), _http_error(503), "ok"],
+                models=("a", "b", "c"),
+            )
         self.assertEqual((content, used), ("ok", "b"))
         self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
         self.assertEqual(len(errors), 1)
@@ -410,6 +421,8 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertIn("HTTP 503", errors[0])
         # Один backoff между попытками a; после открытия breaker'а a sleep нет.
         self.assertEqual(self.clock.sleeps, [2.0])
+        # Пока есть непробованная модель b, half-open не включается.
+        self.assertNotIn("half-open", stderr.getvalue())
 
     # 2
     def test_single_503_keeps_normal_retry_path(self) -> None:
@@ -419,26 +432,31 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertEqual(self.clock.sleeps, [2.0])
 
     # 3
-    def test_all_models_open_aborts_after_list(self) -> None:
-        # Каждая модель получает 2 подряд timeout и открывается; когда
-        # открывать больше некого, цепь обрывается глобальным abort'ом.
+    def test_all_models_open_does_half_open_retries_until_budget(self) -> None:
+        # Все модели открылись: вместо мгновенного abort'а цепь ждёт cooldown
+        # и пробует снова (half-open) с растущим экспоненциальным backoff,
+        # пока не кончится бюджет; abort несёт накопленную статистику.
         transport, exc = self.run_chain_failing(
-            [TimeoutError()] * 8,
+            [TimeoutError()] * 60,
             models=("a", "b", "c", "d"),
-            cost=lambda timeout: 10,
+            cost=lambda timeout: min(timeout, 10),
+            budget=300,
         )
         message = str(exc)
-        self.assertEqual(
-            [call["model"] for call in transport.calls],
-            ["a", "a", "b", "b", "c", "c", "d", "d"],
-        )
+        calls = [call["model"] for call in transport.calls]
+        # Основной проход идёт по ВСЕЙ цепи до half-open: каждая модель
+        # получает свои попытки прежде, чем начнутся cooldown-retry.
+        self.assertEqual(calls[:8], ["a", "a", "b", "b", "c", "c", "d", "d"])
         self.assertIn("timeout", message)
         self.assertIn("circuit breaker", message)
         self.assertIn("consecutive failures:", message)
+        self.assertIn("half-open retries:", message)
+        self.assertIn("budget", message)
         for model in ("a", "b", "c", "d"):
             self.assertIn(f"{model}:", message)
-        self.assertNotIn("not tried (circuit breaker open)", message)
-        self.assertLess(self.clock.now, tu.REVIEW_CHAIN_BUDGET_SECONDS)
+            # модель после открытия breaker'а перепробована half-open
+            self.assertGreaterEqual(calls.count(model), 3)
+        self.assertLessEqual(self.clock.now, 300)
 
     # 4
     def test_429_is_not_a_breaker_signal(self) -> None:
@@ -575,20 +593,25 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertEqual([call["model"] for call in transport.calls], ["a", "b", "c"])
 
     # 14
-    def test_url_error_with_timeout_reason_trips_breaker_on_single_model_chain(self) -> None:
+    def test_url_error_with_timeout_reason_trips_breaker_then_half_open_succeeds(self) -> None:
         # Connect-timeout приходит как URLError(reason=timeout), а не
         # TimeoutError: breaker обязан засчитать его как недоступность.
-        # Одноэлементная цепь остаётся fail-closed: 2 сбоя → abort.
+        # После cooldown breaker полуоткрывается, и модель снова пробуется.
         for reason in (TimeoutError("timed out"), "timed out"):
             with self.subTest(reason=reason):
-                transport, exc = self.run_chain_failing(
+                # Часы общие на метод: каждый subTest стартует с чистого времени.
+                self.clock.now = 0.0
+                self.clock.sleeps.clear()
+                transport, (content, used, errors) = self.run_chain(
                     [urllib.error.URLError(reason)] * 2 + ["ok"],
                     models=("a",),
                 )
+                self.assertEqual((content, used), ("ok", "a"))
                 self.assertEqual(
-                    [call["model"] for call in transport.calls], ["a", "a"],
+                    [call["model"] for call in transport.calls], ["a", "a", "a"],
                 )
-                self.assertIn("circuit breaker", str(exc))
+                # обычный retry-backoff (2s) + ожидание cooldown (30s)
+                self.assertEqual(self.clock.sleeps, [2.0, 30.0])
 
     # 15
     def test_breaker_failures_reset_with_streak(self) -> None:
@@ -629,16 +652,17 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
                 )
 
     # 16
-    def test_single_model_chain_two_503_abort_as_before(self) -> None:
-        # Одноэлементная цепь (живой DEFAULT_MODEL_CHAIN после #104) остаётся
-        # fail-closed: 2 сбоя единственной модели → abort, как до per-model.
-        transport, exc = self.run_chain_failing(
+    def test_single_model_chain_two_503_then_half_open_succeeds(self) -> None:
+        # Одноэлементная цепь (живой DEFAULT_MODEL_CHAIN): 2 сбоя открывают
+        # breaker, но после cooldown модель пробуется снова и даёт вердикт.
+        transport, (content, used, errors) = self.run_chain(
             [_http_error(503), _http_error(503), "ok"], models=("only",),
         )
+        self.assertEqual((content, used), ("ok", "only"))
         self.assertEqual(
-            [call["model"] for call in transport.calls], ["only", "only"],
+            [call["model"] for call in transport.calls], ["only", "only", "only"],
         )
-        self.assertIn("circuit breaker", str(exc))
+        self.assertEqual(self.clock.sleeps, [2.0, 30.0])
 
     # 17
     def test_non_provider_outcome_resets_streak_for_that_model(self) -> None:
@@ -652,7 +676,10 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
             "unparseable verdict": ("garbage", lambda text: text == "ok"),
         }
         for name, (outcome, is_valid) in cases.items():
-            with self.subTest(case=name):
+            with self.subTest(case=name), mock.patch.object(
+                # Half-open выключен по времени: проверяем именно abort-статистику.
+                tu, "_breaker_cooldown", lambda round_no: 10_000.0,
+            ):
                 transport, exc = self.run_chain_failing(
                     [_http_error(503), outcome, _http_error(503), _http_error(503)],
                     models=("a", "a"),
@@ -690,6 +717,108 @@ class ReviewCircuitBreakerTest(_ReviewChainTestBase):
         self.assertLessEqual(sum(self.clock.sleeps), 200)
         self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
         self.assertIn("budget", str(ctx.exception))
+
+    # 19
+    def test_503_twice_then_half_open_success_after_cooldown(self) -> None:
+        # Явный контракт фикса: 503×2 открывают breaker, но не обрывают
+        # review: после cooldown модель пробуется снова и отдаёт вердикт.
+        transport, (content, used, errors) = self.run_chain(
+            [_http_error(503), _http_error(503), "ok"], models=("m",),
+        )
+        self.assertEqual((content, used), ("ok", "m"))
+        self.assertEqual(
+            [call["model"] for call in transport.calls], ["m", "m", "m"],
+        )
+        # обычный retry-backoff (2s) + ожидание cooldown (30s)
+        self.assertEqual(self.clock.sleeps, [2.0, 30.0])
+        self.assertEqual(errors, ["m: HTTP 503 ×2"])
+
+    # 20
+    def test_half_open_budget_exhausted_aborts_with_stats(self) -> None:
+        # Бюджет кончился до истечения cooldown'а: явный abort с накопленной
+        # статистикой, без ожидания сверх бюджета.
+        transport, exc = self.run_chain_failing(
+            [TimeoutError()] * 20,
+            models=("m",),
+            cost=lambda timeout: timeout,
+            budget=200,
+        )
+        message = str(exc)
+        self.assertEqual(len(transport.calls), 2)
+        self.assertIn("circuit breaker", message)
+        self.assertIn("consecutive failures: m: timeout (90s) ×2", message)
+        self.assertIn("budget", message)
+        self.assertIn("(attempts=2", message)
+        self.assertLessEqual(self.clock.now, 200)
+
+    # 21
+    def test_half_open_401_is_not_retried(self) -> None:
+        # 401 в half-open: breaker закрыт, повторов нет (ключ отвергнут).
+        transport, exc = self.run_chain_failing(
+            [
+                _http_error(503), _http_error(503),
+                _http_error(401, '{"detail": "invalid key"}'),
+            ],
+            models=("m",),
+        )
+        message = str(exc)
+        self.assertEqual(
+            [call["model"] for call in transport.calls], ["m", "m", "m"],
+        )
+        self.assertEqual(self.clock.sleeps, [2.0, 30.0])
+        self.assertIn("circuit breaker", message)
+        self.assertIn("NVIDIA_API_KEY", message)
+
+    # 22
+    def test_half_open_cooldown_grows_exponentially_and_caps(self) -> None:
+        _, exc = self.run_chain_failing(
+            [_http_error(503)] * 9, models=("m",), budget=2000,
+        )
+        # retry-backoff, затем cooldown'ы 30, 60, 120, 240, 300 (потолок)...
+        self.assertEqual(self.clock.sleeps[:5], [2.0, 30.0, 60.0, 120.0, 240.0])
+        self.assertLessEqual(max(self.clock.sleeps), 300.0)
+        self.assertIn("circuit breaker", str(exc))
+
+    # 23
+    def test_half_open_retries_only_the_ready_model(self) -> None:
+        # a и b открыты; a открылся раньше, его cooldown истёк первым.
+        # Half-open успех a возвращает вердикт и не трогает breaker b.
+        transport, (content, used, errors) = self.run_chain(
+            [
+                _http_error(503), _http_error(503),
+                _http_error(503), _http_error(503),
+                "ok",
+            ],
+            models=("a", "b"),
+        )
+        self.assertEqual((content, used), ("ok", "a"))
+        self.assertEqual(
+            [call["model"] for call in transport.calls],
+            ["a", "a", "b", "b", "a"],
+        )
+        self.assertEqual(self.clock.sleeps, [2.0, 2.0, 28.0])
+
+    # 24
+    def test_half_open_attempt_is_logged_without_secrets(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr), mock.patch.dict(
+            os.environ, {"NVIDIA_API_KEY": "nvapi-supersecret-123"},
+        ):
+            _, (content, used, errors) = self.run_chain(
+                [
+                    _http_error(503), _http_error(503),
+                    _http_error(503, '{"detail": "down nvapi-supersecret-123"}'),
+                    "ok",
+                ],
+                models=("m",),
+            )
+        self.assertEqual((content, used), ("ok", "m"))
+        log = stderr.getvalue()
+        self.assertIn("half-open", log)
+        self.assertIn("model=m", log)
+        self.assertIn("HTTP 503", log)
+        self.assertNotIn("supersecret", log)
+        self.assertNotIn("supersecret", str(errors))
 
 
 class ReviewErrorDetailRedactionTest(_ReviewChainTestBase):
