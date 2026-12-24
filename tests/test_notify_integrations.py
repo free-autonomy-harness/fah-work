@@ -186,7 +186,7 @@ class NotifyWorkflowTest(unittest.TestCase):
         env = self.resolve["env"]
         self.assertEqual(
             env["INTEGRATIONS_REPO"],
-            "${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}",
+            "${{ vars.INTEGRATIONS_REPO || format('{0}/fah-connection', github.repository_owner) }}",
         )
         self.assertIn('name="${INTEGRATIONS_REPO#*/}"', self.resolve["run"])
         self.assertIn("skip=true", self.resolve["run"])

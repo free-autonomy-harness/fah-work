@@ -271,7 +271,7 @@ jobs:
           TARGET_REPO: ${{ inputs.target_repo }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
+          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
         run: |
           # Issue-путь передаёт issue_repo явно (plan отклоняет пустой);
           # fallback на target -- защита от пустого входа, не режим.
@@ -339,7 +339,7 @@ jobs:
         if: vars.HARNESS2_ENABLED != '' && vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: free-autonomy-harness/fah-shell
+          repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
           # Закреплённый SHA fah-shell main: candidate_report.py + его
           # зависимость scripts/ab_support.py. Обновлять вместе с fah-shell.
           ref: 46101fd3e98fa296dd964e2201c874a1229c5d3d
