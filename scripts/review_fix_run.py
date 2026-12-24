@@ -25,6 +25,15 @@ workflow передал head живого PR). Патч считается от�
 
 ``--expected-base-sha`` сверяется с ``base_sha`` из task: при отсутствии
 ``base_sha`` в task -- fail-closed, значение не записывается в результат.
+
+Провайдерный сбой не сжигает head навсегда: этап (plan/implement) проходится
+повторно, но не больше ``MAX_PHASE_PASSES`` раз и только если ВСЕ попытки
+прохода упали retryable-ошибкой провайдера (5xx/timeout/сеть). Контентные
+провалы (пустой answer/patch), 401/403, 429 и прочие 4xx не повторяются.
+Между проходами -- экспоненциальный backoff с потолком (без tight-loop).
+Если passes исчерпаны на провайдерных сбоях, ``review-fix-result.json``
+получает ``error_class: "infra"`` (infra/unconfirmed): причина не считается
+проблемой PR, а патч не выпускается.
 """
 from __future__ import annotations
 
@@ -34,6 +43,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -62,6 +72,14 @@ MAX_TOTAL_TEXT_CHARS = 32000
 # План передаётся во вторую фазу промптом: ограничиваем, чтобы implement
 # не упирался в контекст из-за разросшегося ответа plan-фазы.
 MAX_PLAN_CHARS = 12000
+
+# Retry-пасс этапа: полный обход цепочки повторяется только когда ВСЕ попытки
+# прохода упали retryable-провайдерной ошибкой (5xx/timeout/сеть). Контентные
+# провалы (пустой answer/patch), 401/403 и прочие 4xx не повторяются. Между
+# проходами -- экспоненциальный backoff с потолком, без tight-loop.
+MAX_PHASE_PASSES = 2
+RETRY_BACKOFF_BASE_SECONDS = 30.0
+RETRY_BACKOFF_MAX_SECONDS = 300.0
 
 # Без "$": он матчит позицию перед завершающим \n, поэтому "a"*40 + "\n"
 # прошёл бы fullmatch. Все шаблоны используются только с fullmatch.
@@ -599,6 +617,152 @@ def _attempt_summary(attempt: dict[str, Any]) -> dict[str, Any]:
         "exit": attempt.get("exit"),
         "duration_s": attempt.get("duration_s"),
         "error": error or None,
+        "class": classify_attempt(attempt),
+        "retryable": is_retryable_attempt(attempt),
+    }
+
+
+# Классификация попытки для retry-пасса. Маркеры ищутся в тексте ошибки,
+# который уже прошёл redact, поэтому секреты сюда не попадают.
+# Статус провайдера: "HTTP 503", "503 Service Unavailable", "status=503",
+# "code: 429". "=" без status-префикса не принимается, а число не считается
+# статусом, если это миллисекунды (duration_ms=401).
+_HTTP_STATUS_RE = re.compile(
+    r"(?:^|(?:(?:http(?:[_ ]status)?|status|code)\s*[=:]\s*|[^\w._=]))"
+    r"([45]\d{2})\b(?!\s*(?:ms|milliseconds))",
+    re.IGNORECASE | re.MULTILINE,
+)
+_HTTP_RATE_LIMIT_RE = re.compile(r"\b429\b|too many requests|rate limit", re.IGNORECASE)
+_TIMEOUT_TEXT_RE = re.compile(
+    r"timeout|timed out|deadline|no progress|idle limit", re.IGNORECASE
+)
+_NETWORK_TEXT_RE = re.compile(
+    r"connection (?:reset|refused|aborted|closed)|connect error|network error|"
+    r"socket|dns|unreachable|broken pipe|temporary failure|"
+    r"service unavailable|bad gateway|gateway timeout|overloaded",
+    re.IGNORECASE,
+)
+
+
+def classify_attempt(attempt: dict[str, Any]) -> str:
+    """Класс попытки: ``success`` | ``infra`` | ``content``.
+
+    ``infra`` -- сбой провайдера/транспорта/окружения (5xx, 4xx, timeout,
+    сеть, docker, зависание): причина НЕ приписывается PR.
+    ``content`` -- модель отработала (exit=0), но приёмка отвергла результат
+    (пустой answer/patch): это результат работы, а не инфраструктура.
+    """
+    exit_code = attempt.get("exit")
+    error = str(attempt.get("error") or "")
+    if exit_code == 0 and not error:
+        return "success"
+    if exit_code == 0:
+        # exit=0 без пригодного результата -- контентный провал check'а.
+        return "content"
+    # Любой HTTP-ответ провайдера (включая 4xx) и любой ненулевой выход
+    # агента/контейнера -- инфраструктура, а не содержимое PR.
+    return "infra"
+
+
+def _http_statuses(text: str) -> list[int]:
+    """HTTP-статусы из текста ошибки (4xx/5xx), без ложных чисел из duration_ms."""
+    return [int(match.group(1)) for match in _HTTP_STATUS_RE.finditer(text)]
+
+
+def is_retryable_attempt(attempt: dict[str, Any]) -> bool:
+    """Retryable-класс: только провайдерные 5xx/timeout/сеть.
+
+    401/403/429 и прочие 4xx, контентные провалы и неотличимые сбои
+    (неизвестный exit!=0 без маркеров) не повторяются: retry-пасс не должен
+    превращаться в tight-loop или пережигать head на нетранзиентной причине.
+    """
+    if classify_attempt(attempt) != "infra":
+        return False
+    error = str(attempt.get("error") or "")
+    statuses = _http_statuses(error)
+    has_5xx = any(500 <= status <= 599 for status in statuses)
+    has_4xx = any(400 <= status <= 499 for status in statuses)
+    if has_4xx and not has_5xx:
+        return False
+    if _HTTP_RATE_LIMIT_RE.search(error) and not has_5xx:
+        return False
+    if attempt.get("idle_killed"):
+        return True
+    return bool(
+        has_5xx
+        or _TIMEOUT_TEXT_RE.search(error)
+        or _NETWORK_TEXT_RE.search(error)
+    )
+
+
+def _retry_delay(pass_index: int, base: float, cap: float) -> float:
+    """Экспоненциальный backoff перед следующим проходом, с потолком."""
+    # exponent ограничен: 2**большое не должно переполнять float.
+    delay = float(base) * (2 ** min(max(0, pass_index), 16))
+    return max(0.0, min(delay, float(cap)))
+
+
+def _log_attempt(name: str, attempt: dict[str, Any]) -> None:
+    """Честная строка попытки: класс считается по её финальному итогу.
+
+    Вызывается ПОСЛЕ check: иначе exit=0 с пустым patch логировался бы как
+    success, а следом шло бы «produced nothing usable».
+    """
+    duration = attempt.get("duration_s")
+    error_text = run_chain.redact(str(attempt.get("error") or ""))[:200]
+    run_chain.log(
+        f"{name}: {attempt.get('route')} ({attempt.get('model')}) "
+        f"class={classify_attempt(attempt)} "
+        f"retryable={is_retryable_attempt(attempt)} "
+        f"duration={duration if duration is not None else 'n/a'}s"
+        + (f" error={error_text}" if error_text else "")
+    )
+
+
+def _pass_record(
+    pass_index: int, pass_attempts: list[dict[str, Any]], *, status: str
+) -> dict[str, Any]:
+    """Запись прохода: маршруты, класс, длительность, retryable-флаг."""
+    classes = [classify_attempt(attempt) for attempt in pass_attempts]
+    if status == "success":
+        error_class = None
+    elif classes and all(klass == "infra" for klass in classes):
+        # Смешанный проход с контентным провалом не маскируется под infra.
+        error_class = "infra"
+    else:
+        error_class = "content"
+    return {
+        "pass": pass_index + 1,
+        "status": status,
+        "routes": [str(attempt.get("route")) for attempt in pass_attempts],
+        "attempts": len(pass_attempts),
+        "duration_s": round(
+            sum(float(a.get("duration_s") or 0.0) for a in pass_attempts), 2
+        ),
+        "retryable": bool(pass_attempts)
+        and all(is_retryable_attempt(a) for a in pass_attempts),
+        "error_class": error_class,
+    }
+
+
+def _phase_stats(
+    passes: list[dict[str, Any]], attempts: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Накопленная статистика этапа для явного abort'а и result JSON."""
+    classes = [classify_attempt(attempt) for attempt in attempts]
+    return {
+        "passes": len(passes),
+        "attempts": len(attempts),
+        "succeeded": classes.count("success"),
+        "infra": classes.count("infra"),
+        "content": classes.count("content"),
+        "retryable": sum(1 for a in attempts if is_retryable_attempt(a)),
+        "duration_s": round(
+            sum(float(a.get("duration_s") or 0.0) for a in attempts), 2
+        ),
+        "backoff_s": round(
+            sum(float(p.get("backoff_s") or 0.0) for p in passes), 2
+        ),
     }
 
 
@@ -614,87 +778,160 @@ def run_phase(
     image: str,
     seed: int | None,
     check: Callable[[dict[str, Any]], Any] | None = None,
+    max_passes: int = MAX_PHASE_PASSES,
+    backoff_base: float = RETRY_BACKOFF_BASE_SECONDS,
+    backoff_max: float = RETRY_BACKOFF_MAX_SECONDS,
 ) -> dict[str, Any]:
-    """Один этап (plan/implement) с fallback по маршрутам через run_chain.
+    """Один этап (plan/implement) с fallback по маршрутам и bounded retry.
 
-    Первый маршрут этапа стартует с чистого checkout'а (reset=True), следующие
-    продолжают накопленные правки и получают handoff. Это та же семантика,
-    что у run_chain._main, но без issue: модель вызывается через run_route.
+    Проход (pass) -- полный обход ``routes``. Первый маршрут прохода стартует
+    с чистого checkout'а (reset=True), следующие продолжают накопленные правки
+    прохода и получают handoff. Это та же семантика, что у run_chain._main, но
+    без issue: модель вызывается через run_route.
+
+    Если ВСЕ попытки прохода упали retryable-провайдерной ошибкой
+    (5xx/timeout/сеть), после экспоненциального backoff делается ещё один
+    проход -- не больше ``max_passes``. Контентные провалы (пустой answer или
+    patch), 401/403, 429 и прочие 4xx не повторяются.
 
     ``check`` -- приёмка результата маршрута (как verify/make_patch у _main):
     exit=0 сам по себе успехом не считается. Если check бросил
     ReviewFixRunError/ChainError (пустой answer, пустой patch), попытка
     помечается ошибкой и цепочка идёт к следующему маршруту. Возвращённое
     check значение кладётся в ``artifact`` результата фазы.
+
+    Фаза возвращает ``error_class`` (None/infra/content), запись каждого
+    прохода в ``passes`` и накопленную статистику в ``stats``: при abort'е
+    из-за исчерпания passes причина видна без разбора логов.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    passes_limit = max(1, int(max_passes))
     attempts: list[dict[str, Any]] = []
-    for index, route in enumerate(routes):
-        route_id = f"{name}-{uuid.uuid4().hex[:8]}"
-        phase_prompt = prompt
-        if index > 0 and any(a.get("kind") == "route" for a in attempts):
-            try:
-                handoff = run_chain.build_handoff(base, workspace, out_dir, attempts)
-                phase_prompt = run_chain.prompt_with_handoff(prompt, handoff)
-            except run_chain.ChainError as exc:
-                run_chain.log(f"{name}: handoff failed ({exc}); continuing without it")
+    passes: list[dict[str, Any]] = []
+    for pass_index in range(passes_limit):
+        pass_attempts: list[dict[str, Any]] = []
         run_chain.log(
-            f"{name}: try {route['name']} ({route['provider']}/{route['model']})"
+            f"{name}: pass {pass_index + 1}/{passes_limit} ({len(routes)} route(s))"
         )
-        try:
-            attempt = run_chain.run_route(
-                route,
-                prompt=phase_prompt,
-                base=base,
-                workspace=workspace,
-                out_dir=out_dir,
-                timeout=timeout,
-                image=image,
-                reset=(index == 0),
-                route_id=route_id,
-                seed=seed,
-            )
-        except run_chain.ChainError as exc:
-            attempt = {
-                "route": route["name"],
-                "model": route["model"],
-                "exit": None,
-                "error": str(exc),
-            }
-        attempt.setdefault("route", route["name"])
-        attempt.setdefault("model", route["model"])
-        attempt["kind"] = "route"
-        attempts.append(attempt)
-        if attempt.get("exit") == 0:
-            artifact = None
-            if check is not None:
+        for index, route in enumerate(routes):
+            route_id = f"{name}-{uuid.uuid4().hex[:8]}"
+            phase_prompt = prompt
+            if index > 0 and any(
+                a.get("kind") == "route" for a in pass_attempts
+            ):
                 try:
-                    artifact = check(route)
-                except (ReviewFixRunError, run_chain.ChainError) as exc:
-                    # exit=0 без пригодного результата -- не успех: следующий
-                    # маршрут продолжит с накопленного workspace.
-                    attempt["error"] = str(exc)
+                    handoff = run_chain.build_handoff(
+                        base, workspace, out_dir, pass_attempts
+                    )
+                    phase_prompt = run_chain.prompt_with_handoff(prompt, handoff)
+                except run_chain.ChainError as exc:
                     run_chain.log(
-                        f"{name}: route {route['name']} produced nothing usable: "
-                        f"{run_chain.redact(str(exc))}"
+                        f"{name}: handoff failed ({exc}); continuing without it"
+                    )
+            # Артефакты именуются по маршруту: answer/usage прошлого прохода
+            # не должны выдать неудачную попытку за успешную или подменить её
+            # ошибку (от неё зависит retry-решение).
+            for stale in (
+                f"route-{route['name']}-answer.md",
+                f"usage-{route['name']}.json",
+            ):
+                (out_dir / stale).unlink(missing_ok=True)
+            run_chain.log(
+                f"{name}: try {route['name']} ({route['provider']}/{route['model']})"
+            )
+            try:
+                attempt = run_chain.run_route(
+                    route,
+                    prompt=phase_prompt,
+                    base=base,
+                    workspace=workspace,
+                    out_dir=out_dir,
+                    timeout=timeout,
+                    image=image,
+                    reset=(index == 0),
+                    route_id=route_id,
+                    seed=seed,
+                )
+            except run_chain.ChainError as exc:
+                attempt = {
+                    "route": route["name"],
+                    "model": route["model"],
+                    "exit": None,
+                    "error": str(exc),
+                }
+            attempt.setdefault("route", route["name"])
+            attempt.setdefault("model", route["model"])
+            attempt["kind"] = "route"
+            attempts.append(attempt)
+            pass_attempts.append(attempt)
+            if attempt.get("exit") == 0:
+                artifact = None
+                check_error: str | None = None
+                if check is not None:
+                    try:
+                        artifact = check(route)
+                    except (ReviewFixRunError, run_chain.ChainError) as exc:
+                        # exit=0 без пригодного результата -- не успех: следующий
+                        # маршрут продолжит с накопленного workspace.
+                        attempt["error"] = str(exc)
+                        check_error = run_chain.redact(str(exc))
+                # Лог только по финальному итогу: при ошибке check'а класс уже
+                # content, а не success.
+                _log_attempt(name, attempt)
+                if check_error is not None:
+                    run_chain.log(
+                        f"{name}: route {route['name']} produced nothing "
+                        f"usable: {check_error}"
                     )
                     continue
-            return {
-                "name": name,
-                "status": "success",
-                "route": route["name"],
-                "model": route["model"],
-                "attempts": [_attempt_summary(a) for a in attempts],
-                "artifact": artifact,
-                "error": None,
-            }
+                passes.append(
+                    _pass_record(pass_index, pass_attempts, status="success")
+                )
+                return {
+                    "name": name,
+                    "status": "success",
+                    "route": route["name"],
+                    "model": route["model"],
+                    "attempts": [_attempt_summary(a) for a in attempts],
+                    "artifact": artifact,
+                    "error": None,
+                    "error_class": None,
+                    "retryable": False,
+                    "passes": passes,
+                    "stats": _phase_stats(passes, attempts),
+                }
+            # Сюда доходит только неуспешный маршрут: лог честный, без
+            # преждевременного success.
+            _log_attempt(name, attempt)
+        record = _pass_record(pass_index, pass_attempts, status="failed")
+        passes.append(record)
+        if record["retryable"] and pass_index + 1 < passes_limit:
+            delay = _retry_delay(pass_index, backoff_base, backoff_max)
+            record["backoff_s"] = delay
+            run_chain.log(
+                f"{name}: all {len(routes)} route(s) failed with retryable "
+                f"provider errors; retrying the full chain in {delay:g}s "
+                f"(pass {pass_index + 2}/{passes_limit})"
+            )
+            time.sleep(delay)
+            continue
+        break
+    final = passes[-1]
     return {
         "name": name,
         "status": "failed",
         "route": None,
         "model": None,
         "attempts": [_attempt_summary(a) for a in attempts],
-        "error": "all routes failed",
+        # Явный abort с накопленной статистикой: причина и класс видны сразу.
+        "error": (
+            f"all routes failed: {final['error_class'] or 'unknown'}/unconfirmed "
+            f"after {len(passes)} pass(es), {len(attempts)} attempt(s)"
+        ),
+        "error_class": final["error_class"],
+        "retryable": final["retryable"],
+        "passes": passes,
+        "stats": _phase_stats(passes, attempts),
     }
 
 
@@ -704,6 +941,14 @@ def _phase_error(phase: dict[str, Any]) -> str:
         if attempt.get("error"):
             return str(attempt["error"])
     return str(phase.get("error") or "all routes failed")
+
+
+def _phase_class_label(phase: dict[str, Any]) -> str:
+    """Метка класса провала для текста ошибки: infra честно зовётся unconfirmed."""
+    klass = phase.get("error_class")
+    if klass == "infra":
+        return "infra/unconfirmed"
+    return str(klass or "unknown")
 
 
 def read_phase_answer(out_dir: Path, route_name: str) -> str:
@@ -741,6 +986,9 @@ def _initial_result() -> dict[str, Any]:
         "plan": None,
         "phases": [],
         "error": None,
+        # Класс финального провала: "infra" -- провайдер/транспорт (не вина PR);
+        # "content" -- пустой answer/patch; None -- успех или провал валидации.
+        "error_class": None,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
@@ -873,7 +1121,11 @@ def _main(argv: list[str] | None = None) -> int:
         plan_answer = plan.pop("artifact", None)
         result["phases"].append(plan)
         if plan["status"] != "success":
-            raise ReviewFixRunError(f"plan phase failed: {_phase_error(plan)}")
+            result["error_class"] = plan.get("error_class")
+            raise ReviewFixRunError(
+                f"plan phase failed ({_phase_class_label(plan)}): "
+                f"{_phase_error(plan)}"
+            )
 
         plan_text = str(plan_answer or "")
         (out / "plan.md").write_text(
@@ -909,8 +1161,10 @@ def _main(argv: list[str] | None = None) -> int:
         implement_artifact = implement.pop("artifact", None)
         result["phases"].append(implement)
         if implement["status"] != "success":
+            result["error_class"] = implement.get("error_class")
             raise ReviewFixRunError(
-                f"implement phase failed: {_phase_error(implement)}"
+                f"implement phase failed ({_phase_class_label(implement)}): "
+                f"{_phase_error(implement)}"
             )
         if not isinstance(implement_artifact, dict):
             raise ReviewFixRunError("implement phase returned no patch artifact")
