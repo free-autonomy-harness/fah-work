@@ -99,7 +99,68 @@ ROUTE_IDLE_SECONDS = route_idle_seconds()
 # Если цепочка упирается в этот бюджет, она останавливается МЯГКО (шаг
 # Upload harness output ещё успевает отдать артефакт). При жёстком убийстве
 # job'а по timeout-minutes артефакта не будет вообще — это худший исход.
+# 0 = бюджета нет (прежний контракт, без ограничения по времени).
 CHAIN_BUDGET_SECONDS = int(os.environ.get("HARNESS_CHAIN_BUDGET_SECONDS", "0"))
+# Строгий abort при исчерпании бюджета (pr-fix в task-runner.yml): цепочка
+# завершается ошибкой и НЕ публикует partial-работу как patch.diff. Иначе
+# мягкая остановка отдаёт exit=0 с частичным патчем, и PR-fix пушит
+# недоделанный head. Issue-режим оставляет прежнюю мягкую семантику.
+# Значения: 1/true/yes/on включают, пусто/0/false/no/off выключают; любое
+# другое значение -- явная ошибка на старте (опечатка не отключает abort
+# молча).
+CHAIN_BUDGET_ABORT_ENV = "HARNESS_CHAIN_BUDGET_ABORT"
+CHAIN_BUDGET_ABORT_ON = frozenset({"1", "true", "yes", "on"})
+CHAIN_BUDGET_ABORT_OFF = frozenset({"", "0", "false", "no", "off"})
+
+
+def budget_abort_enabled(raw: str | None = None) -> bool:
+    """Строгий abort по бюджету: HARNESS_CHAIN_BUDGET_ABORT (fail-fast на мусор)."""
+    value = os.environ.get(CHAIN_BUDGET_ABORT_ENV, "") if raw is None else raw
+    normalized = value.strip().lower()
+    if normalized in CHAIN_BUDGET_ABORT_ON:
+        return True
+    if normalized in CHAIN_BUDGET_ABORT_OFF:
+        return False
+    raise ValueError(
+        f"{CHAIN_BUDGET_ABORT_ENV}={value!r}: expected 1/true/yes/on or 0/false/no/off"
+    )
+
+
+CHAIN_BUDGET_ABORT = budget_abort_enabled()
+
+
+def budget_seconds_left(started: float, budget: int | None = None) -> int | None:
+    """Остаток бюджета цепочки в секундах; None -- бюджет отключён (0)."""
+    total = CHAIN_BUDGET_SECONDS if budget is None else budget
+    if not total:
+        return None
+    return int(total - (time.monotonic() - started))
+
+
+def enforce_budget_abort(
+    meta: dict[str, Any], patch_path: Path, *, skipped: list[str]
+) -> bool:
+    """Строгий abort по бюджету: удалить patch.diff и пометить meta.
+
+    ``skipped`` -- что план не успел выполнить из-за бюджета (маршруты
+    обычной цепочки или assembler Harness²). Пустой список или выключенный
+    HARNESS_CHAIN_BUDGET_ABORT -- no-op (False). Накопленная работа остаётся
+    только диагностическим patch-partial-*.patch: push-head шаг требует
+    успеха цепочки и не выполнится.
+    """
+    if not skipped or not CHAIN_BUDGET_ABORT:
+        return False
+    patch_path.unlink(missing_ok=True)
+    meta.update(
+        {
+            "status": "aborted",
+            "error": f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s)",
+            "budget_exhausted": True,
+        }
+    )
+    return True
+
+
 HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
@@ -3358,6 +3419,15 @@ def run_harness2(
         ),
         "report": report,
     }
+    # Строгий abort (pr-fix): бюджет исчерпан до конца плана -- не публикуем
+    # даже удачного кандидата как финал, а честно падаем с накопленной
+    # статистикой. Пропуск только assembler'а -- тоже исчерпание: план
+    # (2 кандидата + сборка) не выполнен целиком, push-head не должен получить
+    # patch.diff. Исчерпание на самом assembler'е ловится повторной проверкой:
+    # budget_skipped тогда пуст, но бюджет уже съеден.
+    budget_missed = budget_skipped or (["final"] if budget_exhausted() else [])
+    if enforce_budget_abort(meta, patch_path, skipped=budget_missed):
+        meta["harness2"]["budget_abort"] = True
     if meta["status"] == "success":
         winner_entry = next(
             (
@@ -3650,15 +3720,17 @@ def _main(argv: list[str] | None = None) -> int:
     # отличаем это от «модель не успела доделать» — такой результат отдаём
     # как частичный.
     gate_rejected = False
+    budget_exhausted = False
     chain_started = time.monotonic()
     for index, route in enumerate(available_routes):
         budget_left = 0
         if CHAIN_BUDGET_SECONDS:
-            budget_left = int(CHAIN_BUDGET_SECONDS - (time.monotonic() - chain_started))
+            budget_left = budget_seconds_left(chain_started) or 0
             if budget_left <= HANDOFF_RESERVE_SECONDS:
                 # Мягкая остановка: до лимита job'а ещё есть время, значит
                 # артефакт успеет загрузиться, а накопленная работа — попасть
                 # в partial-патч.
+                budget_exhausted = True
                 log(
                     f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s), "
                     f"stopping before route {route['name']}"
@@ -3859,6 +3931,19 @@ def _main(argv: list[str] | None = None) -> int:
         log(f"success via {route['name']}, files={len(files)}, subagents={meta['subagents']['calls']}")
         return 0
 
+    # Последний маршрут мог сам съесть остаток бюджета и упасть по дедлайну:
+    # следующей итерации, где ловится исчерпание, уже нет. Перепроверяем
+    # остаток перед публикацией, иначе strict abort пропускается и
+    # partial-patch уходит в push-head (живой blocker независимого ревью).
+    if CHAIN_BUDGET_SECONDS and not budget_exhausted:
+        left = budget_seconds_left(chain_started)
+        if left is not None and left <= HANDOFF_RESERVE_SECONDS:
+            budget_exhausted = True
+            log(
+                f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s), "
+                "stopping before publish"
+            )
+
     meta["status"] = "failed"
     meta["error"] = "all routes failed"
     meta["subagents"] = load_subagent_stats(out_dir)
@@ -3882,6 +3967,25 @@ def _main(argv: list[str] | None = None) -> int:
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         log("all routes failed and patch was rejected by gate — nothing to publish")
+        return 1
+
+    # Строгий abort (pr-fix): бюджет исчерпан -- это ошибка, а не повод
+    # публиковать недоделанный патч. patch.diff удаляется helper'ом, а
+    # накопленная работа остаётся только диагностическим
+    # patch-partial-final.patch: push-head шаг требует success.
+    if budget_exhausted and enforce_budget_abort(meta, patch_path, skipped=["final"]):
+        meta["subagents"] = load_subagent_stats(out_dir)
+        partial = save_partial_patch(base, workspace, out_dir, "final")
+        if partial:
+            meta["partial_patch"] = partial["path"]
+            meta["partial_files"] = partial["files"]
+        (out_dir / "meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        log(
+            f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s): aborting "
+            "without publishing a patch"
+        )
         return 1
 
     partial = save_partial_patch(base, workspace, out_dir, "final")
