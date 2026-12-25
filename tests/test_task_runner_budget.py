@@ -37,7 +37,8 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
         self.assertIn("HARNESS_CHAIN_BUDGET_SECONDS", env["DEFAULT_BUDGET"])
         pr_fix = int(re.search(r"\|\|\s*'(\d+)'", env["PR_FIX_BUDGET"]).group(1))
         default = int(re.search(r"\|\|\s*'(\d+)'", env["DEFAULT_BUDGET"]).group(1))
-        self.assertEqual(pr_fix, 3600)
+        # Harness² в шаблоне: 2 кандидата + assembler не влезают в прежний час.
+        self.assertEqual(pr_fix, 10800)
         self.assertEqual(default, 19800)
         self.assertLess(pr_fix, default)
 
@@ -54,6 +55,17 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
         # Мусор/ноль в vars не должен молча становиться бюджетом.
         self.assertIn("*[!0-9]*", script)
         self.assertIn('"$budget" -le 0', script)
+
+    def test_template_enables_harness2_by_default(self) -> None:
+        # Схема (2 кандидата + assembler) обязана работать в каждом вызове
+        # шаблона; выключение — только явный vars.HARNESS2_ENABLED=0.
+        for step_id in ("chain_issue", "chain_noissue"):
+            env = self.steps[step_id]["env"]
+            self.assertIn("|| '1'", env["HARNESS2_ENABLED"], step_id)
+            self.assertIn("fah-shell/scripts/candidate_report.py", env["HARNESS2_CANDIDATE_REPORT"])
+        names = [step.get("name") for step in self.doc["jobs"]["task"]["steps"]]
+        self.assertIn("Checkout fah-shell candidate report", names)
+        self.assertIn("Require candidate_report.py", names)
 
     def test_issue_less_chain_uses_resolved_budget_and_abort(self) -> None:
         env = self.steps["chain_noissue"]["env"]

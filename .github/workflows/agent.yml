@@ -326,7 +326,7 @@ jobs:
       # отчёт. Шаги нужны только при включённом Harness².
       - name: Fah-shell read token
         id: shell-token
-        if: vars.HARNESS2_ENABLED != '' && vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
+        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -336,7 +336,7 @@ jobs:
           permission-contents: read
 
       - name: Checkout fah-shell candidate report
-        if: vars.HARNESS2_ENABLED != '' && vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
+        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: free-autonomy-harness/fah-shell
@@ -348,7 +348,7 @@ jobs:
           persist-credentials: false
 
       - name: Require candidate_report.py
-        if: vars.HARNESS2_ENABLED != '' && vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
+        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
         run: |
           set -euo pipefail
           test -f fah-shell/scripts/candidate_report.py || {
@@ -367,7 +367,7 @@ jobs:
           # P1.3: ручной A/B-запуск выбирает режим; core/dispatch не передаёт
           # input, поэтому обычная очередь остаётся в безопасном shadow.
           HARNESS_MEMORY_MODE: ${{ inputs.memory_mode || 'shadow' }}
-          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '0' }}
+          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '1' }}
           HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           # P5.5: английский промпт / русский ответ. По умолчанию off — обычная
           # очередь и baseline-промпт не меняются (input'ов у dispatch максимум
@@ -782,12 +782,13 @@ jobs:
           MISTRAL_API_KEY_1: ${{ secrets.MISTRAL_API_KEY_1 }}
           HERMES_CHAIN_FILE: ${{ inputs.llm == 'freellmapi' && (vars.HARNESS_FREELLMAPI_CHAIN_FILE || 'scripts/model_chain.freellmapi.json') || '' }}
           LLM_MODE: ${{ inputs.llm || 'default' }}
-          # Harness² (T122): два кандидата + assembler. Выключено по
-          # умолчанию (0) — обычная цепочка не меняется. Пустые строки =
+          # Harness² (T122): два кандидата + assembler. Включено по
+          # умолчанию (1): схема работает в каждом вызове шаблона;
+          # выключение — vars.HARNESS2_ENABLED=0. Пустые строки =
           # дефолты run_chain (strategy direct/tests-first, assembler =
           # первый маршрут цепочки). candidate_report.py приходит из
           # checkout'а fah-shell выше; переменная может переопределить путь.
-          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '0' }}
+          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '1' }}
           HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
           HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}

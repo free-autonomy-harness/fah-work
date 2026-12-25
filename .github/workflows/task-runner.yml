@@ -356,6 +356,13 @@ jobs:
           HARNESS_COMPLEXITY_GRADING: ${{ vars.HARNESS_COMPLEXITY_GRADING || '0' }}
           DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
           EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
+          # Harness² в шаблоне: включено в каждом вызове (2 кандидата +
+          # assembler в run_chain); выключение — vars.HARNESS2_ENABLED=0.
+          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '1' }}
+          HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
+          HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
+          HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
+          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
         run: |
           set -euo pipefail
           mkdir -p workspace
@@ -398,9 +405,43 @@ jobs:
           fi
           echo "supported=true" >> "$GITHUB_OUTPUT"
 
-      # Бюджет цепочки по виду задачи. pr-fix (review-fix) получает короткий
-      # бюджет: зависший маршрут при недоступной модели не должен держать
-      # agent-run часами (run 51340417912 висел с 13:11Z при дефолте 19800s).
+      # Harness² в шаблоне (T129): candidate_report.py из fah-shell,
+      # закреплённый SHA. Включено в каждом вызове шаблона; выключение —
+      # vars.HARNESS2_ENABLED=0. Отсутствие файла — fail-closed до цепочки.
+      - name: Fah-shell read token
+        id: shell-token
+        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: fah-shell
+          permission-contents: read
+
+      - name: Checkout fah-shell candidate report
+        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
+          ref: 46101fd3e98fa296dd964e2201c874a1229c5d3d
+          token: ${{ steps.shell-token.outputs.token }}
+          path: fah-shell
+          persist-credentials: false
+
+      - name: Require candidate_report.py
+        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
+        run: |
+          set -euo pipefail
+          test -f fah-shell/scripts/candidate_report.py || {
+            echo "::error::fah-shell checkout has no scripts/candidate_report.py (fail-closed)"
+            exit 1
+          }
+
+      # Бюджет цепочки по виду задачи. pr-fix (review-fix) получает бюджет
+      # под Harness² в шаблоне (2 кандидата + assembler = до ~3 маршрутов):
+      # зависший маршрут при недоступной модели не должен держать agent-run
+      # часами (run 51340417912 висел с 13:11Z при дефолте 19800s).
       # Issue-режим сохраняет прежний дефолт; meta-review -- тоже. Значения
       # только через vars с дефолтами, без хардкода моделей/маршрутов.
       # strict=1 для pr-fix: исчерпание бюджета -- явный abort (exit!=0, без
@@ -410,7 +451,7 @@ jobs:
         if: steps.validate.outputs.kind != 'issue'
         env:
           KIND: ${{ steps.validate.outputs.kind }}
-          PR_FIX_BUDGET: ${{ vars.HARNESS_PR_FIX_CHAIN_BUDGET_SECONDS || '3600' }}
+          PR_FIX_BUDGET: ${{ vars.HARNESS_PR_FIX_CHAIN_BUDGET_SECONDS || '10800' }}
           DEFAULT_BUDGET: ${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}
         run: |
           set -euo pipefail
@@ -451,6 +492,13 @@ jobs:
           HARNESS_SUBAGENT_MAX_PARALLEL: ${{ vars.HARNESS_SUBAGENT_MAX_PARALLEL || '4' }}
           DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
           EN_PROMPT_RU_RESPONSE: ${{ vars.HARNESS_EN_PROMPT_RU_RESPONSE == 'on' && '1' || '0' }}
+          # Harness² в шаблоне: включено в каждом вызове (2 кандидата +
+          # assembler в run_chain); выключение — vars.HARNESS2_ENABLED=0.
+          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '1' }}
+          HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
+          HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
+          HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
+          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
         run: |
           set -euo pipefail
           mkdir -p workspace
