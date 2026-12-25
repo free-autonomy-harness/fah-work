@@ -301,6 +301,26 @@ jobs:
           fi
           echo "checked out $actual"
 
+      # Harness²-отчёт: candidate_report.py живёт в fah-shell; без чекаута
+      # скрипта run_chain упадёт в run_harness2_report. Выключение схемы —
+      # только явный vars.HARNESS2_ENABLED=0 (дефолт шаблона включён).
+      - name: Checkout fah-shell candidate report
+        if: ${{ (vars.HARNESS2_ENABLED || '1') != '0' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.repository_owner }}/fah-shell
+          path: fah-shell
+          persist-credentials: false
+
+      - name: Require candidate_report.py
+        if: ${{ (vars.HARNESS2_ENABLED || '1') != '0' }}
+        run: |
+          set -euo pipefail
+          if [ ! -f fah-shell/scripts/candidate_report.py ]; then
+            echo "::error::candidate_report.py missing (fah-shell checkout)" >&2
+            exit 1
+          fi
+
       # Контекст из task-spec (spec есть у pr-fix/meta-review всегда и может
       # быть у issue). Prompt строится только из провалидированных полей.
       - name: Build task context
@@ -362,7 +382,7 @@ jobs:
           HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
           HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
-          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || '' }}
+          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
         run: |
           set -euo pipefail
           mkdir -p workspace
@@ -465,7 +485,7 @@ jobs:
           HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
           HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
-          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || '' }}
+          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
         run: |
           set -euo pipefail
           mkdir -p workspace
