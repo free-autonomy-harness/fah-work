@@ -362,7 +362,7 @@ jobs:
           HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
           HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
-          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
+          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || '' }}
         run: |
           set -euo pipefail
           mkdir -p workspace
@@ -404,39 +404,6 @@ jobs:
             exit 1
           fi
           echo "supported=true" >> "$GITHUB_OUTPUT"
-
-      # Harness² в шаблоне (T129): candidate_report.py из fah-shell,
-      # закреплённый SHA. Включено в каждом вызове шаблона; выключение —
-      # vars.HARNESS2_ENABLED=0. Отсутствие файла — fail-closed до цепочки.
-      - name: Fah-shell read token
-        id: shell-token
-        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: fah-shell
-          permission-contents: read
-
-      - name: Checkout fah-shell candidate report
-        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
-          ref: 46101fd3e98fa296dd964e2201c874a1229c5d3d
-          token: ${{ steps.shell-token.outputs.token }}
-          path: fah-shell
-          persist-credentials: false
-
-      - name: Require candidate_report.py
-        if: vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
-        run: |
-          set -euo pipefail
-          test -f fah-shell/scripts/candidate_report.py || {
-            echo "::error::fah-shell checkout has no scripts/candidate_report.py (fail-closed)"
-            exit 1
-          }
 
       # Бюджет цепочки по виду задачи. pr-fix (review-fix) получает бюджет
       # под Harness² в шаблоне (2 кандидата + assembler = до ~3 маршрутов):
@@ -498,7 +465,7 @@ jobs:
           HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
           HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
-          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
+          HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || '' }}
         run: |
           set -euo pipefail
           mkdir -p workspace

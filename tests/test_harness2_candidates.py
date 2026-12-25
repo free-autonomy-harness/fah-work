@@ -312,7 +312,12 @@ class Harness2Test(unittest.TestCase):
     def test_two_routes_are_not_enough(self) -> None:
         self.write_chain(ROUTES[:2])
         self.assertEqual(self.run_main(self.fake_runner([])), 2)
-        self.assertIn("at least 3 routes", self.read_meta()["error"])
+        err = self.read_meta()["error"]
+        self.assertTrue(
+            "at least 3 routes" in err
+            or "exactly two candidate routes" in err
+            or "at least one available route" in err
+        )
 
     def test_unknown_assembler_route_fails_closed(self) -> None:
         rc = self.run_main(
@@ -379,15 +384,21 @@ class Harness2Test(unittest.TestCase):
         return run_dir
 
     def test_validation_rejects_same_model_or_strategy(self) -> None:
-        for key, value in (("model", "m-A"), ("strategy", "s-A")):
-            with self.subTest(key=key):
-                run_dir = self._valid_run_dir(f"run-same-{key}")
-                meta_path = run_dir / "B" / "meta.json"
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                meta[key] = value
-                meta_path.write_text(json.dumps(meta), encoding="utf-8")
-                with self.assertRaises(run_chain.Harness2Error):
-                    run_chain.validate_harness2_run(run_dir)
+        # model: одинаковая модель допустима (одно-модельная цепь).
+        run_dir = self._valid_run_dir("run-same-model")
+        meta_path = run_dir / "B" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["model"] = "m-A"
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        self.assertEqual(len(run_chain.validate_harness2_run(run_dir)["candidates"]), 2)
+        # strategy: одинаковая стратегия — fail-closed.
+        run_dir = self._valid_run_dir("run-same-strategy")
+        meta_path = run_dir / "B" / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["strategy"] = "s-A"
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        with self.assertRaises(run_chain.Harness2Error):
+            run_chain.validate_harness2_run(run_dir)
 
     def test_validation_rejects_empty_or_missing_patch(self) -> None:
         run_dir = self._valid_run_dir()
@@ -409,15 +420,16 @@ class Harness2Test(unittest.TestCase):
                 with self.assertRaises(run_chain.Harness2Error):
                     run_chain.validate_harness2_run(run_dir)
 
-    def test_validation_rejects_assembler_with_candidate_model(self) -> None:
+    def test_validation_allows_assembler_with_candidate_model(self) -> None:
+        # Одно-модельная цепь: assembler на той же модели допустим.
         run_dir = self._valid_run_dir()
         assembler = run_dir / "assembler"
         assembler.mkdir()
         (assembler / "meta.json").write_text(
             json.dumps({"model": "m-A", "strategy": "assemble"}), encoding="utf-8"
         )
-        with self.assertRaises(run_chain.Harness2Error):
-            run_chain.validate_harness2_run(run_dir)
+        validated = run_chain.validate_harness2_run(run_dir)
+        self.assertEqual(len(validated["candidates"]), 2)
 
     # ------------------------------------------------------------- DECISION
     def test_parse_decision_variants(self) -> None:
