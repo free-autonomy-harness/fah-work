@@ -30,6 +30,8 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from repo_scope import canonical_repo  # noqa: E402
+
 try:
     from cost_report import render_markdown, summarize  # noqa: E402
 except Exception as exc:  # noqa: BLE001
@@ -480,7 +482,7 @@ def kick_core_dispatch() -> None:
         print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {exc}", file=sys.stderr)
 
 
-INTEGRATIONS_DEFAULT_REPO = "free-autonomy-harness/fah-connection"
+INTEGRATIONS_DEFAULT_REPO = canonical_repo("connection")
 # Мarker события в fah-connection (P4.2): коннектор слушает только его.
 INTEGRATIONS_EVENT_TYPE = "harness-event"
 

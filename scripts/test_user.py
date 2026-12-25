@@ -36,6 +36,7 @@ from typing import Any
 from issue_summary import strip_run_summary
 import test_user_memory as tum
 from redact import redact
+from repo_scope import canonical_repo
 from test_user_requests import (
     UNRESOLVED_CLOSED_REASON,
     Disposition,
@@ -3244,7 +3245,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--merge-spec", action="store_true",
                         help="автоматически слить SPEC PR через доверенный "
                              "workflow manage / spec-merge (Admin App)")
-    parser.add_argument("--manage-repo", default="free-autonomy-harness/fah-manage-settings",
+    parser.add_argument("--manage-repo", default=canonical_repo("manage"),
                         help="репо с доверенными workflow'ами (merge SPEC PR)")
     parser.add_argument("--diary-repo", default="",
                         help="репо-дневник (по умолчанию --issue-repo)")

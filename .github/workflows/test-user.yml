@@ -11,10 +11,10 @@ on:
         required: true
         type: string
       issue_repo:
-        description: "owner/fah-core (где живёт ишью проекта)"
-        required: true
+        description: "owner/fah-core (где живёт ишью проекта; пусто = core владельца репо)"
+        required: false
         type: string
-        default: free-autonomy-harness/fah-core
+        default: ""
       issue:
         description: "Номер изначального ишью проекта"
         required: true
@@ -66,7 +66,7 @@ concurrency:
   # sharing one repo-wide slot where a third dispatch silently cancels the
   # pending run.  cancel-in-progress stays false: cancelling a run between
   # POST create_issue and the ledger write would leave a duplicate window.
-  group: work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}
+  group: work-test-user-${{ inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}-${{ inputs.issue }}
   cancel-in-progress: false
 
 jobs:
@@ -104,10 +104,10 @@ jobs:
       - name: Resolve repo names
         id: names
         env:
-          ISSUE_REPO: ${{ github.event.inputs.issue_repo }}
+          ISSUE_REPO: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
           SPEC_REPO: ${{ github.event.inputs.spec_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
+          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
         run: |
           # Единый helper (repo_scope.py): owner/name формат, owner, immune-list.
           # spec_repo опционален: пустой вход допустим (--allow-empty).
@@ -192,7 +192,7 @@ jobs:
           MANAGE_TOKEN: ${{ steps.manage-token.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
           LIVE_URL: ${{ github.event.inputs.live_url }}
-          ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo }}
+          ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
           ISSUE_NUMBER: ${{ github.event.inputs.issue }}
           SPEC_REPO: ${{ github.event.inputs.spec_repo }}
           SPEC_BRANCH: ${{ github.event.inputs.spec_branch || 'main' }}

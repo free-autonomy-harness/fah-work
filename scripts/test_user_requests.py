@@ -16,11 +16,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import unicodedata
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+# A-39: канонические имена — из REPO_ANCHOR-пина repo_scope (единственное
+# место значений); импорт якоря не читает конфиг (см. repo_scope).
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from repo_scope import REPO_ANCHOR  # noqa: E402
 
 # Верхний предел анализируемого текста: защита от гигантских issue body.
 MAX_TEXT_CHARS = 20_000
@@ -458,11 +467,13 @@ def issue_parent(body: str) -> tuple[str, int] | None:
 # case-insensitive.  Unknown names resolve to themselves (identity): the
 # table only adds knowledge, never invents it.  Data-driven — new renames
 # are ordinary PRs extending this table.
+_CANON_OWNER = REPO_ANCHOR["owner"]
+_CANON_REPOS = REPO_ANCHOR["repos"]
 REPO_RENAMES: dict[str, str] = {
-    "harness-core": "fah-core",
-    "free-autonomy-harness/harness-core": "free-autonomy-harness/fah-core",
-    "harness-work": "fah-work",
-    "free-autonomy-harness/harness-work": "free-autonomy-harness/fah-work",
+    "harness-core": _CANON_REPOS["core"],
+    f"{_CANON_OWNER}/harness-core": f"{_CANON_OWNER}/{_CANON_REPOS['core']}",
+    "harness-work": _CANON_REPOS["work"],
+    f"{_CANON_OWNER}/harness-work": f"{_CANON_OWNER}/{_CANON_REPOS['work']}",
 }
 MAX_RENAME_DEPTH = 5
 
