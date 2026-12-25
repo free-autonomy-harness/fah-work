@@ -1,12 +1,26 @@
+# Identity репозиториев харнеса (A-39): owner + repos (роль → каноническое
+# имя БЕЗ owner). Сверка имён в коде — canonical_repo() (scripts/repo_scope.py),
+# карта сверяется с REPO_ANCHOR-пином там и в остальных репо (fail-closed).
+owner: free-autonomy-harness
+repos:
+  core: fah-core
+  manage: fah-manage-settings
+  verify: fah-verify
+  work: fah-work
+  shell: fah-shell
+  docs: fah-docs
+  connection: fah-connection
+  console: fah-console
+
 # Схема Harness² (T129): два кандидата + assembler в каждом вызове шаблона.
 # Параметры здесь — дефолты run_chain; env HARNESS2_* (workflow vars)
-# перебивают их. В шаблоне task_runner включён по умолчанию (env=1),
+# перебивают их. В шаблоне task-runner включён по умолчанию (env=1),
 # локально/в тестах выключен, пока env не задан.
 harness2:
   enabled: false
   strategies: [direct, tests-first]
   memory_modes: [retrieved, baseline]
-  assembler_route: ""
+  assembler_route: 
 
 # Декларативный конфиг репозитория (секретных значений здесь нет).
 # providers.<name>.secret — ИМЯ секрета, queue — ключевая очередь

@@ -63,9 +63,11 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
             env = self.steps[step_id]["env"]
             self.assertIn("|| '1'", env["HARNESS2_ENABLED"], step_id)
             self.assertIn("fah-shell/scripts/candidate_report.py", env["HARNESS2_CANDIDATE_REPORT"])
-        names = [step.get("name") for step in self.doc["jobs"]["task"]["steps"]]
-        self.assertIn("Checkout fah-shell candidate report", names)
-        self.assertIn("Require candidate_report.py", names)
+        steps = {s.get("name"): s for s in self.doc["jobs"]["task"]["steps"]}
+        self.assertIn("Checkout fah-shell candidate report", steps)
+        self.assertEqual(steps["Checkout fah-shell candidate report"].get("continue-on-error"), True)
+        # Жёсткий pre-publish require убран: bench/report не блокирует публикацию.
+        self.assertNotIn("Require candidate_report.py", steps)
 
     def test_issue_less_chain_starts_subagent_monitor(self) -> None:
         # Регрессия: issue-less путь шёл в run_chain.py мимо run_agent.sh —

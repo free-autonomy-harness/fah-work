@@ -301,25 +301,17 @@ jobs:
           fi
           echo "checked out $actual"
 
-      # Harness²-отчёт: candidate_report.py живёт в fah-shell; без чекаута
-      # скрипта run_chain упадёт в run_harness2_report. Выключение схемы —
-      # только явный vars.HARNESS2_ENABLED=0 (дефолт шаблона включён).
+      # Harness²-отчёт/bench: candidate_report.py живёт в fah-shell.
+      # Checkout best-effort (post-publish bench и опциональный report);
+      # отсутствие скрипта не блокирует публикацию результата.
       - name: Checkout fah-shell candidate report
         if: ${{ (vars.HARNESS2_ENABLED || '1') != '0' }}
+        continue-on-error: true
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ github.repository_owner }}/fah-shell
           path: fah-shell
           persist-credentials: false
-
-      - name: Require candidate_report.py
-        if: ${{ (vars.HARNESS2_ENABLED || '1') != '0' }}
-        run: |
-          set -euo pipefail
-          if [ ! -f fah-shell/scripts/candidate_report.py ]; then
-            echo "::error::candidate_report.py missing (fah-shell checkout)" >&2
-            exit 1
-          fi
 
       # Контекст из task-spec (spec есть у pr-fix/meta-review всегда и может
       # быть у issue). Prompt строится только из провалидированных полей.
@@ -661,6 +653,10 @@ jobs:
           set -euo pipefail
           if [ ! -d out/harness2 ]; then
             echo "::warning::no harness2 run dir (out/harness2); bench skipped"
+            exit 0
+          fi
+          if [ ! -f fah-shell/scripts/candidate_report.py ]; then
+            echo "::warning::candidate_report.py missing; bench skipped"
             exit 0
           fi
           mkdir -p out/bench

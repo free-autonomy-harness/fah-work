@@ -2925,7 +2925,7 @@ class WorkflowContractTest(unittest.TestCase):
         concurrency = doc["concurrency"]
         self.assertEqual(
             concurrency["group"],
-            "work-test-user-${{ inputs.issue_repo }}-${{ inputs.issue }}",
+            "work-test-user-${{ inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}-${{ inputs.issue }}",
         )
         self.assertIs(concurrency["cancel-in-progress"], False)
         self.assertIn("out/", text)
@@ -2937,7 +2937,16 @@ class WorkflowContractTest(unittest.TestCase):
         # PyYAML parses the unquoted `on:` key as boolean True (YAML 1.1).
         triggers = doc[True] if True in doc else doc["on"]
         default = triggers["workflow_dispatch"]["inputs"]["issue_repo"]["default"]
-        self.assertEqual(default, "free-autonomy-harness/fah-core")
+        # A-39: дефолт пустой, канонический core собирается из owner репо
+        # в env-шагах (ISSUE_REPO fallback), литерала в workflow нет.
+        self.assertEqual(default, "")
+        self.assertFalse(
+            triggers["workflow_dispatch"]["inputs"]["issue_repo"]["required"]
+        )
+        self.assertIn(
+            "inputs.issue_repo || format('{0}/fah-core', github.repository_owner)",
+            text,
+        )
         self.assertNotIn("harness-core", text)
 
     def test_all_workflows_have_no_legacy_harness_repo_names(self) -> None:
