@@ -71,9 +71,34 @@ class RepoScopeTest(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
     def test_bad_formats_rejected(self) -> None:
-        for bad in ("harness-core", "/harness-core", "owner/", "a/b/c", "owner/na me", "owner/na$(id)me"):
+        for bad in (
+            "harness-core",
+            "/harness-core",
+            "owner/",
+            "a/b/c",
+            "owner/na me",
+            "owner/na$(id)me",
+            "owner/..",
+            "../repo",
+            "./repo",
+            "owner/.",
+            "./.",
+            "../..",
+            "owner/a..b",
+            "a..b/repo",
+            "owner/repo?foo=bar",
+            "owner/repo#frag",
+            "owner/repo\n",
+        ):
             with self.subTest(repo=bad):
                 self.assertEqual(check(bad).returncode, 2)
+
+    def test_valid_single_dot_in_name_allowed(self) -> None:
+        for name in ("my.repo", ".github"):
+            with self.subTest(name=name):
+                result = check(f"{OWNER}/{name}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), name)
 
     def test_empty_immune_entry_fails_closed(self) -> None:
         result = run("--repo", "free-autonomy-harness/harness-core", "--immune-list", "a/b,,c/d")

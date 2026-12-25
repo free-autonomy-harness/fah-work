@@ -14,6 +14,7 @@ from pathlib import Path
 import structured_memory
 from complexity import resolve_complexity
 from issue_summary import strip_run_summary
+from repo_scope import is_valid_repo_slug
 from subagent_protocol import roles_prompt
 
 
@@ -377,6 +378,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--verify-json", default="", help="JSON-список проверок target")
     args = parser.parse_args(argv)
+
+    if not is_valid_repo_slug(args.repo):
+        print(
+            f"error: invalid --repo {args.repo!r}: expected 'owner/repo'",
+            file=sys.stderr,
+        )
+        return 1
 
     token = os.environ.get("GH_TOKEN", "").strip()
     if not token:

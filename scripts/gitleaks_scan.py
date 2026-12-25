@@ -301,8 +301,10 @@ def run_scan(
         stageable = [p for p in binaries if _is_safe_relpath(p)]
         if stageable:
             if workspace is None or not workspace.is_dir():
-                print("::warning::gitleaks: workspace отсутствует — "
-                      "бинарные файлы из патча не просканированы")
+                note_error(
+                    "gitleaks: workspace отсутствует — "
+                    "невозможно просканировать бинарные файлы из патча"
+                )
             else:
                 stage = tmpdir / "binaries"
                 staged_any = False

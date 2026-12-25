@@ -435,6 +435,47 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
         self.assertIn("## Playbook (общие правила работы)", prompt)
         self.assertIn("## Structured memory (reference only)", prompt)
 
+    def test_invalid_repo_rejected_before_api_call(self) -> None:
+        """Невалидный --repo (path/query/fragment injection) отклоняется до api_get (exit 1)."""
+        bad_repos = (
+            "owner/..",
+            "../repo",
+            "./repo",
+            "owner/.",
+            "owner/a..b",
+            "a..b/repo",
+            "owner/repo?foo=bar",
+            "owner/repo#frag",
+            "just-repo",
+            "",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "prompt.md"
+            template.write_text("TITLE={{TITLE}}\n", encoding="utf-8")
+            out_dir = root / "out"
+            for bad in bad_repos:
+                with self.subTest(repo=bad):
+                    stderr = io.StringIO()
+                    with mock.patch.dict(
+                        os.environ, {"GH_TOKEN": "t"}, clear=False
+                    ), mock.patch.object(
+                        fetch_issue, "api_get"
+                    ) as api_get_mock, contextlib.redirect_stderr(stderr):
+                        code = fetch_issue.main(
+                            [
+                                "--repo", bad,
+                                "--issue", "7",
+                                "--target", "sandbox",
+                                "--base-sha", "abc",
+                                "--template", str(template),
+                                "--out-dir", str(out_dir),
+                            ]
+                        )
+                    self.assertEqual(code, 1)
+                    self.assertIn("invalid --repo", stderr.getvalue())
+                    api_get_mock.assert_not_called()
+
     def test_double_run_is_stable(self) -> None:
         """Идемпотентность: два прогона на одном теле дают один prompt."""
         body = "Сделай X.\n\n" + summary_block()

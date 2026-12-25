@@ -64,13 +64,18 @@ hardcode количества ключей. Источников значени�
 значения или JSON.
 
 Декларативный ``fah.config.yml`` (обязателен в fah-репо с ключами):
-``providers.nvidia.secret`` / ``providers.subq.secret`` — явные alias'ы
+``providers.<name>.secret`` / ``providers.subq.secret`` — явные alias'ы
 (только имена, никаких значений), ``providers.<name>.queue`` — очередь
-провайдера. Alias приоритетен, если доступен (есть в секретах с непустым
+провайдера. Допускаются две именованные записи NVIDIA для одного repo
+(``nvidia-issue`` с ``queue: issue`` и ``nvidia-service`` с
+``queue: service``) и прежняя single-entry форма ``providers.nvidia``.
+Selector выбирает provider-entry по запрошенной очереди: несколько match
+для одной очереди — fail-closed как неоднозначность, нет match — чистая
+динамика. Alias приоритетен, если доступен (есть в секретах с непустым
 значением); иначе — динамический выбор из доступных ключей очереди:
 добавление ``NVIDIA_API_KEY_4``/``SUBQ_API_KEY_2`` расширяет ротацию без
 правок vars/кода. Очередь из конфига сверяется с запрошенной —
-несовпадение fail-closed (очереди нельзя подмешивать).
+несовпадение legacy single-entry fail-closed (очереди нельзя подмешивать).
 Alias проверяется до любого чтения значения: имя строго из allowlist
 (``^NVIDIA_API_KEY(_[0-9]+)?$`` или ``^SUBQ_API_KEY(_[0-9]+)?$``) и
 обязано принадлежать запрошенной очереди (Q1: base и нечётные, Q2: только
@@ -206,6 +211,32 @@ def limit_env_name(provider: str) -> str:
     return f"{LIMIT_ENV_PREFIX}{provider.upper()}"
 
 
+class _KeyConfig(dict):
+    """Загруженный конфиг с именами provider-entry, реально бывших в YAML.
+
+    ``providers.nvidia`` может быть синтезированной compatibility-записью
+    при двух именованных ``nvidia-issue``/``nvidia-service``; выбор очереди
+    видит только реальные записи (``raw_provider_names``).
+    """
+
+    raw_provider_names: frozenset[str] = frozenset()
+
+
+def _raw_provider_items(config: Mapping) -> dict[str, dict]:
+    """Реальные (не синтезированные) provider-entry конфига."""
+    providers = config.get(CONFIG_PROVIDERS)
+    if not isinstance(providers, Mapping):
+        return {}
+    raw = getattr(config, "raw_provider_names", None)
+    if raw is None:
+        raw = providers.keys()
+    return {
+        str(name): dict(entry)
+        for name, entry in providers.items()
+        if name in raw and isinstance(entry, Mapping)
+    }
+
+
 def _provider_config_entry(config: Mapping, provider: str) -> dict:
     """Декларативная запись провайдера из fah.config.yml (или {})."""
     providers = config.get(CONFIG_PROVIDERS)
@@ -213,6 +244,12 @@ def _provider_config_entry(config: Mapping, provider: str) -> dict:
         entry = providers.get(provider)
         if isinstance(entry, Mapping):
             return dict(entry)
+        if provider == PROVIDER_NVIDIA:
+            # Ручной config с именованными записями без synth-фасада.
+            for name in ("nvidia-service", "nvidia-issue"):
+                named = providers.get(name)
+                if isinstance(named, Mapping):
+                    return dict(named)
     if provider == PROVIDER_NVIDIA and (config.get("alias") or config.get("queue")):
         # Legacy flat-форма {"alias": ..., "queue": ...} (старые вызовы).
         return {
@@ -778,7 +815,14 @@ def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
     if not isinstance(providers, dict):
         return {}
     declared: dict[str, dict] = {}
-    for name in _PROVIDER_KEYS:
+    raw_names: set[str] = set()
+    for name in providers:
+        if not (
+            name in _PROVIDER_KEYS
+            or name == PROVIDER_NVIDIA
+            or name.startswith(f"{PROVIDER_NVIDIA}-")
+        ):
+            continue
         entry = providers.get(name)
         if entry is None:
             continue
@@ -793,9 +837,20 @@ def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
             # Порядок очередей по назначению (индексы, не имена ключей).
             "priority": entry.get("priority"),
         }
+        raw_names.add(name)
     if not declared:
         return {}
-    result: dict = {"providers": declared}
+    if PROVIDER_NVIDIA not in declared:
+        # Compatibility-фасад для старых вызовов, читающих
+        # providers.nvidia/limit (реальные записи — nvidia-issue/-service).
+        compat_name = next(
+            (name for name in ("nvidia-service", "nvidia-issue") if name in declared),
+            sorted(declared)[0] if sorted(declared) else "",
+        )
+        if compat_name:
+            declared[PROVIDER_NVIDIA] = dict(declared[compat_name])
+    result = _KeyConfig({"providers": declared})
+    result.raw_provider_names = frozenset(raw_names)
     nvidia = declared.get(PROVIDER_NVIDIA)
     if nvidia is not None:
         # Legacy flat-форма: прежние вызовы читают "alias"/"queue".
@@ -805,16 +860,55 @@ def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
 
 
 def resolve_queue_alias(config: Mapping, queue: str) -> str:
-    """Alias из конфига с проверкой очереди; пусто → только динамика.
+    """Alias провайдера, выбранного по запрошенной очереди.
 
-    Очередь из ``fah.config.yml`` должна совпадать с запрошенной: подмена
-    очереди через конфиг запрещена (строгое разделение Q1/Q2/Q4/Q5).
+    Именованные записи (``nvidia-issue``/``nvidia-service`` и др.) и
+    single-entry ``providers.nvidia`` выбираются по объявленной ``queue``:
+    несколько match для одной очереди — fail-closed (неоднозначность); нет
+    match — пустой alias (чистая динамика). Старое несовпадение очереди у
+    единственной legacy-записи остаётся fail-closed: подмена очереди через
+    конфиг запрещена (строгое разделение Q1/Q2/Q4/Q5).
     """
     kind = _queue_kind(queue)
-    provider = PROVIDER_SUBQ if kind == QUEUE_SUBQ else PROVIDER_NVIDIA
-    entry = _provider_config_entry(config, provider)
-    declared = str(entry.get("queue") or "").strip().lower()
-    alias = str(entry.get("secret") or "").strip()
+    providers = config.get(CONFIG_PROVIDERS)
+    if isinstance(providers, Mapping) and _raw_provider_items(config):
+        items = _raw_provider_items(config)
+        matches: list[tuple[str, dict]] = []
+        legacy_mismatch: tuple[str, str] | None = None
+        for name, entry in items.items():
+            declared = str(entry.get("queue") or "").strip().lower()
+            if declared == kind:
+                matches.append((name, entry))
+            elif not declared:
+                # Прежняя legacy-запись без queue (nvidia/subq) совместима.
+                if name == PROVIDER_NVIDIA and kind in (QUEUE_ISSUE, QUEUE_SERVICE):
+                    matches.append((name, entry))
+                elif name == PROVIDER_SUBQ and kind == QUEUE_SUBQ:
+                    matches.append((name, entry))
+            elif name == PROVIDER_NVIDIA and kind in (QUEUE_ISSUE, QUEUE_SERVICE):
+                legacy_mismatch = (name, declared)
+            elif name == PROVIDER_SUBQ and kind == QUEUE_SUBQ:
+                legacy_mismatch = (name, declared)
+        if len(matches) > 1:
+            names = ", ".join(sorted(name for name, _ in matches))
+            raise QueueSelectionError(
+                f"{DEFAULT_CONFIG_PATH} has ambiguous provider entries for "
+                f"queue {kind!r}: {names}; refusing to guess the key queue"
+            )
+        if len(matches) == 1:
+            return str(matches[0][1].get("secret") or "").strip()
+        if legacy_mismatch is not None:
+            _, declared = legacy_mismatch
+            raise QueueSelectionError(
+                f"{DEFAULT_CONFIG_PATH} declares queue {declared!r} but {kind!r} "
+                "was requested; refusing to mix key queues"
+            )
+        return ""
+    # Legacy flat-форма {"alias": ..., "queue": ...} без providers.
+    if not (config.get("alias") or config.get("queue")):
+        return ""
+    declared = str(config.get("queue") or "").strip().lower()
+    alias = str(config.get("alias") or "").strip()
     if declared and declared != kind:
         raise QueueSelectionError(
             f"{DEFAULT_CONFIG_PATH} declares queue {declared!r} but {kind!r} "

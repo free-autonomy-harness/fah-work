@@ -680,7 +680,10 @@ def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         # Live-страница — обогащение ревью, а не условие: DNS/timeout/TLS
         # не должны отменять вердикт по ишью.
-        print(f"[test-user] live URL unreachable: {url}: {exc}", file=sys.stderr)
+        print(
+            redact(f"[test-user] live URL unreachable: {url}: {exc}"),
+            file=sys.stderr,
+        )
         return 0, b""
 
 
@@ -717,12 +720,14 @@ with sync_playwright() as p:
         # Скриншоты опциональны: таймаут/сбой playwright-процесса не должен
         # отменять ревью. Частично снятые кадры всё равно забираем.
         print(
-            f"[test-user] screenshots unavailable: {type(exc).__name__}: {exc}",
+            redact(
+                f"[test-user] screenshots unavailable: {type(exc).__name__}: {exc}"
+            ),
             file=sys.stderr,
         )
         return sorted(out_dir.glob("shot-*.png"))
     if proc.returncode != 0:
-        print(proc.stderr[-2000:], file=sys.stderr)
+        print(redact((proc.stderr or "")[-2000:]), file=sys.stderr)
     return sorted(out_dir.glob("shot-*.png"))
 
 
@@ -2236,7 +2241,7 @@ class WitnessCommentFetcher:
             self._cache[ref] = list(comments or ())
         except Exception as exc:  # noqa: BLE001 — guard обязан упасть в block
             print(
-                f"[test-user] witness comments: cannot read {ref}: {exc}",
+                redact(f"[test-user] witness comments: cannot read {ref}: {exc}"),
                 file=sys.stderr,
             )
             self._cache[ref] = None
@@ -2517,10 +2522,22 @@ def annotate_findings(
                 )
             except Exception as exc:  # noqa: BLE001 - memory не роняет review
                 print(
-                    f"[test-user] memory gate: cannot match "
-                    f"{identity.key or title!r}: {type(exc).__name__}: {exc}",
+                    redact(
+                        f"[test-user] memory gate: cannot match "
+                        f"{identity.key or title!r}: {type(exc).__name__}: {exc}"
+                    ),
                     file=sys.stderr,
                 )
+                if memory_mode == "enforce":
+                    task_findings[index] = Finding(
+                        id=finding_id,
+                        kind="task",
+                        text=text,
+                        status="create_blocked",
+                        reason="memory_gate_blocked",
+                        badge=badge_for("create_blocked"),
+                    )
+                    continue
                 memory_match = None
             if memory_match is not None:
                 memory_witness = tum.witness_for(memory_match)
@@ -2823,7 +2840,7 @@ class GitHub:
         except Exception as exc:  # noqa: BLE001 — линковка не должна ронять ревью
             print(
                 f"[test-user] add_sub_issue: {repo}#{parent_number} <- "
-                f"{child_issue_id}: {type(exc).__name__}: {str(exc)[:200]}",
+                f"{child_issue_id}: {type(exc).__name__}: {redact(str(exc))[:200]}",
                 file=sys.stderr,
             )
             return None
@@ -3280,7 +3297,7 @@ def main(argv: list[str] | None = None) -> int:
         status, page = fetch_url(args.live_url)
     except Exception as exc:  # noqa: BLE001
         print(
-            f"[test-user] live page failed: {type(exc).__name__}: {exc}",
+            redact(f"[test-user] live page failed: {type(exc).__name__}: {exc}"),
             file=sys.stderr,
         )
         status, page = 0, b""
@@ -3309,7 +3326,7 @@ def main(argv: list[str] | None = None) -> int:
             parent_repo=parent_repo,
         )
     except Exception as exc:  # noqa: BLE001 — fail-closed только для create
-        ledger_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        ledger_error = f"{type(exc).__name__}: {redact(str(exc))[:200]}"
         print(
             f"[test-user] request ledger: reconciliation failed for {parent_repo}: "
             f"{ledger_error}; new task creation is disabled",
@@ -3340,7 +3357,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as exc:  # noqa: BLE001 - memory не роняет review
             print(
-                f"[test-user] memory context: {type(exc).__name__}: {exc}",
+                redact(f"[test-user] memory context: {type(exc).__name__}: {exc}"),
                 file=sys.stderr,
             )
             memory = None
@@ -3382,7 +3399,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except RuntimeError as exc:
         (args.out_dir / "review-errors.txt").write_text(
-            "\n".join(attempt_errors) or str(exc), encoding="utf-8"
+            redact("\n".join(attempt_errors) or str(exc)), encoding="utf-8"
         )
         raise
     finally:
@@ -3400,7 +3417,7 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             findings=(),
             run_error=(
-                f"{type(in_flight).__name__}: {in_flight}"
+                redact(f"{type(in_flight).__name__}: {in_flight}")
                 if in_flight is not None
                 else ""
             ),
@@ -3725,7 +3742,8 @@ def main(argv: list[str] | None = None) -> int:
                             )
                         except Exception as exc:  # noqa: BLE001
                             spec_result["merge_error"] = (
-                                f"{type(exc).__name__}: {str(exc)[:200]}"
+                                f"{type(exc).__name__}: "
+                                f"{redact(str(exc), extra_secrets=[manage_token])[:200]}"
                             )
                 if spec_result:
                     core.comment(
