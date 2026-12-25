@@ -164,6 +164,12 @@ def enforce_budget_abort(
 HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
+# Explore — read-only разведка по ограниченному контексту; вешать на неё
+# почти весь маршрут нельзя: зависший explore-субагент (live: deadline
+# waiting for orchestrator subagent на 54-й минуте во всех review-fix
+# ранах) сжигал бюджет маршрута целиком. Потолок 10 минут, дальше —
+# маршрут идёт без explore (см. fail-open ниже).
+EXPLORE_MAX_SECONDS = 600
 SUBAGENT_RESULT_CHARS = 8000
 # Транскрипт маршрута не должен раздувать артефакт: 2 МБ с запасом.
 TRANSCRIPT_MAX_CHARS = 2_000_000
@@ -4053,6 +4059,10 @@ def _main(argv: list[str] | None = None) -> int:
         if previous_explore:
             explore_text = previous_explore
         else:
+            explore_deadline = min(
+                deadline - HANDOFF_RESERVE_SECONDS,
+                time.monotonic() + EXPLORE_MAX_SECONDS,
+            )
             explore = call_orchestrated_subagent(
                 workspace,
                 out_dir,
@@ -4064,27 +4074,38 @@ def _main(argv: list[str] | None = None) -> int:
                 ),
                 context=repository_context(base, workspace, prompt),
                 route_id=route_id,
-                deadline=deadline - HANDOFF_RESERVE_SECONDS,
+                deadline=explore_deadline,
                 caller_model=str(route["model"]),
             )
             if explore.get("status") != "completed" or not str(explore.get("result") or "").strip():
-                attempt = {
-                    "kind": "route",
-                    "route": route["name"],
-                    "model": route["model"],
-                    "exit": None,
-                    "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
-                }
-                attempts.append(attempt)
-                log(attempt["error"])
-                continue
-            explore_text = str(explore["result"])
-        route_prompt += (
-            "\n\n## Mandatory orchestrator explore (read-only)\n\n"
-            + explore_text
-            + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
-            "Дополнительные subagents вызывай через protocol ниже."
-        )
+                # Explore — оптимизация контекста, не обязательный гейт:
+                # зависший/пустой explore не должен убивать маршрут целиком
+                # (live: все review-fix раны падали именно здесь, потратив
+                # почти весь бюджет). Идём в основной маршрут без него;
+                # провал фиксируем отдельной попыткой kind=explore.
+                attempts.append(
+                    {
+                        "kind": "explore",
+                        "route": route["name"],
+                        "model": route["model"],
+                        "exit": None,
+                        "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
+                    }
+                )
+                log(
+                    f"explore subagent failed: {explore.get('error') or 'empty result'}; "
+                    "продолжаем маршрут без explore"
+                )
+                explore_text = ""
+            else:
+                explore_text = str(explore["result"])
+        if explore_text:
+            route_prompt += (
+                "\n\n## Mandatory orchestrator explore (read-only)\n\n"
+                + explore_text
+                + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
+                "Дополнительные subagents вызывай через protocol ниже."
+            )
         try:
             attempt = run_route(
                 route,

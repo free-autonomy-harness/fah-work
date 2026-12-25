@@ -67,6 +67,21 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
         self.assertIn("Checkout fah-shell candidate report", names)
         self.assertIn("Require candidate_report.py", names)
 
+    def test_issue_less_chain_starts_subagent_monitor(self) -> None:
+        # Регрессия: issue-less путь шёл в run_chain.py мимо run_agent.sh —
+        # единственного места старта subagent_monitor. Explore/subagent
+        # запросы никто не обрабатывал, все review-fix умирали по deadline.
+        script = self.steps["chain_noissue"]["run"]
+        self.assertIn("subagent_monitor.py", script)
+        self.assertIn("--workspace", script)
+        self.assertIn("trap cleanup_monitor EXIT", script)
+        self.assertIn("python3 work/scripts/run_chain.py", script)
+        # Монитор стартует строго до run_chain.
+        self.assertLess(
+            script.index("subagent_monitor.py"),
+            script.index("python3 work/scripts/run_chain.py"),
+        )
+
     def test_issue_less_chain_uses_resolved_budget_and_abort(self) -> None:
         env = self.steps["chain_noissue"]["env"]
         self.assertEqual(

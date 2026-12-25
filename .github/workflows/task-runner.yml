@@ -489,6 +489,36 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p workspace
+          # Монитор субагентов: раньше он стартовал только в run_agent.sh,
+          # а issue-less путь идёт напрямую в run_chain.py мимо него —
+          # explore/subagent-запросы никто не обрабатывал, и каждый
+          # review-fix умирал по deadline waiting for orchestrator
+          # subagent. Стартуем здесь тем же набором, что run_agent.sh.
+          MONITOR_PID=""
+          if [ -n "${NVIDIA_API_KEY:-}" ]; then
+            python3 work/scripts/subagent_monitor.py \
+              --workspace "$PWD/workspace" \
+              --api-key "${NVIDIA_API_KEY}" \
+              --chain work/scripts/model_chain.json \
+              --max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL:-4}" \
+              --poll-interval 0.5 \
+              --stats-file "$PWD/out/subagents.json" \
+              --usage-dir "$PWD/out" \
+              --base-repo "$PWD/target" \
+              --base-sha "$BASE_SHA" \
+              --artifact-dir "$PWD/out" &
+            MONITOR_PID=$!
+            echo "subagent monitor started (PID: ${MONITOR_PID})"
+          else
+            echo "NVIDIA_API_KEY not set, subagent monitor disabled"
+          fi
+          cleanup_monitor() {
+            if [ -n "${MONITOR_PID}" ]; then
+              kill -TERM "${MONITOR_PID}" 2>/dev/null || true
+              wait "${MONITOR_PID}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_monitor EXIT
           # PR-виды: prompt строит run_chain из спеки (plan -> implement).
           # Issue-вид: прежний prompt из out/prompt.txt.
           prompt_args=()
