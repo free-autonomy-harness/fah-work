@@ -100,6 +100,43 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
         self.assertNotIn("HARNESS_CHAIN_BUDGET_ABORT", env)
         self.assertNotIn("HARNESS_PR_FIX_CHAIN_BUDGET_SECONDS", str(env))
 
+    def test_bench_report_after_publish_non_blocking(self) -> None:
+        # Бенч Harness² после каждого прогона, но после публикации: в
+        # task-runner — после Push new head и до Upload task output;
+        # continue-on-error, чтобы бенч не мог откатить результат.
+        steps = self.doc["jobs"]["task"]["steps"]
+        names = [step.get("name") for step in steps]
+        bench = next(
+            s for s in steps if s.get("name") == "Bench report (Harness², post-publish)"
+        )
+        self.assertIs(bench.get("continue-on-error"), True)
+        self.assertLess(names.index("Push new head (PR kinds)"), names.index(bench["name"]))
+        self.assertLess(names.index(bench["name"]), names.index("Upload task output"))
+        self.assertIn("candidate_report.py", bench["run"])
+        self.assertIn("out/harness2", bench["run"])
+        self.assertIn("out/bench", bench["run"])
+
+        agent_path = ROOT / ".github" / "workflows" / "agent.yml"
+        agent_doc = yaml.safe_load(agent_path.read_text(encoding="utf-8")) or {}
+        agent_steps = agent_doc["jobs"]["agent"]["steps"]
+        agent_names = [s.get("name") for s in agent_steps]
+        agent_bench = next(
+            s
+            for s in agent_steps
+            if s.get("name") == "Bench report (Harness², post-publish)"
+        )
+        self.assertIs(agent_bench.get("continue-on-error"), True)
+        self.assertLess(
+            agent_names.index("Gitleaks scan agent patch"),
+            agent_names.index(agent_bench["name"]),
+        )
+        self.assertLess(
+            agent_names.index(agent_bench["name"]),
+            agent_names.index("Upload harness output"),
+        )
+        self.assertIn("candidate_report.py", agent_bench["run"])
+        self.assertIn("out/bench", agent_bench["run"])
+
     def test_push_head_requires_chain_success(self) -> None:
         """Abort (exit!=0) не патчит PR: push-шаг без always() и только success."""
         steps = self.doc["jobs"]["task"]["steps"]

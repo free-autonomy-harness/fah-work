@@ -999,6 +999,22 @@ jobs:
             --out-dir out \
             --workspace workspace
 
+      # Бенч Harness² после цепочки/публикации результата: candidate_report
+      # по run-каталогу прогона (out/harness2/) в out/bench/ — внутри
+      # harness-output артефакта ниже. continue-on-error: бенч не блокирует
+      # результат прогона.
+      - name: Bench report (Harness², post-publish)
+        if: ${{ (vars.HARNESS2_ENABLED || '1') != '0' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ ! -d out/harness2 ]; then
+            echo "::warning::no harness2 run dir (out/harness2); bench skipped"
+            exit 0
+          fi
+          mkdir -p out/bench
+          python3 fah-shell/scripts/candidate_report.py --run-dir out/harness2 --out out/bench
+
       - name: Upload harness output
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

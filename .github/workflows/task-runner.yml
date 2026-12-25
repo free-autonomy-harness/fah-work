@@ -650,6 +650,22 @@ jobs:
           git -C target remote add push "https://github.com/${REPO}.git"
           git -C target push push "HEAD:${HEAD_REF}"
 
+      # Бенч Harness² после публикации: candidate_report по run-каталогу
+      # прогона (out/harness2/) в out/bench/ — уедет артефактом Upload task
+      # output ниже. continue-on-error: бенч не блокирует и не откатывает
+      # уже опубликованный результат.
+      - name: Bench report (Harness², post-publish)
+        if: ${{ (vars.HARNESS2_ENABLED || '1') != '0' && (steps.chain_issue.outcome == 'success' || steps.chain_noissue.outcome == 'success') }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ ! -d out/harness2 ]; then
+            echo "::warning::no harness2 run dir (out/harness2); bench skipped"
+            exit 0
+          fi
+          mkdir -p out/bench
+          python3 fah-shell/scripts/candidate_report.py --run-dir out/harness2 --out out/bench
+
       # Artifact-имя run-scoped: внутри одного run уникален и github.job
       # (кандидаты -- разные job'ы вызова). Параллельные кандидаты одного
       # job'а не запускаются.

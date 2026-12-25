@@ -54,6 +54,25 @@ ROUTES = [
 ]
 
 
+def _lesson(**updates):
+    data = {
+        "id": "pages-source-only",
+        "target": "sandbox",
+        "task_type": "frontend",
+        "language": "typescript",
+        "symptom": "Production показывает Loading вместо приложения",
+        "cause": "Pages публикует исходный index вместо собранного dist",
+        "action": "Проверять production HTML и browser before merge",
+        "verify_evidence": "Source-only fixture rejected; built fixture passed",
+        "source_run": "run-46763530140",
+        "source_issue": 10,
+        "created_at": "2026-12-02T00:00:00Z",
+        "status": "published",
+    }
+    data.update(updates)
+    return data
+
+
 class Harness2Test(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -192,6 +211,52 @@ class Harness2Test(unittest.TestCase):
                     os.environ, {run_chain.HARNESS2_ENABLED_ENV: value}, clear=False
                 ):
                     self.assertIs(run_chain.harness2_enabled(), expected)
+
+    def test_lessons_only_relevant_for_a_and_exclude_current_issue(self) -> None:
+        """A (retrieved) в начале получает только релевантные уроки своего
+        target; урок из текущего issue исключён; B (baseline) — без уроков."""
+        snapshot = self.root / "published.json"
+        snapshot.write_text(
+            json.dumps(
+                {
+                    "version": "2026-12-02.1",
+                    "lessons": [
+                        _lesson(),
+                        _lesson(
+                            id="unrelated-other-target",
+                            target="fain",
+                            symptom="Совершенно другая тема про котов",
+                            cause="Котам нужен корм",
+                            action="Покормить котов",
+                        ),
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        prompt = "Production показывает Loading вместо приложения, Pages dist"
+        with mock.patch.dict(
+            os.environ, {"HARNESS_MEMORY_SNAPSHOT": str(snapshot)}, clear=False
+        ):
+            section, info = run_chain._harness2_lessons_section(
+                "retrieved", target="sandbox", prompt_text=prompt, exclude_issue=11
+            )
+            self.assertIn("pages-source-only", section)
+            self.assertEqual(info["lesson_ids"], ["pages-source-only"])
+            self.assertNotIn("unrelated-other-target", section)
+            # Урок из текущего issue не протекает кандидату.
+            section_excl, info_excl = run_chain._harness2_lessons_section(
+                "retrieved", target="sandbox", prompt_text=prompt, exclude_issue=10
+            )
+            self.assertEqual(section_excl, "")
+            self.assertEqual(info_excl["lesson_ids"], [])
+            # Baseline (кандидат B) уроков не получает вовсе.
+            self.assertEqual(
+                run_chain._harness2_lessons_section(
+                    "baseline", target="sandbox", prompt_text=prompt
+                ),
+                ("", {}),
+            )
 
     def test_disabled_flag_keeps_the_normal_chain(self) -> None:
         """С выключенным флагом работает прежняя цепочка, Harness² не стартует."""
@@ -782,17 +847,21 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(written["run"], str(self.run_dir()))
         self.assertEqual(self.read_meta()["harness2"]["report"]["exit"], 0)
 
-    def test_candidate_report_failure_is_fail_closed(self) -> None:
+    def test_candidate_report_failure_does_not_block_publish(self) -> None:
+        # Бенч — после публикации результата: падение candidate_report
+        # фиксируется в meta.harness2.report.error, но патч публикуется.
         report = self.root / "candidate_report_stub.py"
         report.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
         rc = self.run_main(
             self.fake_runner([]), env={"HARNESS2_CANDIDATE_REPORT": str(report)}
         )
-        self.assertEqual(rc, 2)
-        self.assertFalse((self.out / "patch.diff").exists())
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.out / "patch.diff").exists())
         meta = self.read_meta()
-        self.assertEqual(meta["status"], "failed")
-        self.assertIn("candidate_report failed", meta["error"])
+        self.assertEqual(meta["status"], "success")
+        self.assertIn(
+            "candidate_report failed", meta["harness2"]["report"]["error"]
+        )
 
     # ------------------------------------------------------------- capabilities
     def test_capability_levels_are_reported(self) -> None:

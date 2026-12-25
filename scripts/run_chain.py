@@ -3284,7 +3284,7 @@ def harness2_cost_metrics(entries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _harness2_lessons_section(
-    mode: str, *, target: str, prompt_text: str
+    mode: str, *, target: str, prompt_text: str, exclude_issue: int | None = None
 ) -> tuple[str, dict[str, Any]]:
     """Уроки кандидату так же, как в fetch_issue (agent.yml путь): retrieved
     грузит structured_memory-снапшот (strict: битый/отсутствующий — провал
@@ -3304,7 +3304,7 @@ def _harness2_lessons_section(
                 body=prompt_text,
                 task_type=os.environ.get("HARNESS_MEMORY_TASK_TYPE", "general"),
                 language=os.environ.get("HARNESS_MEMORY_LANGUAGE", ""),
-                exclude_issue=None,
+                exclude_issue=exclude_issue,
                 report={},
             )
         except (OSError, ValueError) as exc:
@@ -3345,6 +3345,7 @@ def _harness2_candidate_prompt(
     memory_modes: dict[str, Any],
     *,
     target: str = "",
+    exclude_issue: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Взять per-candidate prompt (out/harness2/<A|B>/prompt.txt), если он собран.
 
@@ -3357,7 +3358,10 @@ def _harness2_candidate_prompt(
     if not prompt_file.is_file():
         mode = str((memory_modes.get("modes") or {}).get(name) or "")
         section, info = _harness2_lessons_section(
-            mode, target=target, prompt_text=fallback_prompt
+            mode,
+            target=target,
+            prompt_text=fallback_prompt,
+            exclude_issue=exclude_issue,
         )
         return fallback_prompt + section, info
     cand_prompt = prompt_file.read_text(encoding="utf-8")
@@ -3503,7 +3507,12 @@ def run_harness2(
                 budget_skipped.append(name)
                 break
             cand_prompt, cand_memory_info = _harness2_candidate_prompt(
-                run_dir, name, prompt, memory_modes, target=args.target
+                run_dir,
+                name,
+                prompt,
+                memory_modes,
+                target=args.target,
+                exclude_issue=getattr(args, "issue", None),
             )
             result = run_harness2_candidate(
                 candidate,
@@ -3594,7 +3603,19 @@ def run_harness2(
         meta["harness2"]["cost"] = harness2_cost_metrics(cost_entries)
         validated = validate_harness2_run(run_dir)
         selection = select_harness2_final(validated["candidates"], assembler)
-        report = run_harness2_report(run_dir, out_dir)
+        # Бенч/отчёт (candidate_report) не гейтит публикацию: его падение —
+        # видимая warning-ошибка в meta, но не fail-closed отказ прогона.
+        # Штатный bench-артефакт дополнительно собирается post-publish
+        # шагом workflow (continue-on-error).
+        try:
+            report = run_harness2_report(run_dir, out_dir)
+        except Harness2Error as exc:
+            log(f"WARNING: harness2 bench report failed (non-fatal): {exc}")
+            report = {
+                "script": os.environ.get(HARNESS2_REPORT_ENV, "").strip() or None,
+                "exit": None,
+                "error": str(exc),
+            }
     except Harness2Error as exc:
         log(f"harness2 failed closed: {exc}")
         meta.update({"status": "failed", "error": f"harness2: {exc}"})
