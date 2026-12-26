@@ -46,7 +46,9 @@ from scripts.redact import redact  # noqa: E402
 SCHEMA = "harness2-work/v1"
 REPORT_SCHEMA = "harness2-candidate-report/v1"
 CANDIDATE_NAMES = ("A", "B")
-DECISIONS = ("A", "B", "MERGED", "REWRITTEN")
+# The assembler always writes its own improved final version; taking a
+# candidate patch as is (the retired A|B choices) is no longer a decision.
+DECISIONS = ("own_version",)
 VERDICTS = ("pass", "fail")
 ASSEMBLER_DIR = "assembler"
 META_FILE = "meta.json"
@@ -344,7 +346,9 @@ def parse_decision(text: str) -> DecisionParse:
 
     Mirrors candidate_report.py: only the first token of a DECISION line is
     the decision, conflicting lines invalidate it, and everything else is
-    rationale kept verbatim.
+    rationale kept verbatim. The assembler contract (T129 rework) is
+    ``DECISION: own_version`` — the assembler always publishes its own
+    improved final patch instead of reusing a candidate patch as is.
     """
     lines = text.splitlines()
     matches = [
@@ -414,10 +418,13 @@ def decide(
 ) -> AssemblyDecision:
     """Effective decision: a valid assembler verdict, else deterministic rank.
 
-    An assembler patch is only accepted for MERGED/REWRITTEN; for A|B it must
-    be absent/empty. Malformed assembler output falls back to the ranking;
-    invalid assembler provenance (a model collision or a blank model/strategy)
-    still fails closed with ``Harness2Error``.
+    The assembler always ships its own non-empty patch (``DECISION:
+    own_version``): the retired A|B "take the candidate patch as is" branch
+    is rejected here, so a stray patch with a stale A|B line falls back to
+    the deterministic ranking instead of silently reusing candidate work.
+    Malformed assembler output falls back to the ranking; invalid assembler
+    provenance (a blank model/strategy) still fails closed with
+    ``Harness2Error``.
     """
     ordered = validate_results(results)
     ranking = rank_candidates(ordered)
@@ -442,22 +449,9 @@ def decide(
                 )
         parsed = parse_decision(assembler.text)
         notes.extend(parsed.notes)
-        if parsed.decision in ("A", "B"):
-            if assembler.patch.strip():
-                notes.append("assembler patch must be empty for DECISION A|B")
-            else:
-                return AssemblyDecision(
-                    decision=parsed.decision,
-                    source="assembler",
-                    final_patch_source=parsed.decision,
-                    fallback_decision=None,
-                    notes=tuple(notes),
-                )
-        elif parsed.decision in ("MERGED", "REWRITTEN"):
+        if parsed.decision == "own_version":
             if not assembler.patch.strip():
-                notes.append(
-                    f"DECISION {parsed.decision} requires a non-empty assembler patch"
-                )
+                notes.append("DECISION own_version requires a non-empty assembler patch")
             else:
                 return AssemblyDecision(
                     decision=parsed.decision,
@@ -561,8 +555,8 @@ def write_run_dir(
             # Persist the assembler patch whenever one was produced, even if
             # the decision was rejected. candidate_report re-applies the same
             # rules to this directory, so dropping a rejected patch here would
-            # make it accept e.g. "DECISION: A" + patch while decide() falls
-            # back to the ranking.
+            # make it accept e.g. a stale "DECISION: A" line while decide()
+            # falls back to the ranking.
             if assembler.patch.strip():
                 (assembler_dir / PATCH_FILE).write_bytes(bytes(assembler.patch))
         if run_dir.exists():
