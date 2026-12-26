@@ -47,6 +47,14 @@ from test_user_requests import (
     normalize_text,
 )
 
+try:  # imported as ``scripts.test_user_memory`` from the repo root
+    from scripts.redact import redact
+except ImportError:  # pragma: no cover - direct / scripts-on-sys.path import
+    _REPO_ROOT = str(Path(__file__).resolve().parents[1])
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+    from scripts.redact import redact
+
 MEMORY_VERSION = 1
 MEMORY_MAX_ENTRIES = 30
 MEMORY_TITLE_MAX_CHARS = 160
@@ -90,10 +98,10 @@ class MemoryEntry:
     def as_dict(self) -> dict[str, Any]:
         """Artifact form: ref/closure/key/title only, never body or comments."""
         return {
-            "ref": self.ref,
-            "closure": self.closure,
-            "key": self.key,
-            "title": self.title,
+            "ref": redact(self.ref),
+            "closure": redact(self.closure),
+            "key": redact(self.key),
+            "title": redact(self.title),
         }
 
 
@@ -144,30 +152,30 @@ class MemoryDecision:
 
     def _common(self) -> dict[str, Any]:
         return {
-            "key": self.key,
-            "action": self.action,
-            "reason": self.reason,
-            "matched": self.matched_ref,
+            "key": redact(self.key),
+            "action": redact(self.action),
+            "reason": redact(self.reason),
+            "matched": redact(self.matched_ref),
             "score": round(self.match.score, 4) if self.match else 0.0,
             "threshold": round(self.match.threshold, 4) if self.match else 0.0,
-            "closure": self.match.entry.closure if self.match else "",
+            "closure": redact(self.match.entry.closure) if self.match else "",
         }
 
     def as_dict(self) -> dict[str, Any]:
         """Artifact decision entry (deterministic, no free text from GitHub)."""
         data = {"task_index": self.task_index, **self._common()}
-        data["mode"] = self.mode
+        data["mode"] = redact(self.mode)
         return data
 
     def gate_dict(self) -> dict[str, Any]:
         """Compact ``queued[].memory_gate`` field (only when a decision exists)."""
-        return {"mode": self.mode, **self._common()}
+        return {"mode": redact(self.mode), **self._common()}
 
 
 def _one_line(value: Any, limit: int = MEMORY_TITLE_MAX_CHARS) -> str:
-    """Control chars stripped, whitespace collapsed, clipped to ``limit``."""
+    """Control chars stripped, whitespace collapsed, redacted, clipped to ``limit``."""
     text = _CONTROL_RE.sub(" ", str(value or ""))
-    text = " ".join(text.split())
+    text = redact(" ".join(text.split()))
     return text[: max(0, int(limit))]
 
 
@@ -313,12 +321,14 @@ def prompt_block(context: MemoryContext | None) -> str:
     lines: list[str] = []
     for entry in context.entries:
         label = _STATE_LABEL.get(entry.closure, entry.closure.upper() or "UNKNOWN")
-        scope = f" {entry.key}" if entry.key else ""
-        lines.append(f"{label} {entry.ref}{scope}: {_one_line(entry.title)}")
+        scope = f" {redact(entry.key)}" if entry.key else ""
+        lines.append(
+            f"{redact(label)} {redact(entry.ref)}{scope}: {_one_line(entry.title)}"
+        )
     for note in context.spec_notes:
-        lines.append(f"SPEC {note}")
+        lines.append(f"SPEC {redact(note)}")
     for note in context.lesson_notes:
-        lines.append(f"LESSON {note}")
+        lines.append(f"LESSON {redact(note)}")
     if not lines:
         return ""
     header = (
@@ -337,7 +347,7 @@ def prompt_block(context: MemoryContext | None) -> str:
         used += cost
     if len(out) - 1 < len(lines) and used + 16 <= MEMORY_MAX_PROMPT_CHARS:
         out.append("(список обрезан)")
-    return "\n".join(out)
+    return redact("\n".join(out))
 
 
 def _project_of(key: str) -> str:
@@ -499,11 +509,11 @@ def write_memory_artifact(
     entries = context.entries if context is not None else ()
     payload: dict[str, Any] = {
         "version": MEMORY_VERSION,
-        "repo": str(repo or ""),
+        "repo": redact(str(repo or "")),
         "parent_issue": int(parent_issue or 0),
-        "alias": str(alias or ""),
+        "alias": redact(str(alias or "")),
         "repo_exists": repo_exists,
-        "mode": str(mode or DEFAULT_GATE_MODE),
+        "mode": redact(str(mode or DEFAULT_GATE_MODE)),
         "memory": [entry.as_dict() for entry in entries],
         "decisions": [decision.as_dict() for decision in materialized],
         "counts": {
@@ -520,8 +530,8 @@ def write_memory_artifact(
     output = Path(path)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(output.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    serialized = redact(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     )
+    temporary.write_text(serialized, encoding="utf-8")
     temporary.replace(output)

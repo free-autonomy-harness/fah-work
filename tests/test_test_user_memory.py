@@ -604,6 +604,85 @@ class ArtifactTest(unittest.TestCase):
         self.assertNotIn("SECRET", text)
         self.assertNotIn("comments", text)
 
+    def test_env_secret_redacted_in_prompt_and_artifact(self) -> None:
+        secret = "nvapisecretvalue123456"
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}):
+            record = _record(
+                181,
+                f"Утечка ключа {secret} в заголовке",
+                key="console.secret_title",
+                done=True,
+                state_reason="completed",
+            )
+            view = tur.LedgerView(
+                repo=PARENT_REPO, unresolved=[], comparable=[record]
+            )
+            spec = (
+                "## Подтверждённо работает\n"
+                f"- Авторизация с {secret}\n"
+            )
+            lessons = [f"Урок: не светить {secret} в логах"]
+            context = tum.build_memory_context(
+                view,
+                alias="console",
+                parent_issue=PARENT_ISSUE,
+                parent_repo=PARENT_REPO,
+                spec_text=spec,
+                lessons=lessons,
+            )
+            self.assertNotIn(secret, context.entries[0].title)
+            self.assertIn("***", context.entries[0].title)
+            self.assertNotIn(secret, context.spec_notes[0])
+            self.assertIn("***", context.spec_notes[0])
+            self.assertNotIn(secret, context.lesson_notes[0])
+            self.assertIn("***", context.lesson_notes[0])
+
+            # Direct construction with unredacted fields must also redact on render/write.
+            raw_entry = tum.MemoryEntry(
+                ref="o/core#182",
+                repo="o/core",
+                issue=182,
+                closure=tur.CLOSURE_COMPLETED,
+                key="console.raw",
+                title=f"Raw {secret} title",
+            )
+            raw_context = tum.MemoryContext(
+                entries=(raw_entry,),
+                spec_notes=(f"Raw spec {secret}",),
+                lesson_notes=(f"Raw lesson {secret}",),
+            )
+            block = tum.prompt_block(raw_context)
+            self.assertNotIn(secret, block)
+            self.assertIn("***", block)
+
+            decision = tum.MemoryDecision(
+                action="block",
+                reason=f"reason with {secret}",
+                match=tum.MemoryMatch(entry=raw_entry, score=0.95, threshold=0.8),
+                mode="enforce",
+                task_index=0,
+                key="console.raw",
+            )
+            self.assertNotIn(secret, decision.as_dict()["reason"])
+            self.assertIn("***", decision.as_dict()["reason"])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "out" / "test-user-memory.json"
+                tum.write_memory_artifact(
+                    path,
+                    repo=PARENT_REPO,
+                    parent_issue=PARENT_ISSUE,
+                    alias="console",
+                    repo_exists=True,
+                    context=raw_context,
+                    decisions=[decision],
+                )
+                text = path.read_text(encoding="utf-8")
+                payload = json.loads(text)
+            self.assertNotIn(secret, text)
+            self.assertIn("***", payload["memory"][0]["title"])
+            self.assertIn("***", payload["decisions"][0]["reason"])
+
     def test_shadow_count(self) -> None:
         entry = _entry(180, "Создать репозиторий", tur.CLOSURE_COMPLETED)
         match = tum.match_memory(_identity("Создать репозиторий"), _context(entry))
