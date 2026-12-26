@@ -13,6 +13,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import yaml
@@ -1613,6 +1614,78 @@ class WorkflowContractTest(unittest.TestCase):
                 uses = step.get("uses")
                 if isinstance(uses, str):
                     self.assertRegex(uses, r"^[^@\s]+@[0-9a-f]{40}$")
+
+
+class LoadSpecFileBoundedReadTest(unittest.TestCase):
+    """load_spec_file: размер ДО чтения, чтение не больше MAX+1 байт."""
+
+    def test_load_spec_file_exactly_64k_passes(self) -> None:
+        # Ровно MAX_SPEC_BYTES байт валидного JSON — граница принята.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            body = json.dumps({"kind": "pr-fix"})
+            self.assertLess(len(body), task_spec.MAX_SPEC_BYTES)
+            path.write_text(
+                body + " " * (task_spec.MAX_SPEC_BYTES - len(body)),
+                encoding="utf-8",
+            )
+            self.assertEqual(path.stat().st_size, task_spec.MAX_SPEC_BYTES)
+            payload = task_spec.load_spec_file(path)
+            self.assertEqual(payload["kind"], "pr-fix")
+
+    def test_load_spec_file_over_64k_rejected_same_message(self) -> None:
+        # 64К+1: тот же отказ «too large», что и прежде read_bytes().
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            path.write_bytes(b" " * (task_spec.MAX_SPEC_BYTES + 1))
+            with self.assertRaises(task_spec.TaskSpecError) as ctx:
+                task_spec.load_spec_file(path)
+            self.assertIn("too large", str(ctx.exception))
+            self.assertIn(str(task_spec.MAX_SPEC_BYTES), str(ctx.exception))
+
+    def test_load_spec_file_read_size_is_capped(self) -> None:
+        # Spy на Path.open: чтение обязано идти с лимитом MAX_SPEC_BYTES+1,
+        # безлимитный read_bytes() (size=-1) запрещён. Файл ровно 64К —
+        # проходит stat-гейт, поэтому сам факт чтения происходит.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            body = json.dumps({"kind": "pr-fix"})
+            self.assertLess(len(body), task_spec.MAX_SPEC_BYTES)
+            path.write_text(
+                body + " " * (task_spec.MAX_SPEC_BYTES - len(body)),
+                encoding="utf-8",
+            )
+            sizes: list[int] = []
+            real_open = Path.open
+
+            def spy_open(self: Path, *args: object, **kwargs: object) -> object:
+                handle = real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+                class Tracked:
+                    def __enter__(inner: object) -> "Tracked":
+                        handle.__enter__()  # type: ignore[attr-defined]
+                        return inner
+
+                    def __exit__(inner: object, *exc: object) -> bool:
+                        return handle.__exit__(*exc)  # type: ignore[attr-defined]
+
+                    def read(inner: object, size: int = -1, /) -> bytes:
+                        sizes.append(size)
+                        return handle.read(size)  # type: ignore[attr-defined]
+
+                return Tracked()
+
+            with unittest.mock.patch.object(Path, "open", spy_open):
+                payload = task_spec.load_spec_file(path)
+            self.assertEqual(payload["kind"], "pr-fix")
+            self.assertEqual(sizes, [task_spec.MAX_SPEC_BYTES + 1])
+
+    def test_load_spec_file_missing_file_same_error(self) -> None:
+        # Отсутствующий файл: прежний TaskSpecError «cannot read spec file».
+        with self.assertRaises(task_spec.TaskSpecError) as ctx:
+            task_spec.load_spec_file(Path("no-such-spec-file.json"))
+        self.assertIn("cannot read spec file", str(ctx.exception))
+        self.assertIn("FileNotFoundError", str(ctx.exception))
 
 
 if __name__ == "__main__":
