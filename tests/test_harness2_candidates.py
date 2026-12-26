@@ -325,8 +325,9 @@ class Harness2Test(unittest.TestCase):
         self.assertNotEqual(candidate_calls[0]["out"], candidate_calls[1]["out"])
         for call in candidate_calls:
             self.assertTrue(call["prompt"].startswith("do the task"))
-        self.assertNotIn("tests first", candidate_calls[0]["prompt"])
-        self.assertIn("tests first", candidate_calls[1]["prompt"])
+        by_route = {c["route"]: c for c in candidate_calls}
+        self.assertNotIn("tests first", by_route["cand-a"]["prompt"])
+        self.assertIn("tests first", by_route["cand-b"]["prompt"])
 
         # Assembler: отдельный вызов, видит оба кандидата, не кандидат сам.
         assembler_calls = [call for call in calls if "Harness² assembler" in call["prompt"]]
@@ -1191,3 +1192,140 @@ class Harness2Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class Harness2ParallelTest(Harness2Test):
+    def test_candidates_run_in_parallel_and_recorded_in_deterministic_order(self) -> None:
+        import threading
+        import time
+
+        calls: list[dict] = []
+        started: dict[str, float] = {}
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake(
+            route_cfg: dict,
+            *,
+            prompt: str,
+            base: Path,
+            workspace: Path,
+            out_dir: Path,
+            timeout: int,
+            image: str,
+            reset: bool = True,
+            deadline: float | None = None,
+            route_id: str = "",
+            seed: int | None = None,
+        ) -> dict:
+            workspace = Path(workspace)
+            if reset or not workspace.exists():
+                run_chain.reset_workspace(base, workspace)
+            name = route_cfg["name"]
+            calls.append({"route": name, "prompt": prompt, "workspace": workspace, "out": Path(out_dir)})
+            if "Harness² assembler" in prompt:
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: A\nok", encoding="utf-8"
+                )
+            else:
+                started[name] = time.monotonic()
+                # Оба кандидата должны дойти сюда параллельно, иначе барьер таймаутится.
+                barrier.wait(timeout=5)
+                (workspace / f"{name}.txt").write_text(f"work by {name}\n", encoding="utf-8")
+            return {"route": route_cfg["name"], "exit": 0, "error": None}
+
+        self.assertEqual(self.run_main(fake), 0)
+        candidate_calls = [c for c in calls if c["route"] in ("cand-a", "cand-b")]
+        self.assertEqual({c["route"] for c in candidate_calls}, {"cand-a", "cand-b"})
+        self.assertEqual(set(started), {"cand-a", "cand-b"})
+        meta = self.read_meta()
+        cand_attempts = [a for a in meta["attempts"] if a.get("kind") == "candidate"]
+        # Детерминированный порядок записи (A,B), не порядок завершения.
+        self.assertEqual([a["candidate"] for a in cand_attempts], ["A", "B"])
+        self.assertEqual([a["route"] for a in cand_attempts], ["cand-a", "cand-b"])
+        # Финальный артефакт не меняется форматом.
+        self.assertTrue((self.run_dir() / "A" / "patch.diff").is_file())
+        self.assertTrue((self.run_dir() / "B" / "patch.diff").is_file())
+        self.assertTrue((self.run_dir() / "assembler" / "decision.md").is_file())
+
+    def test_one_candidate_failure_fails_closed_but_both_executed(self) -> None:
+        calls: list[dict] = []
+
+        def fake(
+            route_cfg: dict,
+            *,
+            prompt: str,
+            base: Path,
+            workspace: Path,
+            out_dir: Path,
+            timeout: int,
+            image: str,
+            reset: bool = True,
+            deadline: float | None = None,
+            route_id: str = "",
+            seed: int | None = None,
+        ) -> dict:
+            workspace = Path(workspace)
+            if reset or not workspace.exists():
+                run_chain.reset_workspace(base, workspace)
+            name = route_cfg["name"]
+            calls.append({"route": name, "prompt": prompt})
+            if "Harness² assembler" in prompt:
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: A\nok", encoding="utf-8"
+                )
+                return {"route": name, "exit": 0, "error": None}
+            if name == "cand-b":
+                return {"route": name, "exit": 1, "error": "boom"}
+            (workspace / f"{name}.txt").write_text(f"work by {name}\n", encoding="utf-8")
+            return {"route": name, "exit": 0, "error": None}
+
+        rc = self.run_main(fake)
+        self.assertEqual(rc, 2)
+        meta = self.read_meta()
+        self.assertEqual(meta["status"], "failed")
+        self.assertIn("harness2:", meta["error"])
+        # Оба кандидата реально запускались параллельно/в одном батче.
+        candidate_calls = [c for c in calls if c["route"] in ("cand-a", "cand-b")]
+        self.assertEqual({c["route"] for c in candidate_calls}, {"cand-a", "cand-b"})
+        # Контракт fail-closed: итог не публикуется при неполном/невалидном наборе.
+        self.assertFalse((self.out / "patch.diff").exists())
+
+    def test_one_candidate_missing_patch_fails_closed_after_parallel_run(self) -> None:
+        """Падение одного кандидата (без патча) -> assembler получает неполный набор,
+        валидация run-dir fail-closed (контракт run_chain)."""
+
+        def fake(
+            route_cfg: dict,
+            *,
+            prompt: str,
+            base: Path,
+            workspace: Path,
+            out_dir: Path,
+            timeout: int,
+            image: str,
+            reset: bool = True,
+            deadline: float | None = None,
+            route_id: str = "",
+            seed: int | None = None,
+        ) -> dict:
+            workspace = Path(workspace)
+            if reset or not workspace.exists():
+                run_chain.reset_workspace(base, workspace)
+            name = route_cfg["name"]
+            if "Harness² assembler" in prompt:
+                # assembler не должен спасать невалидный набор кандидатов.
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: A\nok", encoding="utf-8"
+                )
+                return {"route": name, "exit": 0, "error": None}
+            if name == "cand-a":
+                # Успех без изменений невозможен тут; имитируем crash/ошибку до патча.
+                return {"route": name, "exit": 2, "error": "candidate crashed"}
+            (workspace / f"{name}.txt").write_text(f"work by {name}\n", encoding="utf-8")
+            return {"route": name, "exit": 0, "error": None}
+
+        rc = self.run_main(fake)
+        self.assertEqual(rc, 2)
+        meta = self.read_meta()
+        self.assertEqual(meta["status"], "failed")
+        # Причина — fail-closed валидация harness2 (нет валидного патча/набора).
+        self.assertTrue(meta["error"].startswith("harness2:"))

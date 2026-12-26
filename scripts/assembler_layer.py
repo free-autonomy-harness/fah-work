@@ -300,8 +300,8 @@ def validate_candidates(
                 f"{TASK_KINDS}, got {kind!r}"
             )
 
-    if a.model.strip() == b.model.strip():
-        raise AssemblerLayerError("candidates must use different models")
+    # Модели могут совпадать (одно-модельная цепь, напр. nemotron): различие
+    # кандидатов задают стратегия и память, а выбор — детерминированный ранг.
     if a.strategy.strip() == b.strategy.strip():
         raise AssemblerLayerError("candidates must use different strategies")
     if _input_fingerprint(a) != _input_fingerprint(b):
@@ -376,8 +376,7 @@ def validate_outcomes(
     ordered = (by_name["A"], by_name["B"])
     for outcome in ordered:
         _validate_outcome(outcome)
-    if ordered[0].model.strip() == ordered[1].model.strip():
-        raise AssemblerLayerError("candidates must use different models")
+    # Single-model mode is allowed (same as harness2/run_chain contract).
     if ordered[0].strategy.strip() == ordered[1].strategy.strip():
         raise AssemblerLayerError("candidates must use different strategies")
     return ordered
@@ -439,6 +438,61 @@ def _validate_timeout(timeout: float | None) -> None:
         raise AssemblerLayerError(
             "timeout must be a finite positive number or None"
         )
+
+
+def run_parallel_ordered(
+    items: Sequence[Any],
+    run_one: Callable[[Any], Any],
+    *,
+    max_workers: int = 2,
+    timeout: float | None = None,
+) -> list[Any]:
+    """Run items in parallel and return results in the original input order.
+
+    All items are submitted before any result is collected. ``max_workers``
+    bounds concurrency (defaults to 2, the Harness² candidate count). This is
+    the shared parallel-execution contract used by run_chain candidate runs and
+    by the higher-level candidate helpers in this module.
+
+    Every completed future is collected before an executor error is surfaced,
+    so one candidate's exception does not discard another candidate's result.
+    Executor exceptions are wrapped into AssemblerLayerError (fail-closed).
+    """
+    _validate_timeout(timeout)
+    if not callable(run_one):
+        raise AssemblerLayerError("executor must be callable")
+    ordered = list(items)
+    if not ordered:
+        return []
+    workers = max(1, min(int(max_workers), len(ordered)))
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="candidate")
+    try:
+        futures = [pool.submit(run_one, item) for item in ordered]
+        _, not_done = wait(futures, timeout=timeout)
+        if not_done:
+            unfinished = [str(i) for i, future in enumerate(futures) if future in not_done]
+            raise AssemblerLayerError(
+                f"items did not finish within {timeout} seconds: "
+                + ", ".join(unfinished)
+            )
+        results: list[Any] = []
+        errors: list[tuple[int, BaseException]] = []
+        for idx, future in enumerate(futures):
+            try:
+                results.append(future.result())
+            except BaseException as exc:  # noqa: BLE001 - collect all before surfacing
+                errors.append((idx, exc))
+                results.append(None)
+        if errors:
+            idx, exc = errors[0]
+            detail = str(exc).strip()[:200] or type(exc).__name__
+            failed = ", ".join(str(i) for i, _ in errors)
+            raise AssemblerLayerError(
+                f"executor failed for item(s) {failed}: {detail}"
+            ) from exc
+        return results
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _collect_candidates(
@@ -700,11 +754,8 @@ def _validate_assembler(
         raise AssemblerLayerError("assembler text must be a string")
     _patch_bytes(assembler.patch, "assembler")
     if assembler.model is not None:
-        model = _non_empty_str(assembler.model, "assembler model")
-        if model in {outcome.model.strip() for outcome in ordered}:
-            raise AssemblerLayerError(
-                "assembler model must differ from both candidate models"
-            )
+        _non_empty_str(assembler.model, "assembler model")
+        # Single-model mode is allowed: assembler model may match candidates.
     if assembler.strategy is not None:
         _non_empty_str(assembler.strategy, "assembler strategy")
 
