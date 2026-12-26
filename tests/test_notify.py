@@ -817,5 +817,46 @@ class GitleaksFeedbackTest(unittest.TestCase):
         self.assertIn('"line": null', state)
 
 
+class HandlerErrorRedactTest(unittest.TestCase):
+    """Fatal-хендлер main() и error-хендлер integrations_dispatch: секрет -> ***.
+
+    Мутационный аудит: снятие redact из этих двух except-веток выживало весь
+    test_notify. Сентинелы собираются в runtime из частей (gitleaks сканирует
+    added lines), а redact матчит значения env *_TOKEN/_KEY/_SECRET.
+    """
+
+    TOKEN_LIKE = "ghp_" + "f" * 36
+
+    def test_fatal_handler_redacts_secret_on_stderr(self) -> None:
+        """Исключение из _main() с секретом в тексте: в stderr ***, без секрета."""
+        boom = RuntimeError(f"boom secret={self.TOKEN_LIKE}")
+        with mock.patch.object(notify, "_main", side_effect=boom), mock.patch.object(
+            notify, "kick_core_dispatch"
+        ), mock.patch.dict(
+            os.environ, {"GH_TOKEN": self.TOKEN_LIKE}, clear=True
+        ), mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+            self.assertEqual(notify.main(), 0)
+        stderr = fake_err.getvalue()
+        self.assertIn("[notify] fatal: RuntimeError: boom secret=", stderr)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.TOKEN_LIKE, stderr)
+
+    def test_integrations_dispatch_error_redacts_secret_on_stderr(self) -> None:
+        """Сетевая ошибка dispatch с секретом: в stderr ***, без секрета."""
+        error = urllib.error.URLError(f"credential {self.TOKEN_LIKE} rejected")
+        with mock.patch("urllib.request.urlopen", side_effect=error), mock.patch.dict(
+            os.environ, {"INTEGRATIONS_GH_TOKEN": self.TOKEN_LIKE}, clear=False
+        ), mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+            self.assertFalse(
+                notify.integrations_dispatch(
+                    "o/fah-connection", "t", {"event_type": notify.INTEGRATIONS_EVENT_TYPE}
+                )
+            )
+        stderr = fake_err.getvalue()
+        self.assertIn("[notify] integrations dispatch error:", stderr)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.TOKEN_LIKE, stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
