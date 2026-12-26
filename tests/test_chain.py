@@ -2487,7 +2487,7 @@ class ChainTest(unittest.TestCase):
             meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["status"], "success")
             self.assertEqual(meta["route"], "second")
-            self.assertEqual(meta["files"], ["README.md", "harness-state.json"])
+            self.assertEqual(meta["files"], ["README.md"])  # harness-state.json — служебный, не в патче
             self.assertIn("finished", (out / "patch.diff").read_text(encoding="utf-8"))
             self.assertEqual(len(meta["attempts"]), 4)  # 2 preflight + 2 main routes
 
