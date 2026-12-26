@@ -2577,6 +2577,217 @@ class ChainTest(unittest.TestCase):
             self.assertIn("finished", (out / "patch.diff").read_text(encoding="utf-8"))
             self.assertEqual(len(meta["attempts"]), 4)  # 2 preflight + 2 main routes
 
+    def test_run_route_failure_usage_error_is_redacted(self) -> None:
+        """Read-only redact-аудит: failure из usage-<route>.json редактируется.
+
+        usage-<route>.json пишет агент/провайдер (agent/provider-controlled):
+        failure попадает в "exit {code}: {failure}" -> attempt["error"] ->
+        meta["attempts"], а артефакт уходит в upload if: always(). Секрет
+        (значение NVIDIA_API_KEY из окружения) не должен доехать до meta.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            (out / "usage-only.json").write_text(
+                json.dumps(
+                    {
+                        "failure": "upstream 401: key supersecret1 revoked",
+                        "api_calls": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            route = {"name": "only", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain, "run_streaming") as streaming:
+                streaming.return_value = subprocess.CompletedProcess(
+                    args=[], returncode=1, stdout=stdout, stderr="boom",
+                )
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(attempt["exit"], 1)
+            self.assertIn("upstream 401", attempt["error"])
+            self.assertNotIn("supersecret1", attempt["error"])
+            self.assertIn("***", attempt["error"])
+            self.assertNotIn("supersecret1", json.dumps(attempt))
+
+    def test_main_verify_failure_error_is_redacted(self) -> None:
+        """Read-only redact-аудит: verify-stderr с секретом не едет в meta.json.
+
+        Хвост stderr verify-команды (до 2000 симв.) попадает в
+        attempt["error"] -> meta["attempts"], а артефакт уходит в upload
+        if: always(). Ошибка гейта редактируется до записи (как handoff :2352).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+
+            def fake_make_patch(base, workspace, patch_path):
+                patch_path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+                return patch_path, ["README.md"]
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
+                "--verify-json",
+                json.dumps([{"name": "npm test", "run": "npm test", "timeout_seconds": 60}]),
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(
+                        run_chain, "run_route",
+                        return_value={"route": "only", "exit": 0, "error": None},
+                    ), mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch), \
+                    mock.patch.object(
+                        run_chain, "verify_patch",
+                        return_value=[{
+                            "name": "npm test", "ok": False, "duration_s": 0.1,
+                            "error": "remote: Support ID: supersecret1",
+                        }],
+                    ), mock.patch.object(
+                        run_chain, "call_orchestrated_subagent",
+                        side_effect=lambda *args, **kwargs: {
+                            "status": "completed",
+                            "result": "PASS" if kwargs["kind"] == "review" else "findings",
+                        },
+                    ):
+                self.assertEqual(run_chain._main(argv), 1)
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            route_attempt = next(a for a in meta["attempts"] if a.get("kind") == "route")
+            self.assertEqual(route_attempt["exit"], 0)
+            self.assertIn("verify failed", str(route_attempt["error"]))
+            self.assertNotIn("supersecret1", str(route_attempt["error"]))
+            self.assertIn("***", str(route_attempt["error"]))
+            self.assertNotIn("supersecret1", (out / "meta.json").read_text(encoding="utf-8"))
+
+    def test_main_explore_failure_error_is_redacted(self) -> None:
+        """Read-only redact-аудит: explore-ошибка субагента редактируется.
+
+        explore.error приходит от orchestrated-субагента (модель-управляемый
+        текст), попадает в attempts -> meta.json артефакта (if: always()).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+
+            def fake_make_patch(base, workspace, patch_path):
+                patch_path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+                return patch_path, ["README.md"]
+
+            def fake_subagent(workspace, out_dir, *, kind, **kwargs):
+                if kind == "explore":
+                    # Ошибка субагента несет секрет-подобную строку из env.
+                    return {"status": "failed", "result": "", "error": "key supersecret1 rejected"}
+                return {"status": "completed", "result": "PASS"}
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(
+                        run_chain, "run_route",
+                        return_value={"route": "only", "exit": 0, "error": None},
+                    ), mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch), \
+                    mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=fake_subagent):
+                self.assertEqual(run_chain._main(argv), 0)
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            explore = next(a for a in meta["attempts"] if a.get("kind") == "explore")
+            self.assertIn("explore subagent failed", explore["error"])
+            self.assertNotIn("supersecret1", explore["error"])
+            self.assertIn("***", explore["error"])
+            self.assertNotIn("supersecret1", (out / "meta.json").read_text(encoding="utf-8"))
+
+    def test_harness2_candidate_meta_error_is_redacted(self) -> None:
+        """Read-only redact-аудит: финальная страховка meta["error"] в
+        run_harness2_candidate перед записью meta.json.
+
+        ChainError из run_route (git/rsync stderr[-2000:] с секретом) ловится
+        в attempt["error"] -> meta["error"] -> meta.json кандидата, а артефакт
+        уходит в upload if: always(). Перед записью meta.json финальный redact
+        обязан вычистить секрет (значение NVIDIA_API_KEY из окружения).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "cand"
+            candidate = {
+                "name": "cand-a",
+                "route": {
+                    "name": "only",
+                    "provider": "nvidia",
+                    "model": run_chain.NVIDIA_NEMOTRON,
+                    "key_env": "NVIDIA_API_KEY",
+                },
+                "strategy": "direct",
+            }
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+                    mock.patch.object(
+                        run_chain, "run_route",
+                        side_effect=run_chain.ChainError("rsync err: supersecret1"),
+                    ):
+                result = run_chain.run_harness2_candidate(
+                    candidate,
+                    prompt="p",
+                    base=root / "base",
+                    workspace=root / "ws",
+                    out_dir=out_dir,
+                    timeout=10,
+                    image="img",
+                    deadline=None,
+                    seed=None,
+                    verify_checks=[],
+                    target="sandbox",
+                )
+            meta_path = out_dir / "meta.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertIn("rsync err", meta["error"])
+            self.assertNotIn("supersecret1", meta["error"])
+            self.assertIn("***", meta["error"])
+            self.assertEqual(meta["error"], result["meta"]["error"])
+            self.assertNotIn("supersecret1", meta_path.read_text(encoding="utf-8"))
+
     def test_failed_explore_does_not_block_main_route(self) -> None:
         # Live-кейс review-fix: explore-субагент висит до deadline и раньше
         # убивал маршрут целиком (main не вызывался). Теперь провал explore
