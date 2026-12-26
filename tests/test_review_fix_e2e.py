@@ -676,11 +676,26 @@ class ReviewFixWiringTest(unittest.TestCase):
         )
         self.assertEqual(
             set(job["secrets"]),
-            {"APP_ID", "APP_PRIVATE_KEY", "NVIDIA_API_KEY", "SUBQ_API_KEY"},
+            {
+                "APP_ID",
+                "APP_PRIVATE_KEY",
+                "NVIDIA_API_KEY",
+                *(f"NVIDIA_API_KEY_{i}" for i in range(1, 16, 2)),
+                "SUBQ_API_KEY",
+                *(f"SUBQ_API_KEY_{i}" for i in range(2, 17)),
+            },
         )
         self.assertEqual(
             job["permissions"], {"contents": "read", "actions": "read"}
         )
+
+    def test_agent_run_passes_explicit_allowlist_without_secret_dump(self) -> None:
+        secrets = self.doc["jobs"]["agent-run"]["secrets"]
+        for name, value in secrets.items():
+            if name.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY")):
+                self.assertEqual(value, f"${{{{ secrets.{name} }}}}", name)
+        for forbidden in ("toJSON(secrets)", "toJson(secrets)"):
+            self.assertNotIn(forbidden, self.text)
 
     def test_agent_run_never_passes_token_or_raw_secrets(self) -> None:
         job = self.doc["jobs"]["agent-run"]

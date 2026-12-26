@@ -37,16 +37,90 @@ on:
         required: false
       NVIDIA_API_KEY:
         description: >
-          Модельный ключ NVIDIA для цепочки (обычно `secrets: inherit`).
+          Одиночный ключ NVIDIA (Q1 alias из fah.config.yml; legacy-путь
+          agent.yml, где слот уже резолвит вызывающий). Вместе с нечётными
+          NVIDIA_API_KEY_1/3/5… образует явный allowlist для selector'а
+          scripts/key_slots.py select-queue --queue issue; пустая очередь --
+          fail-closed. Значения не логируются.
+        required: false
+      NVIDIA_API_KEY_1:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 1).
+        required: false
+      NVIDIA_API_KEY_3:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 3).
+        required: false
+      NVIDIA_API_KEY_5:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 5).
+        required: false
+      NVIDIA_API_KEY_7:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 7).
+        required: false
+      NVIDIA_API_KEY_9:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 9).
+        required: false
+      NVIDIA_API_KEY_11:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 11).
+        required: false
+      NVIDIA_API_KEY_13:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 13).
+        required: false
+      NVIDIA_API_KEY_15:
+        description: Явный allowlist NVIDIA Q1 (нечётный индекс 15).
         required: false
       SUBQ_API_KEY:
         description: >
-          Ключ direct-провайдера subq. Цепочка (scripts/model_chain.json) содержит
-          только nemotron-super-vl-nvidia и требует NVIDIA_API_KEY; SubQ-маршрута
-          в боевой цепочке нет. SUBQ_API_KEY опционален: нужен только для прямых
-          subq-маршрутов (direct-провайдер в run_chain.py), не является
-          первым/обязательным маршрутом цепочки.
-          Вызывающий передаёт его явным именем (agent.yml/review-fix.yml).
+          Ключ direct-провайдера subq (опционален). Цепочка
+          (scripts/model_chain.json) содержит только nemotron-super-vl-nvidia
+          и требует NVIDIA_API_KEY; SubQ-маршрута в боевой цепочке нет.
+          SUBQ_API_KEY нужен только для прямых subq-маршрутов
+          (direct-провайдер в run_chain.py), не является первым/обязательным
+          маршрутом цепочки. Вместе с SUBQ_API_KEY_2..16 образует явный
+          allowlist для selector'а scripts/key_slots.py select-queue --queue subq.
+        required: false
+      SUBQ_API_KEY_2:
+        description: Явный allowlist SubQ (индекс 2).
+        required: false
+      SUBQ_API_KEY_3:
+        description: Явный allowlist SubQ (индекс 3).
+        required: false
+      SUBQ_API_KEY_4:
+        description: Явный allowlist SubQ (индекс 4).
+        required: false
+      SUBQ_API_KEY_5:
+        description: Явный allowlist SubQ (индекс 5).
+        required: false
+      SUBQ_API_KEY_6:
+        description: Явный allowlist SubQ (индекс 6).
+        required: false
+      SUBQ_API_KEY_7:
+        description: Явный allowlist SubQ (индекс 7).
+        required: false
+      SUBQ_API_KEY_8:
+        description: Явный allowlist SubQ (индекс 8).
+        required: false
+      SUBQ_API_KEY_9:
+        description: Явный allowlist SubQ (индекс 9).
+        required: false
+      SUBQ_API_KEY_10:
+        description: Явный allowlist SubQ (индекс 10).
+        required: false
+      SUBQ_API_KEY_11:
+        description: Явный allowlist SubQ (индекс 11).
+        required: false
+      SUBQ_API_KEY_12:
+        description: Явный allowlist SubQ (индекс 12).
+        required: false
+      SUBQ_API_KEY_13:
+        description: Явный allowlist SubQ (индекс 13).
+        required: false
+      SUBQ_API_KEY_14:
+        description: Явный allowlist SubQ (индекс 14).
+        required: false
+      SUBQ_API_KEY_15:
+        description: Явный allowlist SubQ (индекс 15).
+        required: false
+      SUBQ_API_KEY_16:
+        description: Явный allowlist SubQ (индекс 16).
         required: false
 
 permissions:
@@ -174,6 +248,59 @@ jobs:
             --spec out/task-spec.input.json \
             --out-dir out \
             --expected-owner "$EXPECTED_OWNER" >> "$GITHUB_OUTPUT"
+
+      # A-37: явный allowlist NVIDIA-секретов Q1 (base + нечётные _1..15),
+      # дамп всех секретов не используется. Selector по контракту
+      # scripts/key_slots.py отдаёт в $GITHUB_OUTPUT только ИМЯ ключа
+      # (alias из fah.config.yml приоритетен, иначе стабильная ротация по
+      # дискриминатору); пустая очередь -- fail-closed, без fallback на
+      # другую очередь.
+      - name: Select NVIDIA key (Q1 issue queue)
+        id: nvidia-key
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+          DISCRIMINATOR: ${{ steps.validate.outputs.issue || steps.validate.outputs.pr || github.run_id }}
+        run: python3 work/scripts/key_slots.py select-queue --queue issue --discriminator "$DISCRIMINATOR" --config work/fah.config.yml
+
+      # SubQ -- опциональный direct-провайдер (боевая цепочка -- только
+      # nemotron-super-vl-nvidia), поэтому пустая SubQ-очередь не роняет
+      # прогон: selector отдаёт пустое имя, downstream получает пустой
+      # SUBQ_API_KEY. Явный allowlist, никаких значений в логах/outputs.
+      - name: Select SubQ key (optional direct provider)
+        id: subq-key
+        env:
+          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
+          SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}
+          SUBQ_API_KEY_4: ${{ secrets.SUBQ_API_KEY_4 }}
+          SUBQ_API_KEY_5: ${{ secrets.SUBQ_API_KEY_5 }}
+          SUBQ_API_KEY_6: ${{ secrets.SUBQ_API_KEY_6 }}
+          SUBQ_API_KEY_7: ${{ secrets.SUBQ_API_KEY_7 }}
+          SUBQ_API_KEY_8: ${{ secrets.SUBQ_API_KEY_8 }}
+          SUBQ_API_KEY_9: ${{ secrets.SUBQ_API_KEY_9 }}
+          SUBQ_API_KEY_10: ${{ secrets.SUBQ_API_KEY_10 }}
+          SUBQ_API_KEY_11: ${{ secrets.SUBQ_API_KEY_11 }}
+          SUBQ_API_KEY_12: ${{ secrets.SUBQ_API_KEY_12 }}
+          SUBQ_API_KEY_13: ${{ secrets.SUBQ_API_KEY_13 }}
+          SUBQ_API_KEY_14: ${{ secrets.SUBQ_API_KEY_14 }}
+          SUBQ_API_KEY_15: ${{ secrets.SUBQ_API_KEY_15 }}
+          SUBQ_API_KEY_16: ${{ secrets.SUBQ_API_KEY_16 }}
+          DISCRIMINATOR: ${{ steps.validate.outputs.issue || steps.validate.outputs.pr || github.run_id }}
+        run: |
+          set -euo pipefail
+          if python3 work/scripts/key_slots.py select-queue --queue subq --discriminator "$DISCRIMINATOR" --config work/fah.config.yml; then
+            exit 0
+          fi
+          echo "select-queue: no SubQ key in allowlist; direct subq routes disabled"
+          echo "name=" >> "$GITHUB_OUTPUT"
 
       # Источник токена решается до любых App-вызовов: явный TASK_TOKEN
       # вызывающего приоритетен; иначе App нужен для write-scope или чужого
@@ -346,12 +473,14 @@ jobs:
             --out-dir out
 
       # Issue-прогон идёт прежней цепочкой: run_agent.sh -> run_chain.py.
-      # Ключ слота вызывающий резолвит сам (как plan в agent.yml) и передаёт
-      # уже как NVIDIA_API_KEY; шаблон не подменяет отсутствующий ключ.
-      # Цепочка (scripts/model_chain.json) -- только nemotron-super-vl-nvidia
-      # и требует NVIDIA_API_KEY. SUBQ_API_KEY опционален: нужен только для
-      # прямых subq-маршрутов (direct-провайдер), не является
-      # первым/обязательным маршрутом цепочки.
+      # Ключ выбирает шаг Select NVIDIA key из явного allowlist через
+      # key_slots.py; в env цепочки попадает только выбранный секрет по имени
+      # (alias из fah.config.yml сохраняет прежнее поведение agent.yml,
+      # пустая очередь -- fail-closed). Цепочка (scripts/model_chain.json) --
+      # только nemotron-super-vl-nvidia и требует NVIDIA_API_KEY.
+      # SUBQ_API_KEY опционален: нужен только для прямых subq-маршрутов
+      # (direct-провайдер в run_chain.py), не является первым/обязательным
+      # маршрутом цепочки.
       - name: Run agent chain (issue)
         id: chain_issue
         if: steps.validate.outputs.kind == 'issue'
@@ -359,8 +488,8 @@ jobs:
           TARGET: ${{ steps.validate.outputs.repo_name }}
           ISSUE: ${{ steps.validate.outputs.issue }}
           BASE_SHA: ${{ steps.validate.outputs.base_sha }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          SUBQ_API_KEY: ${{ secrets[steps.subq-key.outputs.name] }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           HERMES_TIMEOUT_SECONDS: "3600"
           HARNESS_CHAIN_BUDGET_SECONDS: ${{ vars.HARNESS_CHAIN_BUDGET_SECONDS || '19800' }}
@@ -462,8 +591,8 @@ jobs:
           TARGET: ${{ steps.validate.outputs.repo_name }}
           BASE_SHA: ${{ steps.validate.outputs.base_sha }}
           HEAD_SHA: ${{ steps.validate.outputs.head_sha }}
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-          SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          SUBQ_API_KEY: ${{ secrets[steps.subq-key.outputs.name] }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           HERMES_TIMEOUT_SECONDS: "3600"
           HARNESS_CHAIN_BUDGET_SECONDS: ${{ steps.budget.outputs.budget }}

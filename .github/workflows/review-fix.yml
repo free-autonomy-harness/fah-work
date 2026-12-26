@@ -505,5 +505,31 @@ jobs:
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      # A-37: явный allowlist секретов, дамп всех секретов не используется.
+      # Выбор ИМЕНИ делает task-runner через scripts/key_slots.py
+      # select-queue; в логи и outputs попадает только имя, никогда значение.
       NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+      NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+      NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+      NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+      NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+      NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+      NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+      NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
       SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
+      SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
+      SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}
+      SUBQ_API_KEY_4: ${{ secrets.SUBQ_API_KEY_4 }}
+      SUBQ_API_KEY_5: ${{ secrets.SUBQ_API_KEY_5 }}
+      SUBQ_API_KEY_6: ${{ secrets.SUBQ_API_KEY_6 }}
+      SUBQ_API_KEY_7: ${{ secrets.SUBQ_API_KEY_7 }}
+      SUBQ_API_KEY_8: ${{ secrets.SUBQ_API_KEY_8 }}
+      SUBQ_API_KEY_9: ${{ secrets.SUBQ_API_KEY_9 }}
+      SUBQ_API_KEY_10: ${{ secrets.SUBQ_API_KEY_10 }}
+      SUBQ_API_KEY_11: ${{ secrets.SUBQ_API_KEY_11 }}
+      SUBQ_API_KEY_12: ${{ secrets.SUBQ_API_KEY_12 }}
+      SUBQ_API_KEY_13: ${{ secrets.SUBQ_API_KEY_13 }}
+      SUBQ_API_KEY_14: ${{ secrets.SUBQ_API_KEY_14 }}
+      SUBQ_API_KEY_15: ${{ secrets.SUBQ_API_KEY_15 }}
+      SUBQ_API_KEY_16: ${{ secrets.SUBQ_API_KEY_16 }}
