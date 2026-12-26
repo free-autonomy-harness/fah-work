@@ -735,6 +735,133 @@ class ExtractionFlowTest(unittest.TestCase):
                 )
 
 
+class VerifiedOutcomeGateTest(unittest.TestCase):
+    """T123: уроки извлекаются только из прогона с подтверждённым verify.
+
+    Guard fail-closed: пустой verify_evidence или любая проверка с
+    ok != True — ExtractError до вызова модели и до записи draft.json.
+    """
+
+    def _extract(self, root: Path, artifact: Path):
+        stub = NIMStub(json.dumps({"lessons": [valid_lesson()]}))
+        original = extractor.post_json
+        extractor.post_json = stub
+        try:
+            return stub, extractor.extract_lesson(
+                run_id=RUN_ID,
+                artifact_dir=artifact,
+                out_path=root / "draft.json",
+                quarantine_dir=root / "quarantine",
+                api_key="test-key",
+            )
+        finally:
+            extractor.post_json = original
+
+    def test_unit_gate_semantics(self) -> None:
+        base = [{"name": "unit-tests", "ok": True, "duration_s": 1.0, "error": None}]
+        self.assertIsNone(extractor._require_confirmed_outcome(
+            {"verify_evidence": base}
+        ))
+        # Пустой/отсутствующий/замусоренный verify_evidence — fail-closed.
+        for facts in ({}, {"verify_evidence": []}, {"verify_evidence": None},
+                      {"verify_evidence": ["not-a-dict", 7]}):
+            with self.subTest(facts=facts):
+                with self.assertRaises(extractor.ExtractError):
+                    extractor._require_confirmed_outcome(facts)
+
+    def test_missing_verify_evidence_is_fail_closed(self) -> None:
+        meta = json.loads(json.dumps(META))
+        for attempt in meta["attempts"]:
+            attempt.pop("verify", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root, meta=meta)
+            original = extractor.post_json
+            extractor.post_json = lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("model must not be called without verify evidence")
+            )
+            try:
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        artifact_dir=artifact,
+                        out_path=root / "draft.json",
+                        quarantine_dir=root / "quarantine",
+                        api_key="test-key",
+                    )
+            finally:
+                extractor.post_json = original
+            self.assertFalse((root / "draft.json").exists())
+
+    def test_failed_verify_check_is_fail_closed(self) -> None:
+        meta = json.loads(json.dumps(META))
+        meta["attempts"][1]["verify"] = [
+            {"name": "unit-tests", "ok": True, "duration_s": 1.0, "error": None},
+            {"name": "lint", "ok": False, "duration_s": 0.5,
+             "error": "3 errors"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root, meta=meta)
+            original = extractor.post_json
+            extractor.post_json = lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("model must not be called when verify failed")
+            )
+            try:
+                with self.assertRaises(extractor.ExtractError) as ctx:
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        artifact_dir=artifact,
+                        out_path=root / "draft.json",
+                        quarantine_dir=root / "quarantine",
+                        api_key="test-key",
+                    )
+            finally:
+                extractor.post_json = original
+            self.assertIn("lint", str(ctx.exception))
+            self.assertFalse((root / "draft.json").exists())
+
+    def test_confirmed_verify_writes_draft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            stub, report = self._extract(root, artifact)
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["lessons"][0]["source_run"], f"run-{RUN_ID}")
+        self.assertEqual(report["lesson_count"], 1)
+        # Позитивный путь: guard пропустил прогон с verify ok=True.
+        self.assertEqual(len(stub.payloads), 1)
+
+    def test_gate_runs_before_facts_out_model_call_order(self) -> None:
+        """Guard стоит до prompt/модели, но facts_out уже записан."""
+        meta = json.loads(json.dumps(META))
+        for attempt in meta["attempts"]:
+            attempt.pop("verify", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root, meta=meta)
+            facts_out = root / "facts.json"
+            original = extractor.post_json
+            extractor.post_json = lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("model must not be called")
+            )
+            try:
+                with self.assertRaises(extractor.ExtractError):
+                    extractor.extract_lesson(
+                        run_id=RUN_ID,
+                        artifact_dir=artifact,
+                        out_path=root / "draft.json",
+                        quarantine_dir=root / "quarantine",
+                        facts_out=facts_out,
+                        api_key="test-key",
+                    )
+            finally:
+                extractor.post_json = original
+            # facts_out пишется до guard'а (diagnostic first), draft — нет.
+            self.assertTrue(facts_out.exists())
+            self.assertFalse((root / "draft.json").exists())
+
+
 class NvidiaPayloadTest(unittest.TestCase):
     def test_payload_has_model_max_tokens_and_strict_instruction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
