@@ -217,20 +217,119 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
             "${{ steps.key-slot.outputs.timeout }}",
         )
 
-    def test_secret_lookup_uses_resolved_slot_and_fails_closed(self) -> None:
+    def test_secret_lookup_uses_dynamic_queue_selector_and_fails_closed(self) -> None:
         steps = self.doc["jobs"]["agent"]["steps"]
         run_step = next(s for s in steps if s.get("name") == "Run Hermes model chain")
         env = run_step["env"]
+        # T107: ключ приходит из селектора очереди Q1 (динамическое имя
+        # секрета), а не из ручного слота NVIDIA_API_KEY_<slot>.
         self.assertEqual(
             env["SLOT_KEY"],
-            "${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] }}",
+            "${{ secrets[steps.nvidia-key.outputs.name] }}",
         )
-        self.assertEqual(env["SINGLE_KEY"], "${{ secrets.NVIDIA_API_KEY }}")
         self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ needs.plan.outputs.slot }}")
         self.assertEqual(env["HARNESS_KEY_SLOTS"], "${{ needs.plan.outputs.slots }}")
         # Нет секрета слота → шаг падает, а не берёт чужой ключ.
         self.assertIn("fail-closed", run_step["run"])
         self.assertIn('exit 1', run_step["run"])
+
+    # T107: allowlist Q1 — base (legacy) + нечётные индексы 1..15 (MAX 16).
+    Q1_ALLOWLIST = [
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_1",
+        "NVIDIA_API_KEY_3",
+        "NVIDIA_API_KEY_5",
+        "NVIDIA_API_KEY_7",
+        "NVIDIA_API_KEY_9",
+        "NVIDIA_API_KEY_11",
+        "NVIDIA_API_KEY_13",
+        "NVIDIA_API_KEY_15",
+    ]
+
+    def test_agent_selects_q1_key_via_queue_selector(self) -> None:
+        # Exact selector command: queue issue, discriminator = issue,
+        # декларативный конфиг work/fah.config.yml.
+        step = next(s for s in self.doc["jobs"]["agent"]["steps"] if s.get("id") == "nvidia-key")
+        self.assertEqual(step["name"], "Select NVIDIA key (Q1 issue queue)")
+        run = step["run"]
+        self.assertIn("select-queue", run)
+        self.assertIn("--queue issue", run)
+        self.assertIn("--config work/fah.config.yml", run)
+        self.assertIn("--discriminator", run)
+        self.assertEqual(step["env"]["DISCRIMINATOR"], "${{ inputs.issue }}")
+
+    def test_agent_selector_env_is_explicit_q1_allowlist(self) -> None:
+        # Явный allowlist env: base + нечётные Q1; ни одного чётного (Q2)
+        # имени, ни одного toJSON(secrets)/ALL_SECRETS_JSON в workflow.
+        step = next(s for s in self.doc["jobs"]["agent"]["steps"] if s.get("id") == "nvidia-key")
+        env = step["env"]
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        self.assertEqual(sorted(env.keys()), sorted([*self.Q1_ALLOWLIST, "DISCRIMINATOR"]))
+        for name in self.Q1_ALLOWLIST:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        text = WF.read_text(encoding="utf-8")
+        self.assertNotIn("toJSON(secrets)", text)
+        self.assertNotIn("ALL_SECRETS_JSON", text)
+
+    def test_agent_chain_uses_dynamic_secret_name_only(self) -> None:
+        # Выбор ключа динамический: literal secrets.NVIDIA_API_KEY_<N>
+        # вне шага-селектора недопустим; в job env поимённого списка нет.
+        text = WF.read_text(encoding="utf-8")
+        selector = next(s for s in self.doc["jobs"]["agent"]["steps"] if s.get("id") == "nvidia-key")
+        selector_blob = json.dumps(selector)
+        for name in self.Q1_ALLOWLIST:
+            self.assertNotIn("${{ secrets.%s }}" % name, selector_blob.replace('${{ secrets.%s }}' % name, ""))
+        chain_env = next(
+            s for s in self.doc["jobs"]["agent"]["steps"]
+            if s.get("name") == "Run Hermes model chain"
+        )["env"]
+        self.assertNotIn("SINGLE_KEY", chain_env)
+        self.assertEqual(
+            chain_env["SLOT_KEY"],
+            "${{ secrets[steps.nvidia-key.outputs.name] }}",
+        )
+
+    def test_agent_selector_run_has_no_literal_secret_names(self) -> None:
+        # Селектор выбирает ключ динамически — литералов имён в run нет.
+        step = next(s for s in self.doc["jobs"]["agent"]["steps"] if s.get("id") == "nvidia-key")
+        for name in self.Q1_ALLOWLIST:
+            self.assertNotIn(name, step["run"])
+
+    def test_agent_empty_q1_fails_closed(self) -> None:
+        # Пустая Q1: select-queue завершается с ошибкой (код 1), так что шаг
+        # селектора красный без fallback; второй рубеж — пустой SLOT_KEY.
+        chain = next(
+            s for s in self.doc["jobs"]["agent"]["steps"]
+            if s.get("name") == "Run Hermes model chain"
+        )
+        self.assertIn("fail-closed", chain["run"])
+        self.assertIn("exit 1", chain["run"])
+        self.assertIn('[ -z "${SLOT_KEY:-}" ]', chain["run"])
+
+    def test_odd_even_partition_is_selector_not_slot_arithmetic(self) -> None:
+        # odd/even partition живёт в key_slots.py; workflow не содержит
+        # ручного `issue % N` выбора ключа. Слот в plan — только контракт
+        # сериализации (test_slot_step_computes_one_based_slot_in_plan).
+        selector = next(s for s in self.doc["jobs"]["agent"]["steps"] if s.get("id") == "nvidia-key")
+        self.assertNotIn("% SLOTS", selector["run"])
+        # В run-блоке chain-шага нет ручного слот-выбора ключа.
+        chain = next(
+            s for s in self.doc["jobs"]["agent"]["steps"]
+            if s.get("name") == "Run Hermes model chain"
+        )
+        self.assertNotIn('NVIDIA_API_KEY="${SINGLE_KEY', chain["run"])
+        self.assertNotIn('NVIDIA_API_KEY="$SLOT_KEY"', chain["run"].replace('export NVIDIA_API_KEY="$SLOT_KEY"', ""))
+
+    def test_pyyaml_installed_before_q1_selector(self) -> None:
+        # PyYAML обязателен для чтения work/fah.config.yml селектором и
+        # ставится до шага Select NVIDIA key (Q1 issue queue).
+        names = [s.get("name") for s in self.doc["jobs"]["agent"]["steps"]]
+        install = next(s for s in self.doc["jobs"]["agent"]["steps"] if s.get("name") == "Install PyYAML (key selector config)")
+        self.assertIn("PyYAML", install["run"])
+        self.assertLess(
+            names.index("Install PyYAML (key selector config)"),
+            names.index("Select NVIDIA key (Q1 issue queue)"),
+        )
 
     def test_only_selected_key_is_exposed_to_the_job(self) -> None:
         # job env не должен перечислять NVIDIA_API_KEY_1..N поимённо

@@ -49,7 +49,7 @@ on:
           - full
         default: shadow
       key_slot:
-        description: "P5.1: слот ключа 1..N (пусто = авто: issue % HARNESS_KEY_SLOTS, 0 → N; без issue — HARNESS_KEY_SLOT или 1). Обычно проставляет core/dispatch"
+        description: "P5.1/T107: compat-вход для группы сериализации (job concurrency); выбор ключа делает селектор очереди Q1 (key_slots.py select-queue --queue issue). Обычно проставляет core/dispatch"
         required: false
         type: string
         default: ""
@@ -77,6 +77,12 @@ jobs:
   plan:
     # Слот ключа считается здесь один раз: GitHub expressions не умеют
     # арифметику (%), а job-level concurrency уже видит needs.outputs.
+    # T107: слот больше НЕ выбирает ключ issue-пути (это делает селектор
+    # очереди Q1 в job agent) и НЕ задаёт ёмкость ключей (её считает
+    # scripts/key_slots.py из живых секретов и fah.config.yml). Остался
+    # только контракт сериализации/делегирования, который этот PR не
+    # переписывает: группы job'ов по needs.plan.outputs.slot и выражение
+    # NVIDIA_API_KEY в job task ниже.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -152,6 +158,11 @@ jobs:
           if [ -n "${VERIFY_JSON:-}" ] && [ "${VERIFY_JSON}" != "[]" ]; then warn verify_json; fi
           if [ -n "${MEMORY_MODE:-}" ] && [ "${MEMORY_MODE}" != "shadow" ]; then warn memory_mode; fi
 
+      # T107: слот ключа больше НЕ управляет выбором ключа issue-пути и НЕ
+      # задаёт N (выбор ключа -- селектор очереди Q1 в job agent). Слот
+      # остаётся частью concurrency/делегирования (task-runner получает
+      # NVIDIA_API_KEY_<slot>), а ёмкость очередей считает
+      # scripts/key_slots.py из живых секретов и fah.config.yml.
       - name: Resolve key slot
         id: key-slot
         env:
@@ -189,7 +200,7 @@ jobs:
           echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
           echo "timeout=$JOB_MINUTES" >> "$GITHUB_OUTPUT"
           echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
-          echo "slot $SLOT of $SLOTS for ${ISSUE:+issue }${ISSUE:-issue-less run}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
+          echo "serialization slot $SLOT of $SLOTS for ${ISSUE:+issue }${ISSUE:-issue-less run}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
 
   # Task-режим (task_spec): прогон целиком делает reusable task-runner.yml --
   # checkout exact head, prompt, цепочка, gitleaks, проверка push-цели и
@@ -211,9 +222,9 @@ jobs:
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-      # P5.1: тот же выбор ключа по слоту, что у issue-пути ниже:
-      # NVIDIA_API_KEY_<slot>; одиночный NVIDIA_API_KEY -- только при одном
-      # слоте (legacy). Только имена секретов, значения не печатаются.
+      # P5.1/T107: группа сериализации та же, что у issue-пути (слот из plan);
+      # выбор ключа внутри task-runner не переписывается этим PR. Только имена
+      # секретов, значения не печатаются.
       NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] || (needs.plan.outputs.slots == '1' && secrets.NVIDIA_API_KEY) || '' }}
       SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
 
@@ -480,6 +491,35 @@ jobs:
       # имеет приоритет: его считал тот же dispatcher, что и лимит очереди.
       # Сам расчёт живёт в job plan: его output нужен и concurrency группы.
 
+      # PyYAML нужен селектору очереди для чтения work/fah.config.yml;
+      # ставится ДО шага Select NVIDIA key (Q1 issue queue), как в T108.
+      - name: Install PyYAML (key selector config)
+        run: python -m pip install 'PyYAML>=6.0,<7'
+
+      # T107: выбор ключа issue-пути — динамический селектор очереди Q1
+      # (scripts/key_slots.py select-queue --queue issue), а не ручной
+      # HARNESS_KEY_SLOTS/issue % N. Allowlist env: base NVIDIA_API_KEY
+      # (legacy Q1) и нечётные NVIDIA_API_KEY_1/3/5… — чётные сюда не
+      # попадают (Q2 service). Полный дамп всех секретов в env запрещён
+      # (см. DYNAMIC_KEY_QUEUES): селектор получает только явные имена.
+      # Селектор печатает в $GITHUB_OUTPUT только ИМЯ секрета; значения
+      # секретов в логи/outputs не попадают. Пустая Q1 → fail-closed
+      # (шаг красный, тихий fallback на другой ключ/очередь запрещён).
+      - name: Select NVIDIA key (Q1 issue queue)
+        id: nvidia-key
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+          DISCRIMINATOR: ${{ inputs.issue }}
+        run: python3 work/scripts/key_slots.py select-queue --queue issue --discriminator "$DISCRIMINATOR" --config work/fah.config.yml
+
       # FreeLLMAPI-роутер поднимается только для llm=freellmapi и только
       # когда внешний HARNESS_FREELLMAPI_BASE_URL пуст/loopback: внешний
       # не-loopback URL приоритетнее (шаг пропускается, Hermes ходит туда).
@@ -727,11 +767,12 @@ jobs:
 
       - name: Run Hermes model chain
         env:
-          # P5.1: прогон видит только свой ключ. Слот разрешён в plan
-          # (inputs.key_slot или issue % N). Fail-closed: если секрет слота
-          # не настроен, шаг падает, а не подставляет чужой ключ.
-          SLOT_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] }}
-          SINGLE_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          # T107: ключ уже выбран селектором очереди Q1 (шаг nvidia-key):
+          # только динамическое имя секрета, никаких значений/литералов
+          # NVIDIA_API_KEY_<N> вне allowlist шага селектора. Пустое значение
+          # выбранного секрета fail-closed: слот/очередь без ключа не
+          # подменяется чужим (ниже в run).
+          SLOT_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           HARNESS_KEY_SLOT: ${{ needs.plan.outputs.slot }}
           HARNESS_KEY_SLOTS: ${{ needs.plan.outputs.slots }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
@@ -795,18 +836,16 @@ jobs:
           HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
         run: |
           set -euo pipefail
-          # P5.1 fail-closed: слот обязан иметь свой секрет. Одиночный
-          # NVIDIA_API_KEY допустим только при одном слоте (legacy-режим).
-          SLOTS="${HARNESS_KEY_SLOTS:-1}"
-          if [ -n "${SLOT_KEY:-}" ]; then
-            export NVIDIA_API_KEY="$SLOT_KEY"
-          elif [ "$SLOTS" = "1" ] && [ -n "${SINGLE_KEY:-}" ]; then
-            export NVIDIA_API_KEY="$SINGLE_KEY"
-          else
-            echo "::error::NVIDIA_API_KEY_${HARNESS_KEY_SLOT} is not configured for slot ${HARNESS_KEY_SLOT}/${SLOTS} (fail-closed)"
+          # T107 fail-closed: селектор Q1 обязан выдать живой секрет. Пустой
+          # вывод (или пустой секрет) — ошибка, а не подмена чужим ключом:
+          # select-queue сам fail-closed при пустой очереди, здесь страхуемся
+          # от рассинхрона имени и значения.
+          if [ -z "${SLOT_KEY:-}" ]; then
+            echo "::error::Q1 (issue) key selection failed: selected secret is empty (fail-closed, no substitution)"
             exit 1
           fi
-          echo "key slot: ${HARNESS_KEY_SLOT}/${SLOTS} (${ISSUE:+issue }${ISSUE:-issue-less run})"
+          export NVIDIA_API_KEY="$SLOT_KEY"
+          echo "key: selected by Q1 (issue) queue selector; serialization slot ${HARNESS_KEY_SLOT}"
           echo "llm: ${LLM_MODE}"
           # Fail-closed: без адреса роутера freellmapi-путь молча ушёл бы на
           # localhost внутри контейнера Hermes (это он сам), поэтому пустой
