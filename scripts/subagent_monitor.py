@@ -25,6 +25,11 @@ import urllib.error
 from pathlib import Path
 from typing import Any
 
+try:  # imported as ``scripts.subagent_monitor`` from the repo root
+    from scripts.redact import redact
+except ImportError:  # pragma: no cover - direct script execution
+    from redact import redact
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -414,7 +419,13 @@ class SubagentMonitor:
         try:
             data = json.loads(proc.stdout.strip().splitlines()[-1])
         except (json.JSONDecodeError, IndexError) as exc:
-            raise RuntimeError(f"invalid subagent response: {proc.stdout[-300:]} {proc.stderr[-300:]}") from exc
+            # Тела stdout/stderr и traceback'и могут цитировать env-ключ
+            # маршрута: маскируем и его, и секреты из окружения до
+            # дальнейшего подъёма в SubagentResponse.error.
+            snippet = redact(
+                f"{proc.stdout[-300:]} {proc.stderr[-300:]}", extra_secrets=[api_key]
+            ) if api_key else redact(f"{proc.stdout[-300:]} {proc.stderr[-300:]}")
+            raise RuntimeError(f"invalid subagent response: {snippet}") from exc
         if proc.returncode != 0 or not data.get("ok"):
             raise RuntimeError(str(data.get("error") or "subagent call failed")[:1000])
         if usage_cb is not None:

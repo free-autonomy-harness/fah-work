@@ -150,6 +150,31 @@ class SubagentProtocolTest(unittest.TestCase):
         read = read_response(self.workspace)
         self.assertIsNone(read)
 
+    def test_write_response_redacts_secret_in_error(self) -> None:
+        """Секрет-подобный error маскируется в response.json (единая точка redact)."""
+        secret = "tok-12345678"
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False):
+            resp = SubagentResponse(
+                id="req-redact", status="failed",
+                error=f"invalid subagent response: NVIDIA_API_KEY={secret}",
+            )
+            write_response(self.workspace, resp)
+        raw = (self.workspace / ".harness-subagents" / "req-redact" / "response.json").read_text(encoding="utf-8")
+        self.assertNotIn(secret, raw)
+        self.assertIn("***", raw)
+        read = read_response(self.workspace)
+        self.assertIsNotNone(read)
+        self.assertEqual(read.error, "invalid subagent response: NVIDIA_API_KEY=***")
+
+    def test_write_response_error_without_secrets_unchanged(self) -> None:
+        """Error без секретов записывается как есть."""
+        error = "all subagent routes failed: deadline"
+        resp = SubagentResponse(id="req-clean", status="failed", error=error)
+        write_response(self.workspace, resp)
+        read = read_response(self.workspace)
+        self.assertIsNotNone(read)
+        self.assertEqual(read.error, error)
+
     def test_helper_py_present(self) -> None:
         self.assertIn("call_subagent", SUBAGENT_HELPER_PY)
         self.assertIn("HARNESS_WORKSPACE", SUBAGENT_HELPER_PY)
@@ -289,6 +314,34 @@ class SubagentUsageAccountingTest(unittest.TestCase):
             text = self.monitor._call_nvidia("p", "s", 30, model="m/one", usage_cb=seen.append)
         self.assertEqual(text, "ok")
         self.assertEqual(seen, [{"prompt_tokens": 5, "completion_tokens": 6}])
+
+    def test_call_invalid_response_redacts_api_key(self) -> None:
+        """Невалидный ответ: api_key из stdout/stderr не всплывает в ошибке."""
+        monitor = SubagentMonitor(
+            workspace=self.dir, api_key="nv-secret-token-123456",
+            models=["m/one"], stats_file=self.dir / "s.json", usage_dir=self.dir,
+        )
+        bad = mock.Mock(
+            returncode=1,
+            stdout="oops NVIDIA_API_KEY=nv-secret-token-123456",
+            stderr="traceback",
+        )
+        with mock.patch("subagent_monitor.subprocess.run", return_value=bad):
+            with self.assertRaises(RuntimeError) as ctx:
+                monitor._call_nvidia("p", "s", 30, model="m/one")
+        message = str(ctx.exception)
+        self.assertIn("invalid subagent response", message)
+        self.assertNotIn("nv-secret-token-123456", message)
+        self.assertIn("***", message)
+
+    def test_call_invalid_response_without_key_unchanged_shape(self) -> None:
+        """Без секретов текст ошибки сохраняет тела stdout/stderr как раньше."""
+        bad = mock.Mock(returncode=1, stdout="not json at all", stderr="boom")
+        with mock.patch("subagent_monitor.subprocess.run", return_value=bad):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.monitor._call_nvidia("p", "s", 30, model="m/one")
+        message = str(ctx.exception)
+        self.assertIn("invalid subagent response: not json at all boom", message)
 
 
 class SubagentMonitorEndpointEnvTest(unittest.TestCase):
