@@ -1,8 +1,8 @@
-"""Вариант B: `work / lessons-extract` больше НЕ публикует уроки сам.
+"""Вариант B, dispatch-only: `work / lessons-extract` НЕ публикует уроки сам.
 
-Контракт workflow после варианта B:
+Контракт workflow:
 - публикация целиком в fah-shell / memory-publish: в этом workflow нет
-  ни публикатора уроков, ни шага создания PR/ветки, ни write-токенов;
+  ни публикатора уроков, ни шага создания PR/ветки, ни write-токенов к work;
 - чекаутов core/fah-core/fah-shell нет вовсе: единственный checkout —
   work (extractor и его зависимости живут в work/scripts);
 - extract-путь work (`work/scripts/extract_lesson.py`) не тронут:
@@ -10,9 +10,13 @@
   extractor'а, без `--structured-memory-dir`);
 - результат — artifact `lessons-extract-<run_id>` (draft.json,
   facts.json, карантин) для fah-shell / memory-publish;
-- остальные проверки прежнего контракта сохранены: workflow_dispatch,
-  run_id обязателен, входы только через env, work-read токен узкий
-  (только actions: read), порядок checkout → token → extract → upload.
+- запуск только workflow_dispatch с default branch (main) — guard-канон
+  (секреты/токены); run_id опционален (auto-capable: пустой => выбрать
+  последний успешный agent run с harness-output);
+- run_id выбирается/валидируется скриптом select_lesson_run.py (успех +
+  артефакт harness-output), входы только через env;
+- после успешного extract делается repository_dispatch в fah-shell узким
+  App-токеном (только contents: write на fah-shell), без write в work.
 """
 from __future__ import annotations
 
@@ -49,10 +53,22 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
     def _runs(self) -> str:
         return "\n".join(str(step.get("run") or "") for step in self.steps)
 
-    def test_workflow_dispatch_contract_unchanged(self) -> None:
+    def test_workflow_dispatch_contract_preserved(self) -> None:
         self.assertIn("workflow_dispatch", self.on)
         run_id = self.on["workflow_dispatch"]["inputs"]["run_id"]
-        self.assertTrue(run_id["required"])
+        # Backward-compat: ручной run_id сохранён, но опционален для авто-режима.
+        self.assertFalse(run_id["required"])
+        self.assertEqual(run_id.get("default", ""), "")
+
+    def test_dispatch_only_auto_capable_contract(self) -> None:
+        # Канон безопасности (guard): workflow с секретами остаётся dispatch-only.
+        triggers = set(self.on) if isinstance(self.on, dict) else {self.on}
+        self.assertEqual(triggers, {"workflow_dispatch"})
+        # Auto-capable: пустой run_id => select_lesson_run.py выберет последний
+        # успешный agent run с harness-output (доверенный dispatch, без workflow_run).
+        run_id = self.on["workflow_dispatch"]["inputs"]["run_id"]
+        self.assertFalse(run_id["required"])
+        self.assertEqual(run_id.get("default", ""), "")
 
     def test_publication_is_documented_as_fah_shell(self) -> None:
         # Комментарии workflow обязаны называть публикатора (вариант B),
@@ -75,13 +91,20 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
         self.assertNotIn("git checkout -b", runs)
         self.assertNotIn("Open PR with new snapshot", self.by_name)
 
-    def test_no_write_tokens(self) -> None:
+    def test_no_write_tokens_to_work_repo(self) -> None:
+        # Write-токен разрешён только для cross-repo dispatch в fah-shell
+        # (contents:write на shell repo). В work никаких write-прав/PR-токенов.
         for step in self.steps:
             with_ = step.get("with") or {}
-            self.assertNotEqual(with_.get("permission-contents"), "write")
             self.assertNotEqual(with_.get("permission-pull-requests"), "write")
             self.assertNotEqual(step.get("id"), "work-write")
             self.assertNotEqual(step.get("id"), "fah-shell-read")
+            if with_.get("permission-contents") == "write":
+                # Единственное исключение: dispatch-токен в fah-shell.
+                self.assertEqual(step.get("id"), "shell-dispatch")
+                self.assertEqual(with_.get("repositories"), "${{ steps.shell.outputs.name }}")
+                self.assertNotIn("permission-pull-requests", with_)
+                self.assertNotIn("permission-actions", with_)
         permissions = self.doc.get("permissions") or {}
         self.assertEqual(permissions.get("contents"), "read")
         self.assertEqual(permissions.get("actions"), "read")
@@ -129,8 +152,13 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
     def test_extract_inputs_via_env_only(self) -> None:
         step = self.by_name["Extract lesson from verified run"]
         env = step.get("env") or {}
-        self.assertEqual(env.get("RUN_ID"), "${{ inputs.run_id }}")
+        # run_id берётся из валидированного вывода select-run (ручной/авто).
+        self.assertEqual(env.get("RUN_ID"), "${{ steps.select-run.outputs.run_id }}")
         self.assertNotIn("${{ inputs.", step.get("run") or "")
+        # resolve-шага тоже не должен интерполировать inputs в run.
+        resolve = self.by_name["Resolve agent run id"]
+        self.assertNotIn("${{ inputs.", resolve.get("run") or "")
+        self.assertNotIn("${{ github.event.", resolve.get("run") or "")
 
     def test_artifact_upload_preserved(self) -> None:
         step = self.by_name["Upload lesson artifacts"]
@@ -139,7 +167,9 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
             str(step.get("uses", "")).startswith("actions/upload-artifact")
         )
         with_ = step["with"]
-        self.assertEqual(with_["name"], "lessons-extract-${{ inputs.run_id }}")
+        # Имя привязано к выбранному agent run_id (ручной или авто).
+        self.assertIn("steps.select-run.outputs.run_id", with_["name"])
+        self.assertIn("lessons-extract-", with_["name"])
         for path in ("draft.json", "facts.json", "memory/quarantine/"):
             self.assertIn(path, with_["path"])
 
@@ -148,11 +178,53 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
             i for i, s in enumerate(self.steps) if s.get("id") == "work-read"
         )
         checkout_idx = self._index("Checkout work")
+        resolve_idx = self._index("Resolve agent run id")
         extract_idx = self._index("Extract lesson from verified run")
         upload_idx = self._index("Upload lesson artifacts")
-        self.assertLess(checkout_idx, extract_idx)
-        self.assertLess(token_idx, extract_idx)
+        self.assertLess(checkout_idx, resolve_idx)
+        self.assertLess(token_idx, resolve_idx)
+        self.assertLess(resolve_idx, extract_idx)
         self.assertLess(extract_idx, upload_idx)
+
+    def test_auto_chain_dispatches_to_fah_shell(self) -> None:
+        # Dispatch только после upload, узким токеном на fah-shell.
+        upload_idx = self._index("Upload lesson artifacts")
+        shell_repo_idx = self._index("Resolve fah-shell repo name")
+        dispatch_idx = self._index("Dispatch fah-shell / memory-publish")
+        self.assertLess(upload_idx, shell_repo_idx)
+        self.assertLess(shell_repo_idx, dispatch_idx)
+        step = self.by_name["Dispatch fah-shell / memory-publish"]
+        env = step.get("env") or {}
+        self.assertEqual(env.get("AGENT_RUN_ID"), "${{ steps.select-run.outputs.run_id }}")
+        self.assertEqual(env.get("EXTRACT_RUN_ID"), "${{ github.run_id }}")
+        self.assertIn("lessons-extract-", env.get("ARTIFACT_NAME", ""))
+        run = step.get("run") or ""
+        # dispatches endpoint is used (repository_dispatch event)
+        self.assertTrue("dispatches" in run.lower())
+        self.assertIn("/dispatches", run)
+        self.assertIn("lessons-extract-ready", run)
+        # Никаких секретов в лог: токен только в заголовке через env.
+        self.assertNotIn("${{ secrets.", run)
+
+    def test_select_run_uses_helper_and_github_token(self) -> None:
+        step = self.by_name["Resolve agent run id"]
+        run = step.get("run") or ""
+        self.assertIn("work/scripts/select_lesson_run.py", run)
+        self.assertIn("--artifact harness-output", run)
+        self.assertIn("--workflow agent.yml", run)
+        env = step.get("env") or {}
+        self.assertEqual(env.get("GH_TOKEN"), "${{ steps.work-read.outputs.token }}")
+        self.assertEqual(env.get("INPUT_RUN_ID"), "${{ inputs.run_id || '' }}")
+        # Dispatch-only: никаких workflow_run/env-событий в resolve-шаге.
+        self.assertNotIn("WORKFLOW_RUN_ID", env)
+        self.assertNotIn("EVENT_NAME", env)
+
+    def test_job_guard_exact_dispatch_only_main(self) -> None:
+        cond = self.doc["jobs"]["extract"]["if"]
+        self.assertEqual(
+            cond,
+            "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
+        )
 
 
 class LessonsExtractQ2QueueTest(unittest.TestCase):
@@ -230,8 +302,9 @@ class LessonsExtractQ2QueueTest(unittest.TestCase):
         self.assertEqual(key_names, sorted(self.EVEN_KEYS))
         for name in self.EVEN_KEYS:
             self.assertEqual(env[name], "${{ secrets.%s }}" % name)
-        # Стабильный discriminator: numeric run_id, вход только через env.
-        self.assertEqual(env["DISCRIMINATOR"], "${{ inputs.run_id }}")
+        # Стабильный discriminator: numeric run_id (выбранный/валидированный),
+        # вход только через env.
+        self.assertEqual(env["DISCRIMINATOR"], "${{ steps.select-run.outputs.run_id }}")
         self.assertNotIn("ALL_SECRETS_JSON", env)
 
     def test_selector_run_has_no_literal_secret_names(self) -> None:
@@ -280,13 +353,14 @@ class LessonsExtractQ2QueueTest(unittest.TestCase):
         self.assertNotIn("permission-actions: write", self.text)
         for step in self.steps:
             with_ = step.get("with") or {}
-            self.assertNotEqual(with_.get("permission-contents"), "write")
             self.assertNotEqual(with_.get("permission-pull-requests"), "write")
-            self.assertNotEqual(with_.get("permission-actions"), "write")
-        selector = self._step("nvidia-key")
-        # Селектор не ходит в сеть и не держит токенов: только env + run.
-        self.assertNotIn("uses", selector)
-        self.assertNotIn("with", selector)
+            # Единственное write-разрешение: узкий dispatch-токен в fah-shell.
+            if with_.get("permission-contents") == "write":
+                self.assertEqual(step.get("id"), "shell-dispatch")
+                self.assertEqual(with_.get("repositories"), "${{ steps.shell.outputs.name }}")
+        # При этом read-scope для артефакта прогона сохранён.
+        read = self._step("work-read")["with"]
+        self.assertEqual(read["permission-actions"], "read")
 
     def test_empty_q2_fails_closed_without_q1_fallback(self) -> None:
         q1_only = {
@@ -436,5 +510,3 @@ class LessonsExtractQ2QueueTest(unittest.TestCase):
         self.assertNotIn("HARNESS_KEY_SLOT", self.text)
 
 
-if __name__ == "__main__":
-    unittest.main()

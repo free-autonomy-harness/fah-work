@@ -9,14 +9,22 @@ name: work / lessons-extract
 # `lessons-extract-<run_id>` (draft.json, facts.json, карантин) для
 # fah-shell / memory-publish; авто-публикации из fah-work нет.
 #
+# Auto-capable (P1): workflow остаётся dispatch-only (канон безопасности:
+# секреты/токены). `run_id` опционален: при пустом значении скрипт
+# select_lesson_run.py выбирает последний успешный `work / agent` run с
+# артефактом harness-output (fail-closed, если подходящего нет). Это позволяет
+# запускать извлечение вручную или доверенным диспетчером (workflow_dispatch)
+# без явного run_id; авто-триггер через workflow_run намеренно НЕ используется.
+#
 # Доверенные границы:
-# * запускается только вручную (workflow_dispatch) — агент его не зовёт;
+# * запуск только через workflow_dispatch с default branch (main);
 # * факты берутся ТОЛЬКО из артефакта прогона (meta.json, route-*-answer.md,
 #   verify-результаты), модель их формулирует, но не выдумывает;
 # * невалидный ответ модели/урок → карантин, в draft не попадает
 #   (fail-closed);
-# * workflow только читает (contents/actions: read): веток и PR не
-#   создаёт и никуда не пишет — публикация целиком в fah-shell.
+# * workflow только читает work (contents/actions: read): веток и PR не
+#   создаёт и никуда не пишет; cross-repo dispatch в fah-shell делается
+#   узким App-токеном (только contents: write на fah-shell).
 #
 # Входы (run_id и т.п.) идут только через env — CV103: пользовательский
 # input нельзя интерполировать в run-блок (GitHub подставит его до bash).
@@ -29,9 +37,10 @@ on:
         type: string
         default: ""
       run_id:
-        description: "id прогона work/agent (успешный, с verify-доказательствами)"
-        required: true
+        description: "id прогона work/agent (успешный, с verify-доказательствами). Пусто = выбрать последний успешный run с harness-output."
+        required: false
         type: string
+        default: ""
 
 permissions:
   contents: read
@@ -43,7 +52,8 @@ concurrency:
 
 jobs:
   extract:
-    # Аудит 2026-12-19: только default branch (main) — job читает secrets.
+    # Аудит 2026-12-19: workflow_dispatch-джобы с секретами пиннятся на main.
+    # Точное выражение guard'а зафиксировано в tests/test_workflow_dispatch_ref_guards.py.
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -82,6 +92,52 @@ jobs:
           repositories: ${{ steps.work.outputs.name }}
           permission-actions: read
 
+      # Выбор/валидация run_id: явный ввод ИЛИ авто-выбор (пустой run_id).
+      # Скрипт проверяет, что прогон успешный и содержит артефакт harness-output
+      # (digest/harness2 out). Fail-closed: без подходящего прогона — ошибка.
+      - name: Resolve agent run id
+        id: select-run
+        env:
+          GH_TOKEN: ${{ steps.work-read.outputs.token }}
+          WORK_REPO: ${{ github.repository }}
+          INPUT_RUN_ID: ${{ inputs.run_id || '' }}
+        run: |
+          set -euo pipefail
+          run_id="$INPUT_RUN_ID"
+          if [ -n "$run_id" ]; then
+            python3 work/scripts/select_lesson_run.py \
+              --repo "$WORK_REPO" \
+              --workflow agent.yml \
+              --artifact harness-output \
+              --run-id "$run_id" \
+              --out selected-run.json
+          else
+            python3 work/scripts/select_lesson_run.py \
+              --repo "$WORK_REPO" \
+              --workflow agent.yml \
+              --artifact harness-output \
+              --out selected-run.json
+          fi
+          selected=$(python3 -c "import json; print(json.load(open('selected-run.json'))['run_id'])")
+          echo "run_id=${selected}" >> "$GITHUB_OUTPUT"
+          echo "Selected agent run_id=${selected}"
+
+      - name: Summarize selected run
+        if: always()
+        env:
+          SELECTED_RUN_ID: ${{ steps.select-run.outputs.run_id || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          {
+            echo "## lessons-extract"
+            echo "- event: ${EVENT_NAME}"
+            if [ -n "$SELECTED_RUN_ID" ]; then
+              echo "- selected agent run_id: ${SELECTED_RUN_ID}"
+            else
+              echo "- selected agent run_id: (not resolved; see logs — fail-closed)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # Q2 (service) key selection: alias from fah.config.yml has priority
       # when available; otherwise Python enumerates the secret NAMES from the
       # allowlist env below (only even-numbered NVIDIA_API_KEY_2/4/6…),
@@ -101,7 +157,7 @@ jobs:
           NVIDIA_API_KEY_12: ${{ secrets.NVIDIA_API_KEY_12 }}
           NVIDIA_API_KEY_14: ${{ secrets.NVIDIA_API_KEY_14 }}
           NVIDIA_API_KEY_16: ${{ secrets.NVIDIA_API_KEY_16 }}
-          DISCRIMINATOR: ${{ inputs.run_id }}
+          DISCRIMINATOR: ${{ steps.select-run.outputs.run_id }}
         run: python3 work/scripts/key_slots.py select-queue --queue service --discriminator "$DISCRIMINATOR" --config work/fah.config.yml
 
       # Только извлечение черновика: валидация схемы идёт по work-копии
@@ -112,7 +168,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
-          RUN_ID: ${{ inputs.run_id }}
+          RUN_ID: ${{ steps.select-run.outputs.run_id }}
           WORK_REPO: ${{ github.repository }}
           LESSON_MODEL: ${{ github.event.inputs.lesson_model || vars.LESSON_MODEL }}
         run: |
@@ -132,10 +188,58 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: lessons-extract-${{ inputs.run_id }}
+          name: lessons-extract-${{ steps.select-run.outputs.run_id || github.run_id }}
           path: |
             draft.json
             facts.json
             memory/quarantine/
           if-no-files-found: ignore
           retention-days: 30
+
+      # Cross-repo авто-цепочка: сообщаем fah-shell, какой artifact готов.
+      # repository_dispatch требует Contents: write на целевом репо
+      # (тот же паттерн, что notify.yml). Токен узкий (только fah-shell).
+      - name: Resolve fah-shell repo name
+        id: shell
+        if: success()
+        env:
+          SHELL_REPO: ${{ vars.FAH_SHELL_REPO || format('{0}/fah-shell', github.repository_owner) }}
+        run: echo "name=${SHELL_REPO#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Fah-shell dispatch token
+        id: shell-dispatch
+        if: success()
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.shell.outputs.name }}
+          permission-contents: write
+
+      - name: Dispatch fah-shell / memory-publish
+        if: success()
+        env:
+          GH_TOKEN: ${{ steps.shell-dispatch.outputs.token }}
+          SHELL_REPO: ${{ vars.FAH_SHELL_REPO || format('{0}/fah-shell', github.repository_owner) }}
+          WORK_REPO: ${{ github.repository }}
+          AGENT_RUN_ID: ${{ steps.select-run.outputs.run_id }}
+          EXTRACT_RUN_ID: ${{ github.run_id }}
+          ARTIFACT_NAME: lessons-extract-${{ steps.select-run.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          payload=$(python3 -c 'import json,os; print(json.dumps({
+            "event_type":"lessons-extract-ready",
+            "client_payload":{
+              "work_repo": os.environ["WORK_REPO"],
+              "agent_run_id": os.environ["AGENT_RUN_ID"],
+              "artifact_run_id": os.environ["EXTRACT_RUN_ID"],
+              "artifact_name": os.environ["ARTIFACT_NAME"],
+            }}))')
+          curl -fsS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${SHELL_REPO}/dispatches" \
+            -d "$payload"
+          echo "Dispatched memory-publish to ${SHELL_REPO} (artifact=${ARTIFACT_NAME})"
