@@ -8,6 +8,7 @@ import os
 import re
 import resource
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -3058,7 +3059,7 @@ class Harness2ParallelContractTest(unittest.TestCase):
         self.assertEqual([r["name"] for r in results], ["A", "B"])
         self.assertEqual(set(started), {"A", "B"})
 
-    def test_run_parallel_ordered_propagates_failure(self) -> None:
+    def test_run_parallel_ordered_propagates_failure_as_assembler_error(self) -> None:
         from scripts import assembler_layer
 
         def run_one(name: str) -> dict:
@@ -3066,5 +3067,134 @@ class Harness2ParallelContractTest(unittest.TestCase):
                 raise RuntimeError("boom")
             return {"name": name}
 
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(assembler_layer.AssemblerLayerError) as ctx:
             assembler_layer.run_parallel_ordered(["A", "B"], run_one, max_workers=2)
+        self.assertIn("boom", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+
+    def test_run_parallel_ordered_collects_other_result_before_fail_closed(self) -> None:
+        # Unexpected exception in A must not prevent B from executing/being collected.
+        from scripts import assembler_layer
+
+        started: list[str] = []
+        done: list[str] = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5)
+
+        def run_one(name: str) -> dict:
+            with lock:
+                started.append(name)
+            barrier.wait(timeout=5)
+            if name == "A":
+                raise RuntimeError("boom-A")
+            with lock:
+                done.append(name)
+            return {"name": name}
+
+        with self.assertRaises(assembler_layer.AssemblerLayerError) as ctx:
+            assembler_layer.run_parallel_ordered(["A", "B"], run_one, max_workers=2)
+        self.assertIn("boom-A", str(ctx.exception))
+        self.assertEqual(set(started), {"A", "B"})
+        self.assertEqual(done, ["B"])  # B completed and was collected before fail-closed
+
+    def test_concurrent_make_patch_guarded_by_lock_produces_distinct_patches(self) -> None:
+        # Harness² runs candidates in parallel but git worktree mutations on the
+        # shared base must be serialized (_HARNESS2_GIT_WORKTREE_LOCK).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "base"
+            base.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=base, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=base, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=base, check=True)
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=base, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=base, check=True)
+
+            def prepare(name: str) -> Path:
+                ws = root / f"ws-{name}"
+                shutil.copytree(base, ws)
+                (ws / f"{name}.txt").write_text(f"change-{name}\n", encoding="utf-8")
+                return ws
+
+            out_a = root / "out-a" / "patch.diff"
+            out_b = root / "out-b" / "patch.diff"
+            barrier = threading.Barrier(2, timeout=5)
+            results: dict[str, tuple[Path, list[str]]] = {}
+            errors: list[BaseException] = []
+
+            def worker(name: str, ws: Path, out: Path) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    # Guarded path: same invariant as run_harness2_candidate.
+                    with run_chain._HARNESS2_GIT_WORKTREE_LOCK:
+                        results[name] = run_chain.make_patch(base, ws, out)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker, args=("A", prepare("A"), out_a))
+            t2 = threading.Thread(target=worker, args=("B", prepare("B"), out_b))
+            t1.start()
+            t2.start()
+            t1.join(30)
+            t2.join(30)
+            self.assertEqual(errors, [])
+            self.assertEqual(set(results.keys()), {"A", "B"})
+            self.assertTrue(out_a.is_file())
+            self.assertTrue(out_b.is_file())
+            text_a = out_a.read_text(encoding="utf-8")
+            text_b = out_b.read_text(encoding="utf-8")
+            self.assertIn("change-A", text_a)
+            self.assertIn("change-B", text_b)
+            self.assertNotEqual(text_a, text_b)
+            self.assertEqual(results["A"][1], ["A.txt"])
+            self.assertEqual(results["B"][1], ["B.txt"])
+
+    def test_concurrent_verify_patch_guarded_by_lock_succeeds(self) -> None:
+        # verify_patch also mutates shared base worktree metadata; guarded path.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base = root / "base"
+            base.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=base, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=base, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=base, check=True)
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=base, check=True)
+            subprocess.run(["git", "commit", "-qm", "base"], cwd=base, check=True)
+
+            def make(name: str) -> tuple[Path, Path]:
+                ws = root / f"ws-{name}"
+                shutil.copytree(base, ws)
+                (ws / f"{name}.txt").write_text(f"change-{name}\n", encoding="utf-8")
+                patch = root / f"{name}.patch"
+                run_chain.make_patch(base, ws, patch)
+                ws2 = root / f"ws2-{name}"
+                shutil.copytree(base, ws2)
+                return ws2, patch
+
+            items = [make("A"), make("B")]
+            checks = [{"name": "ok", "run": "true", "timeout_seconds": 30}]
+            barrier = threading.Barrier(2, timeout=5)
+            results: dict[str, list[dict]] = {}
+            errors: list[BaseException] = []
+
+            def worker(name: str, ws: Path, patch: Path) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    with run_chain._HARNESS2_GIT_WORKTREE_LOCK:
+                        results[name] = run_chain.verify_patch(
+                            base, ws, checks, "sandbox", patch=patch
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=worker, args=("A", items[0][0], items[0][1]))
+            t2 = threading.Thread(target=worker, args=("B", items[1][0], items[1][1]))
+            t1.start()
+            t2.start()
+            t1.join(30)
+            t2.join(30)
+            self.assertEqual(errors, [])
+            self.assertEqual(set(results.keys()), {"A", "B"})
+            self.assertTrue(all(r[0]["ok"] for r in results.values()))

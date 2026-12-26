@@ -763,6 +763,15 @@ def run_host(
         raise ChainError(f"{what} timed out after {timeout}s") from None
 
 
+# Git worktree metadata (.git/worktrees/*) is shared inside `base` and is not
+# safe to mutate concurrently. Harness² runs candidates in parallel threads, so
+# only the git-mutating phases (worktree add/remove/apply-check used by
+# make_patch/save_partial_patch/verify_patch) are serialized; the heavy model
+# execution (run_task) stays parallel.
+# Invariant: git worktree mutations must not run concurrently on the shared base.
+_HARNESS2_GIT_WORKTREE_LOCK = threading.Lock()
+
+
 def _remove_worktree_quietly(base: Path, worktree: Path) -> None:
     """Уборка worktree в finally: таймаут не должен маскировать ошибку."""
     try:
@@ -2855,7 +2864,9 @@ def run_harness2_candidate(
     # делает обычная цепочка (patch-partial-<route>.patch).
     partial: dict[str, Any] | None = None
     if attempt.get("exit") != 0:
-        partial = save_partial_patch(base, workspace, out_dir, str(route["name"]))
+        # Invariant: git worktree mutations must not run concurrently on the shared base.
+        with _HARNESS2_GIT_WORKTREE_LOCK:
+            partial = save_partial_patch(base, workspace, out_dir, str(route["name"]))
         if partial:
             log(
                 f"candidate {name} left partial work: "
@@ -2866,7 +2877,9 @@ def run_harness2_candidate(
     if attempt.get("exit") == 0:
         patch_path = out_dir / "patch.diff"
         try:
-            patch, files = make_patch(base, workspace, patch_path)
+            # Invariant: git worktree mutations must not run concurrently on the shared base.
+            with _HARNESS2_GIT_WORKTREE_LOCK:
+                patch, files = make_patch(base, workspace, patch_path)
         except ChainError as exc:
             if str(exc) == "empty patch":
                 # No-op: агент завершился успешно, но реальных изменений нет
@@ -2887,7 +2900,9 @@ def run_harness2_candidate(
             verify = {"verdict": "pass", "attempts": 0}
         elif verify_checks:
             try:
-                results = verify_patch(base, workspace, verify_checks, target, patch=patch)
+                # Invariant: git worktree mutations must not run concurrently on the shared base.
+                with _HARNESS2_GIT_WORKTREE_LOCK:
+                    results = verify_patch(base, workspace, verify_checks, target, patch=patch)
                 failed = [check for check in results if not check["ok"]]
             except ChainError as exc:
                 results = [{"name": "verify", "ok": False, "error": str(exc)}]

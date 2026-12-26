@@ -453,6 +453,10 @@ def run_parallel_ordered(
     bounds concurrency (defaults to 2, the Harness² candidate count). This is
     the shared parallel-execution contract used by run_chain candidate runs and
     by the higher-level candidate helpers in this module.
+
+    Every completed future is collected before an executor error is surfaced,
+    so one candidate's exception does not discard another candidate's result.
+    Executor exceptions are wrapped into AssemblerLayerError (fail-closed).
     """
     _validate_timeout(timeout)
     if not callable(run_one):
@@ -471,7 +475,22 @@ def run_parallel_ordered(
                 f"items did not finish within {timeout} seconds: "
                 + ", ".join(unfinished)
             )
-        return [future.result() for future in futures]
+        results: list[Any] = []
+        errors: list[tuple[int, BaseException]] = []
+        for idx, future in enumerate(futures):
+            try:
+                results.append(future.result())
+            except BaseException as exc:  # noqa: BLE001 - collect all before surfacing
+                errors.append((idx, exc))
+                results.append(None)
+        if errors:
+            idx, exc = errors[0]
+            detail = str(exc).strip()[:200] or type(exc).__name__
+            failed = ", ".join(str(i) for i, _ in errors)
+            raise AssemblerLayerError(
+                f"executor failed for item(s) {failed}: {detail}"
+            ) from exc
+        return results
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
