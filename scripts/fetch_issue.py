@@ -14,6 +14,7 @@ from pathlib import Path
 import structured_memory
 from complexity import resolve_complexity
 from issue_summary import strip_run_summary
+from redact import redact
 from repo_scope import is_valid_repo_slug
 from subagent_protocol import roles_prompt
 
@@ -381,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not is_valid_repo_slug(args.repo):
         print(
-            f"error: invalid --repo {args.repo!r}: expected 'owner/repo'",
+            f"error: invalid --repo {redact(args.repo)!r}: expected 'owner/repo'",
             file=sys.stderr,
         )
         return 1
@@ -396,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         template_path, lang = resolve_template(args.template)
     except FileNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
         return 1
 
     issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
@@ -426,7 +427,10 @@ def main(argv: list[str] | None = None) -> int:
             str(issue.get("title") or ""), task_body, labels
         )
     except ValueError as exc:
-        print(f"error: issue {args.repo}#{args.issue}: {exc}", file=sys.stderr)
+        print(
+            f"error: issue {args.repo}#{args.issue}: {redact(str(exc))}",
+            file=sys.stderr,
+        )
         return 1
     memory_section, memory_report = memory_context(
         target=args.target,

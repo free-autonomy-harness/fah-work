@@ -476,6 +476,83 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
                     self.assertIn("invalid --repo", stderr.getvalue())
                     api_get_mock.assert_not_called()
 
+    def test_stderr_redacts_secrets_in_cli_and_issue_errors(self) -> None:
+        """Ошибки CLI/labels/шаблона в stderr проходят через redact().
+
+        Аудит P4 №4: значения args и текст исключений (лейбл issue —
+        untrusted-данные) не должны утекать сырыми; канон репо — redact().
+        Сентинелы собираются в runtime: gitleaks не должен видеть литерал.
+        """
+        secret = "ghp_" + "y" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "prompt.md"
+            template.write_text("TITLE={{TITLE}}\n", encoding="utf-8")
+            out_dir = root / "out"
+            base_args = [
+                "--target", "sandbox",
+                "--base-sha", "abc",
+                "--template", str(template),
+                "--out-dir", str(out_dir),
+            ]
+
+            # 1) невалидный --repo со значением секрета в аргументе.
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                    contextlib.redirect_stderr(stderr):
+                code = fetch_issue.main(
+                    ["--repo", f"../{secret}", "--issue", "7", *base_args]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("invalid --repo", stderr.getvalue())
+            self.assertIn("***", stderr.getvalue())
+            self.assertNotIn(secret, stderr.getvalue())
+
+            # 2) отсутствующий EN-шаблон со значением секрета в пути.
+            stderr = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"GH_TOKEN": secret, "EN_PROMPT_RU_RESPONSE": "1"},
+                clear=False,
+            ), contextlib.redirect_stderr(stderr):
+                code = fetch_issue.main(
+                    [
+                        "--repo", "org/harness-core",
+                        "--issue", "7",
+                        *base_args[:4],
+                        "--template", str(root / f"{secret}.md"),
+                        "--out-dir", str(out_dir),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("EN-шаблон не найден", stderr.getvalue())
+            self.assertIn("***", stderr.getvalue())
+            self.assertNotIn(secret, stderr.getvalue())
+
+            # 3) битый complexity-лейбл issue (untrusted) со значением секрета.
+            def fake_get(path: str, token: str) -> dict:
+                if path.endswith("/issues/7"):
+                    return {
+                        "number": 7,
+                        "title": "Задача",
+                        "body": "Сделай X.",
+                        "labels": [{"name": f"complexity:{secret}"}],
+                    }
+                return {}
+
+            stderr = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"GH_TOKEN": secret, "HARNESS_MEMORY_ENABLED": "false"}, clear=False
+            ), mock.patch.object(fetch_issue, "api_get", fake_get), \
+                    contextlib.redirect_stderr(stderr):
+                code = fetch_issue.main(
+                    ["--repo", "org/harness-core", "--issue", "7", *base_args]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("complexity label must be", stderr.getvalue())
+            self.assertIn("***", stderr.getvalue())
+            self.assertNotIn(secret, stderr.getvalue())
+
     def test_double_run_is_stable(self) -> None:
         """Идемпотентность: два прогона на одном теле дают один prompt."""
         body = "Сделай X.\n\n" + summary_block()
