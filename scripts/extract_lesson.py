@@ -29,11 +29,13 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 
 
 class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
@@ -53,7 +55,7 @@ class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
 
 _opener = urllib.request.build_opener(_NoAuthRedirect)
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +83,13 @@ MAX_ERROR_CHARS = 300
 MAX_FILES = 50
 MAX_USAGE_ROWS = 20
 MAX_LESSONS = 2
+
+# Капы скачиваемого/распаковываемого артефакта (контраст: fah-shell
+# shell_support.safe_extract_zip — fail-closed zip-slip/zip-bomb).
+MAX_ARTIFACT_ZIP_BYTES = 64 * 1024 * 1024
+MAX_EXTRACTED_FILE_BYTES = 16 * 1024 * 1024
+MAX_EXTRACTED_BYTES = 32 * 1024 * 1024
+MAX_EXTRACTED_FILES = 300
 
 # Высоконадёжные маркеры секретов (те же, что в core/scripts/common.py):
 # env-независимые — секрет мог прийти из чужого лога и не быть в окружении.
@@ -111,6 +120,115 @@ def redact_text(text: str) -> str:
 def _truncate(text: str, limit: int) -> str:
     value = str(text or "")
     return value if len(value) <= limit else value[:limit] + "…"
+
+
+# ------------------------------------------------------------------- zip caps
+def _read_limited(resp: Any, limit: int) -> bytes:
+    """Прочитать ответ потоком не больше ``limit`` байт (fail-closed).
+
+    Content-Length проверяется до чтения (если заголовок есть), затем тело
+    читается чанками: гигантский ответ не материализуется в памяти целиком.
+    """
+    headers = getattr(resp, "headers", None)
+    declared = headers.get("Content-Length") if headers is not None else None
+    if declared is not None:
+        try:
+            declared_int = int(declared)
+        except (TypeError, ValueError):
+            declared_int = None
+        if declared_int is not None and declared_int > limit:
+            raise ExtractError(
+                f"artifact zip declares {declared_int} bytes (limit {limit})"
+            )
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(1 << 20, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ExtractError(f"artifact zip exceeds {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _is_symlink_entry(info: zipfile.ZipInfo) -> bool:
+    mode = (info.external_attr >> 16) & 0o170000
+    return mode == 0o120000
+
+
+def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> list[Path]:
+    """Безопасно распаковать артефакт в ``dest_dir`` (fail-closed).
+
+    Отклоняются: абсолютные пути, ``..`` и backslash (zip-slip), drive
+    letters, symlink-записи, превышение капов по числу файлов, размеру файла
+    и суммарному размеру после распаковки.
+    """
+    root = Path(dest_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    total = 0
+    names = zf.infolist()
+    if len(names) > MAX_EXTRACTED_FILES:
+        raise ExtractError(
+            f"artifact zip has {len(names)} entries (limit {MAX_EXTRACTED_FILES})"
+        )
+    for info in names:
+        raw_name = info.filename
+        if "\\" in raw_name:
+            raise ExtractError(f"unsafe path in artifact zip: {raw_name!r}")
+        if PurePosixPath(raw_name).is_absolute():
+            raise ExtractError(f"unsafe path in artifact zip: {raw_name!r}")
+        parts = tuple(part for part in PurePosixPath(raw_name).parts if part != ".")
+        if not parts or any(part == ".." for part in parts):
+            raise ExtractError(f"unsafe path in artifact zip: {raw_name!r}")
+        if len(parts[0]) == 2 and parts[0][1] == ":":
+            raise ExtractError(f"unsafe path in artifact zip: {raw_name!r}")
+        if _is_symlink_entry(info):
+            raise ExtractError(f"symlink entry in artifact zip: {raw_name!r}")
+        target = root.joinpath(*parts)
+        resolved = target.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise ExtractError(f"artifact entry escapes destination: {raw_name!r}")
+        if info.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        if info.file_size > MAX_EXTRACTED_FILE_BYTES:
+            raise ExtractError(
+                f"artifact entry {raw_name!r} too large "
+                f"({info.file_size} > {MAX_EXTRACTED_FILE_BYTES} bytes)"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copied = 0
+        try:
+            with zf.open(info) as src, open(target, "wb") as dst:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > MAX_EXTRACTED_FILE_BYTES:
+                        raise ExtractError(
+                            f"artifact entry {raw_name!r} exceeds "
+                            f"{MAX_EXTRACTED_FILE_BYTES} bytes during extraction"
+                        )
+                    total += len(chunk)
+                    if total > MAX_EXTRACTED_BYTES:
+                        raise ExtractError(
+                            f"artifact zip exceeds {MAX_EXTRACTED_BYTES} bytes "
+                            "after extraction"
+                        )
+                    dst.write(chunk)
+        except ExtractError:
+            raise
+        except (zlib.error, zipfile.BadZipFile, OSError, EOFError, RuntimeError,
+                NotImplementedError, ValueError) as exc:
+            raise ExtractError(
+                f"cannot extract artifact entry {raw_name!r}: {exc}"
+            ) from exc
+        written.append(target)
+    return written
 
 
 # --------------------------------------------------------------------- GitHub
@@ -145,7 +263,11 @@ class GitHubAPI:
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with _opener.open(req, timeout=timeout) as resp:
-                payload = resp.read()
+                payload = (
+                    _read_limited(resp, MAX_ARTIFACT_ZIP_BYTES)
+                    if raw
+                    else resp.read()
+                )
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
             raise ExtractError(f"GitHub API {exc.code} for {url}: {detail[:300]}") from exc
@@ -189,11 +311,35 @@ class GitHubAPI:
             raw=True,
             timeout=120,
         )
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        if len(payload) > MAX_ARTIFACT_ZIP_BYTES:
+            raise ExtractError(
+                f"artifact zip is {len(payload)} bytes "
+                f"(limit {MAX_ARTIFACT_ZIP_BYTES})"
+            )
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
         zip_path = dest_dir.parent / f"{name}-{run_id}.zip"
         zip_path.write_bytes(payload)
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(dest_dir)
+        staging = dest_dir.parent / (dest_dir.name + ".staging")
+        try:
+            if staging.exists():
+                shutil.rmtree(staging)
+            with zipfile.ZipFile(zip_path) as zf:
+                safe_extract_zip(zf, staging)
+            if dest_dir.exists():
+                shutil.rmtree(dest_dir)
+            os.replace(staging, dest_dir)
+        except zipfile.BadZipFile as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise ExtractError(f"artifact zip is invalid: {exc}") from exc
+        except ExtractError:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except OSError as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise ExtractError(f"cannot extract artifact zip: {exc}") from exc
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         return dest_dir
 
 
