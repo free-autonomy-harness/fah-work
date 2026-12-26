@@ -710,6 +710,29 @@ def write_json_atomic(path: Path, payload: Any) -> None:
 
 
 # ------------------------------------------------------------------ extraction
+def _require_confirmed_outcome(facts: dict[str, Any]) -> None:
+    """T123: уроки извлекаются только из подтверждённого исхода.
+
+    Прогон уже обязан быть success (run conclusion / meta.status в
+    `extract_lesson`); здесь добавляется verify: хотя бы одна проверка и
+    все ok. Невалидированный прогон уроков не даёт (fail-closed).
+    """
+    rows = [row for row in (facts.get("verify_evidence") or []) if isinstance(row, dict)]
+    if not rows:
+        raise ExtractError(
+            "no verify evidence in artifact: уроки извлекаются только из "
+            "прогона с подтверждённым verify ok"
+        )
+    failed = [row for row in rows if row.get("ok") is not True]
+    if failed:
+        names = ", ".join(
+            sorted({str(row.get("name") or "?") for row in failed})
+        )
+        raise ExtractError(
+            f"verify not ok ({names}): уроки извлекаются только из зелёного verify"
+        )
+
+
 def extract_lesson(
     *,
     run_id: str | None = None,
@@ -761,6 +784,10 @@ def extract_lesson(
             )
         if facts_out is not None:
             write_json_atomic(facts_out, facts)
+
+        # T123: fail-closed — без подтверждённого verify (непустой
+        # verify_evidence, все проверки ok) до модели и draft не доходим.
+        _require_confirmed_outcome(facts)
 
         prompt = build_prompt(facts)
         answer = call_nvidia(
