@@ -165,8 +165,9 @@ class ConfigTest(unittest.TestCase):
             harness2.parse_config(document)
 
     def test_candidates_need_distinct_routes_and_strategies(self) -> None:
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.parse_config(config_document(b_route="route-a"))
+        # Одно-модельная цепь: одинаковый route допустим, стратегия — нет.
+        parsed = harness2.parse_config(config_document(b_route="route-a"))
+        self.assertEqual(parsed.candidates[1].route, "route-a")
         with self.assertRaises(harness2.Harness2Error):
             harness2.parse_config(config_document(b_strategy="direct"))
 
@@ -174,9 +175,10 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(harness2.Harness2Error):
             harness2.parse_config(config_document(b_strategy="invented"))
 
-    def test_assembler_route_must_differ(self) -> None:
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.parse_config(config_document(assembler_route="route-a"))
+    def test_assembler_route_may_match_candidate_route(self) -> None:
+        # Одно-модельная цепь: assembler на том же роуте допустим.
+        parsed = harness2.parse_config(config_document(assembler_route="route-a"))
+        self.assertEqual(parsed.assembler.route, "route-a")
 
     def test_missing_fields_fail_closed(self) -> None:
         document = config_document()
@@ -269,17 +271,21 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(harness2.Harness2Error):
             harness2.resolve_models(config, chain()[:2])
 
-    def test_resolve_models_rejects_same_candidate_model(self) -> None:
+    def test_resolve_models_allows_same_candidate_model(self) -> None:
         routes = chain()
         routes[1]["model"] = routes[0]["model"]
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.resolve_models(harness2.parse_config(config_document()), routes)
+        resolved = harness2.resolve_models(
+            harness2.parse_config(config_document()), routes
+        )
+        self.assertEqual(resolved.candidates[0].model, resolved.candidates[1].model)
 
-    def test_resolve_models_rejects_assembler_model_collision(self) -> None:
+    def test_resolve_models_allows_assembler_model_collision(self) -> None:
         routes = chain()
         routes[2]["model"] = routes[0]["model"]
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.resolve_models(harness2.parse_config(config_document()), routes)
+        resolved = harness2.resolve_models(
+            harness2.parse_config(config_document()), routes
+        )
+        self.assertEqual(resolved.assembler.model, resolved.candidates[0].model)
 
 
 class DecisionParseTest(unittest.TestCase):
@@ -384,19 +390,34 @@ class ResultsValidationTest(unittest.TestCase):
                     )
 
     def test_same_model_or_strategy_fails_closed(self) -> None:
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.validate_results(
-                [candidate("A", model="same"), candidate("B", model="same")]
-            )
+        # Одна модель у обоих кандидатов допустима (одно-модельная цепь,
+        # кандидаты различаются стратегией); одинаковые стратегии — отказ.
+        ordered = harness2.validate_results(
+            [candidate("A", model="same"), candidate("B", model="same")]
+        )
+        self.assertEqual([r.name for r in ordered], ["A", "B"])
         with self.assertRaises(harness2.Harness2Error):
             harness2.validate_results(
                 [candidate("A", strategy="same"), candidate("B", strategy="same")]
             )
 
     def test_whitespace_variants_are_the_same_model_or_strategy(self) -> None:
-        # candidate_report strips meta values before comparing, so accepting
-        # "model-a " / "model-a" here would make the written run dir exit 2.
-        for field in ("model", "strategy"):
+        # Стратегия: whitespace-варианты равны — отказ. Модель: совпадение
+        # допустимо (одно-модельная цепь), варианты проходят валидацию.
+        for left, right in (
+            ("model-x ", "model-x"),
+            ("\tmodel-x\n", "model-x"),
+            ("model-x", " model-x "),
+        ):
+            with self.subTest(model=(left, right)):
+                ordered = harness2.validate_results(
+                    [
+                        candidate("A", model=left),
+                        candidate("B", model=right),
+                    ]
+                )
+                self.assertEqual([r.name for r in ordered], ["A", "B"])
+        for field in ("strategy",):
             for left, right in (
                 (f"{field}-x ", f"{field}-x"),
                 (f"\t{field}-x\n", f"{field}-x"),
@@ -440,8 +461,15 @@ class ExitStatusTest(unittest.TestCase):
                 self.assertEqual(
                     harness2.exit_status(harness2.parse_config, document), 2
                 )
+        # Одинаковая модель допустима (одно-модельная цепь); стратегия/патч — нет.
+        self.assertEqual(
+            harness2.exit_status(
+                harness2.validate_results,
+                [candidate("A", model="same"), candidate("B", model="same")],
+            ),
+            0,
+        )
         for results in (
-            [candidate("A", model="same"), candidate("B", model="same")],
             [candidate("A", strategy="same"), candidate("B", strategy="same")],
             two_candidates(A=candidate("A", patch=b"")),
         ):
@@ -457,7 +485,7 @@ class ExitStatusTest(unittest.TestCase):
                 harness2.parse_config(config_document()),
                 routes,
             ),
-            2,
+            0,
         )
 
     def test_exit_0_for_valid_input(self) -> None:
@@ -517,19 +545,20 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(decision.source, "fallback")
         self.assertEqual(decision.decision, "A")
 
-    def test_assembler_model_collision_fails_closed(self) -> None:
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.decide(
-                two_candidates(),
-                harness2.AssemblerResult(text="DECISION: A", model="model-a"),
-            )
+    def test_assembler_model_collision_allowed_single_model(self) -> None:
+        # Одно-модельная цепь: модель assembler может совпадать.
+        decision = harness2.decide(
+            two_candidates(),
+            harness2.AssemblerResult(text="DECISION: A", model="model-a"),
+        )
+        self.assertEqual(decision.decision, "A")
 
-    def test_assembler_model_collision_after_strip(self) -> None:
-        with self.assertRaises(harness2.Harness2Error):
-            harness2.decide(
-                two_candidates(),
-                harness2.AssemblerResult(text="DECISION: A", model=" model-a\t"),
-            )
+    def test_assembler_model_collision_after_strip_allowed(self) -> None:
+        decision = harness2.decide(
+            two_candidates(),
+            harness2.AssemblerResult(text="DECISION: A", model=" model-a\t"),
+        )
+        self.assertEqual(decision.decision, "A")
 
     def test_assembler_text_and_patch_types_fail_closed(self) -> None:
         # Wrong types must be Harness2Error, not AttributeError.

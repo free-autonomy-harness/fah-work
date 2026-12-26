@@ -154,8 +154,8 @@ def parse_config(document: Any) -> Harness2Config:
     if len({spec.name for spec in specs}) != 2:
         raise Harness2Error("harness2 config: candidate names must be unique (A and B)")
     specs.sort(key=lambda spec: spec.name)
-    if specs[0].route == specs[1].route:
-        raise Harness2Error("harness2 config: candidates must use different routes")
+    # Роуты кандидатов могут совпадать: в одно-модельной цепи (пока только
+    # nemotron) кандидаты различаются стратегией и памятью, не моделью.
     if specs[0].strategy == specs[1].strategy:
         raise Harness2Error("harness2 config: candidates must use different strategies")
 
@@ -166,10 +166,6 @@ def parse_config(document: Any) -> Harness2Config:
         route=_non_empty_str(raw_assembler, "route", "assembler"),
         strategy=_non_empty_str(raw_assembler, "strategy", "assembler"),
     )
-    if assembler.route in {spec.route for spec in specs}:
-        raise Harness2Error(
-            "harness2 config: assembler route must differ from both candidates"
-        )
     return Harness2Config(candidates=tuple(specs), assembler=assembler)
 
 
@@ -222,10 +218,11 @@ def resolve_models(
 ) -> Harness2Config:
     """Resolve candidate/assembler routes against the chain (fail closed).
 
-    Enforces the identity rules of candidate_report: the two candidates must
-    end up with different models and the assembler must not share a model with
-    either candidate. "Smarter assembler" is an operator choice, not something
-    this code can validate.
+    Identity rule: candidates must differ by strategy; models may coincide
+    (single-model chains: nemotron-only today — candidates then differ by
+    strategy and memory mode, selection falls back to deterministic rank).
+    "Smarter assembler" is an operator choice, not something this code can
+    validate.
     """
     routes: dict[str, dict[str, Any]] = {}
     for route in chain:
@@ -248,15 +245,7 @@ def resolve_models(
     candidates = tuple(
         replace(spec, model=model_of(spec.route)) for spec in config.candidates
     )
-    if candidates[0].model == candidates[1].model:
-        raise Harness2Error(
-            "harness2 config: candidates must resolve to different models"
-        )
     assembler = replace(config.assembler, model=model_of(config.assembler.route))
-    if assembler.model in {spec.model for spec in candidates}:
-        raise Harness2Error(
-            "harness2 config: assembler model must differ from both candidate models"
-        )
     return Harness2Config(candidates=candidates, assembler=assembler)
 
 
@@ -332,8 +321,8 @@ def validate_results(results: Sequence[CandidateResult]) -> list[CandidateResult
     # Compare normalized values: candidate_report reads meta.json through
     # _non_empty_str (strip), so "model-a " / "model-a" would pass here and
     # then make the report reject the written run dir with exit 2.
-    if ordered[0].model.strip() == ordered[1].model.strip():
-        raise Harness2Error("candidates must use different models")
+    # Модели могут совпадать (одно-модельная цепь): различие кандидатов —
+    # стратегия (и память на уровне прогона), не имя модели.
     if ordered[0].strategy.strip() == ordered[1].strategy.strip():
         raise Harness2Error("candidates must use different strategies")
     return ordered
@@ -441,12 +430,8 @@ def decide(
                 raise Harness2Error(
                     "assembler model must be a non-empty string when present"
                 )
-            if assembler.model.strip() in {
-                result.model.strip() for result in ordered
-            }:
-                raise Harness2Error(
-                    "assembler model must differ from both candidate models"
-                )
+            # Модель assembler может совпадать с кандидатной (одно-модельная
+            # цепь): выбор тогда — детерминированный fallback-ранг ниже.
         if assembler.strategy is not None:
             if not isinstance(assembler.strategy, str) or not assembler.strategy.strip():
                 raise Harness2Error(
