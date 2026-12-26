@@ -59,7 +59,9 @@ class GitHubAPI:
         except urllib.error.HTTPError as exc:
             # Тело ответа GitHub внешнее (может отражать untrusted-данные или
             # значение токена) — в сообщение только через redact().
-            body = redact(exc.read().decode("utf-8", "replace")[:300])
+            # redact ДО усечения: секрет на границе 300-го символа не должен
+            # оставить сырой префикс в сообщении.
+            body = redact(exc.read().decode("utf-8", "replace"))[:300]
             raise SelectionError(
                 f"GitHub API GET {path} failed: HTTP {exc.code}: {body}"
             ) from exc

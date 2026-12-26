@@ -318,6 +318,30 @@ class SelectLessonRunTest(unittest.TestCase):
         self.assertIn("***", message)
         self.assertNotIn(secret, message)
 
+    def test_http_error_secret_at_300_char_boundary_is_redacted(self) -> None:
+        """Нит N1: redact() применяется ДО усечения до 300 символов.
+
+        Секрет, начинающийся около границы 300-го символа, не должен
+        оставить сырой префикс в SelectionError.
+        """
+        secret = "ghp_" + "q" * 36
+        # Секрет начинается за 10 символов до границы 300 — старый код
+        # (усечение до redact) оставил бы сырой префикс "ghp_qqqqqq".
+        body = ("a" * 290 + secret + "tail").encode("utf-8")
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "Server Error", {}, io.BytesIO(body)
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(sel.SelectionError) as ctx:
+                sel.GitHubAPI("tok").get_json("/repos/o/r")
+        message = str(ctx.exception)
+        self.assertIn("HTTP 500", message)
+        self.assertIn("***", message)
+        self.assertNotIn("ghp_", message)
+        self.assertNotIn(secret[:8], message)
+        self.assertNotIn(secret, message)
+
     def test_http_error_body_without_secrets_is_kept(self) -> None:
         """Чистое тело ошибки не искажается: сообщение сохраняет суть."""
         body = json.dumps({"message": "Resource not accessible by integration"}).encode("utf-8")
