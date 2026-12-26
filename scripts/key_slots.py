@@ -97,6 +97,7 @@ CLI (env-режим, workflow-allowlist)::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -917,6 +918,43 @@ def resolve_queue_alias(config: Mapping, queue: str) -> str:
     return alias
 
 
+def _queue_discriminator_int(discriminator: int | str) -> int:
+    """Дискриминатор select-queue → неотрицательное int, fail-closed.
+
+    Принимаются ровно две формы (T107 follow-up, BLOCKER B1):
+
+    - int-подобная: ``int`` или строка из ASCII-цифр (issue-путь, прежняя
+      семантика ``issue % len(pool)``);
+    - hex-строка (task-путь: SHA из ``inputs.base_sha``): стабильный хэш
+      строки → int. Формула: ``int(sha256(hex_lower.encode("ascii"))
+      .hexdigest()[:16], 16)`` — старшие 64 бита SHA-256 от hex-текста в
+      нижнем регистре (без префикса ``0x``), диапазон ``0..2**64-1``.
+      Формула детерминирована и задокументирована в docstring
+      :func:`select_queue_key_name`.
+
+    Всё остальное (пустая строка, минус, мусор, ``0x``-префикс) —
+    :class:`QueueSelectionError` без угадывания; сам дискриминатор в
+    сообщение не попадает.
+    """
+    if isinstance(discriminator, bool):
+        raise QueueSelectionError(
+            "discriminator must be an integer or a hex string (SHA)"
+        )
+    if isinstance(discriminator, int):
+        if discriminator < 0:
+            raise QueueSelectionError("discriminator must be >= 0")
+        return discriminator
+    text = str(discriminator or "").strip()
+    if _ASCII_INDEX_RE.match(text):
+        return int(text)
+    if text and re.fullmatch(r"[0-9a-fA-F]+", text):
+        digest = hashlib.sha256(text.lower().encode("ascii")).hexdigest()
+        return int(digest[:16], 16)
+    raise QueueSelectionError(
+        "discriminator must be an integer or a hex string (SHA)"
+    )
+
+
 def select_queue_key_name(
     queue: str,
     discriminator: int | str,
@@ -925,23 +963,38 @@ def select_queue_key_name(
     purpose: str | None = None,
     config: Mapping | None = None,
 ) -> str:
-    """Стабильно выбрать ИМЯ ключа очереди по дискриминатору (issue).
+    """Стабильно выбрать ИМЯ ключа очереди по дискриминатору.
+
+    Дискриминатор — число или hex-строка:
+
+    - int-подобная строка/число (issue-путь: ``github.event.inputs.issue``):
+      прежняя семантика без изменений — ``index = int(discriminator) % len(pool)``,
+      0 → первый кандидат;
+    - hex-строка (task-путь: 40-символьный SHA в ``inputs.base_sha``,
+      SHA-дискриминатор не приводится к int): stable-hash → неотрицательное
+      int по формуле ``int(sha256(d.hex().encode("ascii")).hexdigest()[:16], 16)``
+      (d — вход в нижнем регистре без ведущего "0x"; берутся старшие 64 бита
+      дайджеста, 0 <= index < 2**64), затем тот же ``index % len(pool)``.
+      Формула фиксирована кодом: один и тот же SHA всегда попадает на один и
+      тот же ключ, изменения размера очереди единственный легальный способ
+      переназначения.
 
     ``alias`` — явное имя секрета из ``fah.config.yml``: имя проверяется на
     канон и принадлежность очереди ДО чтения значения (см.
     :func:`_validate_queue_alias`); если доступен (есть в секретах с непустым
     значением), выбирается ВСЕГДА он; иначе — динамическое обнаружение
-    очереди и ``index = int(discriminator) % len(pool)``, 0 → первый
-    кандидат. ``pool`` для SubQ с ``purpose`` сужен приоритетом
-    (:func:`preferred_queue_candidates`): issue при живом Q6 всегда берёт
-    Q6, service ротирует Q4/Q5 и берёт Q6 только при их отсутствии. Один и
-    тот же issue всегда попадает на один и тот же ключ; добавление нового
-    ключа очереди автоматически расширяет ротацию — без правок
-    конфига/vars/кода.
+    очереди и индекс по дискриминатору (выше). ``pool`` для SubQ с
+    ``purpose`` сужен приоритетом (:func:`preferred_queue_candidates`):
+    issue при живом Q6 всегда берёт Q6, service ротирует Q4/Q5 и берёт Q6
+    только при их отсутствии. Один и тот же дискриминатор всегда попадает на
+    один и тот же ключ; добавление нового ключа очереди автоматически
+    расширяет ротацию — без правок конфига/vars/кода.
 
     Fail-closed: пустая очередь → :class:`QueueSelectionError` с явной
-    причиной (никакого fallback на другую очередь). Значения ключей никогда
-    не попадают в исключения — только имена кандидатов и размер очереди.
+    причиной (никакого fallback на другую очередь); не-int/не-hex мусор —
+    тоже :class:`QueueSelectionError`, никакого угадывания. Значения ключей
+    никогда не попадают в исключения — только имена кандидатов и размер
+    очереди.
     """
     env = os.environ if env is None else env
     kind = _queue_kind(queue)
@@ -970,13 +1023,9 @@ def select_queue_key_name(
             "secret and no NVIDIA_API_KEY with a non-empty value"
         )
     try:
-        disc = int(str(discriminator).strip())
-    except (TypeError, ValueError):
-        raise QueueSelectionError(
-            f"discriminator must be an integer, got {discriminator!r}"
-        ) from None
-    if disc < 0:
-        raise QueueSelectionError(f"discriminator must be >= 0, got {disc}")
+        disc = _queue_discriminator_int(discriminator)
+    except QueueSelectionError:
+        raise
     pool = preferred_queue_candidates(kind, candidates, purpose, config)
     return pool[disc % len(pool)]
 

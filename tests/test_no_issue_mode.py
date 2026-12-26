@@ -8,6 +8,8 @@ Issue-путь остаётся прежним; issue-less прогон:
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -311,6 +313,46 @@ class NoIssueChainTest(unittest.TestCase):
         env.pop("HARNESS_KEY_SLOT")
         info = key_slots.apply_key_slot(None, env)
         self.assertEqual(info["slot"], 1)
+
+    def test_task_mode_sha_discriminator_selects_q1_key(self) -> None:
+        """BLOCKER B1: task-режим передаёт SHA (inputs.base_sha) селектору.
+
+        Раньше ``int(sha)`` ронял шаг селектора при живых Q1-ключах — job
+        task никогда не стартовал. Локальная репродукция live-гейта: тот же
+        вызов, что в plan (agent.yml, шаг nvidia-key), env-режим allowlist,
+        SHA вместо issue → exit 0 и стабильное имя ключа.
+        """
+        from scripts import key_slots
+
+        sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+        argv = [
+            "select-queue", "--queue", "issue",
+            "--discriminator", sha, "--config", "no-such-fah.config.yml",
+        ]
+        env = {
+            "NVIDIA_API_KEY": "k-base",
+            "NVIDIA_API_KEY_1": "k1",
+            "NVIDIA_API_KEY_3": "k3",
+        }
+        output = tempfile.TemporaryDirectory()
+        try:
+            github_output = Path(output.name) / "github-output.txt"
+            results = []
+            for _ in range(2):
+                github_output.write_text("", encoding="utf-8")
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(github_output)}), \
+                        contextlib.redirect_stdout(stdout), \
+                        contextlib.redirect_stderr(stderr):
+                    code = key_slots.select_queue_cli(argv)
+                self.assertEqual(code, 0, stderr.getvalue())
+                self.assertNotIn("k-base", stderr.getvalue())
+                results.append(github_output.read_text(encoding="utf-8"))
+            self.assertEqual(results[0], results[1])
+            self.assertRegex(results[0], r"^name=NVIDIA_API_KEY(_[13])?\n$")
+        finally:
+            output.cleanup()
 
 
 class AgentWorkflowNoIssueTest(unittest.TestCase):
