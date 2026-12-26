@@ -2654,6 +2654,54 @@ class ChainTest(unittest.TestCase):
             self.assertIn("***", explore["error"])
             self.assertNotIn("supersecret1", (out / "meta.json").read_text(encoding="utf-8"))
 
+    def test_harness2_candidate_meta_error_is_redacted(self) -> None:
+        """Read-only redact-аудит: финальная страховка meta["error"] в
+        run_harness2_candidate перед записью meta.json.
+
+        ChainError из run_route (git/rsync stderr[-2000:] с секретом) ловится
+        в attempt["error"] -> meta["error"] -> meta.json кандидата, а артефакт
+        уходит в upload if: always(). Перед записью meta.json финальный redact
+        обязан вычистить секрет (значение NVIDIA_API_KEY из окружения).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "cand"
+            candidate = {
+                "name": "cand-a",
+                "route": {
+                    "name": "only",
+                    "provider": "nvidia",
+                    "model": run_chain.NVIDIA_NEMOTRON,
+                    "key_env": "NVIDIA_API_KEY",
+                },
+                "strategy": "direct",
+            }
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+                    mock.patch.object(
+                        run_chain, "run_route",
+                        side_effect=run_chain.ChainError("rsync err: supersecret1"),
+                    ):
+                result = run_chain.run_harness2_candidate(
+                    candidate,
+                    prompt="p",
+                    base=root / "base",
+                    workspace=root / "ws",
+                    out_dir=out_dir,
+                    timeout=10,
+                    image="img",
+                    deadline=None,
+                    seed=None,
+                    verify_checks=[],
+                    target="sandbox",
+                )
+            meta_path = out_dir / "meta.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertIn("rsync err", meta["error"])
+            self.assertNotIn("supersecret1", meta["error"])
+            self.assertIn("***", meta["error"])
+            self.assertEqual(meta["error"], result["meta"]["error"])
+            self.assertNotIn("supersecret1", meta_path.read_text(encoding="utf-8"))
+
     def test_failed_explore_does_not_block_main_route(self) -> None:
         # Live-кейс review-fix: explore-субагент висит до deadline и раньше
         # убивал маршрут целиком (main не вызывался). Теперь провал explore
