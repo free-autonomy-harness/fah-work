@@ -586,6 +586,91 @@ class ChainTest(unittest.TestCase):
             self.assertTrue((out_dir / "hermes-logs").is_dir())
             self.assertIn(f"{out_dir / 'hermes-logs'}:/opt/data/logs", cmd)
 
+    def test_hermes_home_logs_dir_root_symlink_not_followed(self) -> None:
+        """T112 (a): hermes_home_logs_dir не следует корню-симлинку.
+
+        mkdir(exist_ok=True) пропустил бы pre-planted симлинк (is_dir()
+        следует ссылкам), и docker -v смонтировал бы ЦЕЛЬ ссылки в контейнер
+        на запись. Guard должен убрать ссылку (цель не тронута) и создать
+        настоящий каталог.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            host_dir = root / "host-logs"
+            host_dir.mkdir()
+            host_log = host_dir / "gateway-stdio.log"
+            host_log.write_text("Authorization: Bearer supersecret1\n", encoding="utf-8")
+            logs_link = out_dir / "hermes-logs"
+            logs_link.symlink_to(host_dir, target_is_directory=True)
+
+            logs_dir = run_chain.hermes_home_logs_dir(out_dir)
+
+            # Цель не прочитана и не перезаписана; ссылка убрана, вместо неё
+            # создан настоящий каталог.
+            self.assertEqual(logs_dir, out_dir / "hermes-logs")
+            self.assertIn("supersecret1", host_log.read_text(encoding="utf-8"))
+            self.assertFalse(logs_dir.is_symlink())
+            self.assertTrue(logs_dir.is_dir())
+
+    def test_hermes_home_logs_dir_root_file_not_followed(self) -> None:
+        """T112 (a): pre-planted файл/FIFO на месте hermes-logs убирается.
+
+        O_DIRECTORY-флаг не даёт открыть не-каталог: fail-closed — запись
+        удаляется (docker смонтировал бы её каталогом), ничего не читается.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            planted = out_dir / "hermes-logs"
+            planted.write_text("not a directory\n", encoding="utf-8")
+
+            logs_dir = run_chain.hermes_home_logs_dir(out_dir)
+
+            self.assertFalse(planted.is_symlink())
+            self.assertTrue(planted.is_dir())
+
+    def test_hermes_home_logs_dir_root_swap_race_not_followed(self) -> None:
+        """T112 (a): гонка между созданием и проверкой корня не ведёт к
+        монтированию симлинка.
+
+        Если между mkdir и повторной O_NOFOLLOW-проверкой корень успели
+        подменить ссылкой, повторная проверка это ловит: запись убирается,
+        fail-closed.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            host_dir = root / "host-logs"
+            host_dir.mkdir()
+            logs_dir = out_dir / "hermes-logs"
+            swaps = {"count": 0}
+
+            real_mkdir = os.mkdir
+
+            def racing_mkdir(path, *args, **kwargs):
+                result = real_mkdir(path, *args, **kwargs)
+                # Гонка: сразу после создания подменяем каталог ссылкой
+                # (до повторной проверки).
+                if os.fspath(path) == os.fspath(logs_dir):
+                    swaps["count"] += 1
+                    logs_dir.rmdir()
+                    logs_dir.symlink_to(host_dir, target_is_directory=True)
+                return result
+
+            with mock.patch.object(run_chain.os, "mkdir", side_effect=racing_mkdir):
+                returned = run_chain.hermes_home_logs_dir(out_dir)
+
+            # Повторная проверка поймала подмену: ссылка убрана, fail-closed —
+            # docker смонтировал бы отсутствующий каталог (создал бы его сам),
+            # а не цель ссылки.
+            self.assertEqual(returned, logs_dir)
+            self.assertEqual(swaps["count"], 1)
+            self.assertFalse(logs_dir.is_symlink())
+            self.assertFalse(logs_dir.exists())
+
     def test_hermes_home_logs_redacted_and_tail_surfaced(self) -> None:
         """Секреты вырезаются из собранных логов; хвост managed-worker.log
         попадает в attempt при падении маршрута."""
