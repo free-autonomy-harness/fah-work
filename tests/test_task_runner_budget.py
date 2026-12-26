@@ -69,6 +69,26 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
         # Жёсткий pre-publish require убран: bench/report не блокирует публикацию.
         self.assertNotIn("Require candidate_report.py", steps)
 
+    def test_agent_bench_checkout_not_skipped_when_var_unset(self) -> None:
+        # Живой инцидент 2026-12-26 (run 51922622362): шаги чекаута
+        # fah-shell в agent.yml скипались при unset vars.HARNESS2_ENABLED
+        # (loose-сравнение '' != '0' в GH expressions ложно), из-за чего
+        # bench падал с отсутствующим candidate_report.py. Форма условия
+        # обязана совпадать с bench-шагом: (vars.X || '1') != '0'.
+        agent = yaml.safe_load(
+            (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
+        ) or {}
+        steps = agent["jobs"]["agent"]["steps"]
+        by_name = {s.get("name"): s for s in steps}
+        for name in (
+            "Fah-shell read token",
+            "Checkout fah-shell candidate report",
+            "Require candidate_report.py",
+        ):
+            self.assertIn("(vars.HARNESS2_ENABLED || '1') != '0'", by_name[name].get("if", ""), name)
+        bench = by_name["Bench report (Harness², post-publish)"]["run"]
+        self.assertIn("candidate_report.py missing; bench skipped", bench)
+
     def test_issue_less_chain_starts_subagent_monitor(self) -> None:
         # Регрессия: issue-less путь шёл в run_chain.py мимо run_agent.sh —
         # единственного места старта subagent_monitor. Explore/subagent

@@ -194,6 +194,7 @@ RSYNC_EXCLUDES = [
     "--exclude", ".turbo/",
     # Файлы протокола сабагентов — служебные, не исходники таргета.
     # Иначе response с текстом задачи может уехать в PR.
+    "--exclude", "harness-state.json",
     "--exclude", "harness-subagent-request.json",
     "--exclude", "harness-subagent-response.json",
     "--exclude", ".harness-subagents/",
