@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -453,6 +455,67 @@ class NotifyTest(unittest.TestCase):
                 # возвращает 1, но больше не падает на импорте.
                 expected = (0, 1) if name == "notify.py" else (0,)
                 self.assertIn(proc.returncode, expected, f"{name}: {proc.stderr[-500:]}")
+
+
+class ApiErrorRedactTest(unittest.TestCase):
+    """HTTP-ошибка GitHub: тело ответа и сырые исключения не утекают в stderr.
+
+    err_body — тело ответа GitHub, который мог отражать untrusted-данные
+    (issue, комментарии). Остальной notify redact'ит detail — здесь то же
+    правило, иначе непоследовательность: секрет (например, значение GH_TOKEN),
+    отражённый в ошибке API, попадал бы в stderr в открытом виде.
+    """
+
+    # Сентинелы собираются в runtime из частей: gitleaks сканирует added
+    # lines, секрет-подобных литералов в фикстурах быть не должно. redact
+    # матчит значения env *_TOKEN/_KEY/_SECRET — как для реального GH_TOKEN.
+    TOKEN_LIKE = "ghp_" + "x" * 36
+    SK_LIKE = "sk-" + "a" * 20
+
+    def test_http_error_body_with_secret_is_redacted(self) -> None:
+        """Тело с отражённым значением токена печатается без сырого значения."""
+        body = json.dumps({"message": f"bad credential {self.TOKEN_LIKE} {self.SK_LIKE}"})
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 422, "Unprocessable Entity", {}, io.BytesIO(body.encode())
+        )
+        env = {
+            "GH_TOKEN": self.TOKEN_LIKE,
+            "MODEL_API_KEY": self.SK_LIKE,
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+                    self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
+        stderr = fake_err.getvalue()
+        self.assertIn("[notify] api GET /repos/o/x failed: 422", stderr)
+        self.assertIn("***", stderr)
+        self.assertNotIn(self.TOKEN_LIKE, stderr)
+        self.assertNotIn(self.SK_LIKE, stderr)
+
+    def test_http_error_body_without_secrets_is_printed_as_is(self) -> None:
+        """Чистое тело не искажается: прежний вывод сохраняется."""
+        body = json.dumps({"message": "Resource not accessible by integration"})
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden", {}, io.BytesIO(body.encode())
+        )
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with mock.patch.dict(os.environ, {"GH_TOKEN": "x" * 12}, clear=False):
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+                    self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
+        stderr = fake_err.getvalue()
+        self.assertIn("[notify] api GET /repos/o/x failed: 403", stderr)
+        self.assertIn("Resource not accessible by integration", stderr)
+
+    def test_generic_exception_in_api_is_redacted(self) -> None:
+        """Сырое {exc} из api() тоже проходит через redact."""
+        error = urllib.error.URLError(f"credential {self.TOKEN_LIKE} rejected")
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            with mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN_LIKE}, clear=False):
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
+                    self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
+        stderr = fake_err.getvalue()
+        self.assertIn("[notify] api GET /repos/o/x error:", stderr)
+        self.assertNotIn(self.TOKEN_LIKE, stderr)
 
 
 class GitleaksFeedbackTest(unittest.TestCase):
