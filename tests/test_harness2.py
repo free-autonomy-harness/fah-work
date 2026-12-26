@@ -381,13 +381,15 @@ class ResultsValidationTest(unittest.TestCase):
         with self.assertRaises(harness2.Harness2Error):
             harness2.validate_results([candidate("A"), candidate("A")])
 
-    def test_empty_patch_fails_closed(self) -> None:
+    def test_empty_patch_allowed_as_noop(self) -> None:
+        # No-op допустим: задача уже удовлетворена, реальных изменений нет.
+        # Раньше это маскировалось утёкшим harness-state.json в патче.
         for patch in (b"", b"  \n"):
             with self.subTest(patch=patch):
-                with self.assertRaises(harness2.Harness2Error):
-                    harness2.validate_results(
-                        two_candidates(A=candidate("A", patch=patch))
-                    )
+                ordered = harness2.validate_results(
+                    two_candidates(A=candidate("A", patch=patch))
+                )
+                self.assertEqual([r.name for r in ordered], ["A", "B"])
 
     def test_same_model_or_strategy_fails_closed(self) -> None:
         # Одна модель у обоих кандидатов допустима (одно-модельная цепь,
@@ -461,7 +463,8 @@ class ExitStatusTest(unittest.TestCase):
                 self.assertEqual(
                     harness2.exit_status(harness2.parse_config, document), 2
                 )
-        # Одинаковая модель допустима (одно-модельная цепь); стратегия/патч — нет.
+        # Одинаковая модель допустима (одно-модельная цепь). Пустой патч
+        # (no-op) тоже допустим. Одинаковая стратегия — нет.
         self.assertEqual(
             harness2.exit_status(
                 harness2.validate_results,
@@ -469,9 +472,15 @@ class ExitStatusTest(unittest.TestCase):
             ),
             0,
         )
+        self.assertEqual(
+            harness2.exit_status(
+                harness2.validate_results,
+                two_candidates(A=candidate("A", patch=b"")),
+            ),
+            0,
+        )
         for results in (
             [candidate("A", strategy="same"), candidate("B", strategy="same")],
-            two_candidates(A=candidate("A", patch=b"")),
         ):
             with self.subTest(results=results):
                 self.assertEqual(
@@ -714,7 +723,7 @@ class RunDirTest(unittest.TestCase):
             run_dir = Path(tmp) / "harness2"
             with self.assertRaises(harness2.Harness2Error):
                 harness2.write_run_dir(
-                    run_dir, two_candidates(A=candidate("A", patch=b""))
+                    run_dir, [candidate("A"), candidate("A")]
                 )
             self.assertFalse(run_dir.exists())
             self.assertEqual(list(Path(tmp).iterdir()), [])

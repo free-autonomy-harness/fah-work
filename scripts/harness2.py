@@ -316,8 +316,11 @@ def validate_results(results: Sequence[CandidateResult]) -> list[CandidateResult
             raise Harness2Error(
                 f"candidate {result.name}: attempts must be a non-negative integer"
             )
-        if not isinstance(result.patch, (bytes, bytearray)) or not result.patch.strip():
-            raise Harness2Error(f"candidate {result.name}: empty patch")
+        if not isinstance(result.patch, (bytes, bytearray)):
+            raise Harness2Error(f"candidate {result.name}: patch must be bytes")
+        # Пустой патч допустим: это no-op (задача уже удовлетворена; реальных
+        # изменений нет). Раньше такой случай маскировался утёкшим служебным
+        # harness-state.json; после его исключения no-op стал явным.
     # Compare normalized values: candidate_report reads meta.json through
     # _non_empty_str (strip), so "model-a " / "model-a" would pass here and
     # then make the report reject the written run dir with exit 2.

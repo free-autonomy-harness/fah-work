@@ -391,8 +391,13 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("not an available route", self.read_meta()["error"])
 
-    def test_empty_candidate_patch_fails_closed(self) -> None:
-        """Кандидат без изменений = пустой patch → exit 2, ничего не публикуем."""
+    def test_empty_candidate_patch_treated_as_noop(self) -> None:
+        """Кандидат без изменений (empty patch) = валидный no-op, не fail-closed.
+
+        Регрессия live run 51932544424: harness-state.json исключён из
+        RSYNC_EXCLUDES, поэтому истинный no-op давал empty patch -> missing
+        patch.diff -> harness2 fail closed.
+        """
         def fake(route_cfg, *, prompt, base, workspace, out_dir, **kwargs):
             workspace = Path(workspace)
             run_chain.reset_workspace(base, workspace)
@@ -402,11 +407,21 @@ class Harness2Test(unittest.TestCase):
                 )
             elif route_cfg["name"] != "cand-b":
                 (workspace / "cand-a.txt").write_text("a\n", encoding="utf-8")
+            # cand-b намеренно не меняет workspace -> no-op empty patch
             return {"route": route_cfg["name"], "exit": 0, "error": None}
 
-        self.assertEqual(self.run_main(fake), 2)
-        self.assertEqual(self.read_meta()["status"], "failed")
-        self.assertFalse((self.out / "patch.diff").exists())
+        self.assertEqual(self.run_main(fake), 0)
+        meta = self.read_meta()
+        self.assertEqual(meta["status"], "success")
+        h2 = meta["harness2"]
+        self.assertTrue(h2["enabled"])
+        # B — no-op: пустой patch.diff, verify pass (no-op)
+        b_meta = json.loads((self.out / "harness2" / "B" / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(b_meta["files"], [])
+        self.assertTrue(b_meta.get("no_op"))
+        self.assertEqual(b_meta["verify"]["verdict"], "pass")
+        self.assertTrue((self.out / "harness2" / "B" / "patch.diff").exists())
+        self.assertEqual((self.out / "harness2" / "B" / "patch.diff").read_bytes(), b"")
 
     def test_validation_rejects_zero_one_three_candidates(self) -> None:
         for count, names in ((0, ()), (1, ("A",)), (3, ("A", "B", "C"))):
@@ -465,11 +480,12 @@ class Harness2Test(unittest.TestCase):
         with self.assertRaises(run_chain.Harness2Error):
             run_chain.validate_harness2_run(run_dir)
 
-    def test_validation_rejects_empty_or_missing_patch(self) -> None:
+    def test_validation_allows_empty_patch_but_rejects_missing(self) -> None:
         run_dir = self._valid_run_dir()
         (run_dir / "A" / "patch.diff").write_text(" \n\t\n", encoding="utf-8")
-        with self.assertRaises(run_chain.Harness2Error):
-            run_chain.validate_harness2_run(run_dir)
+        # Пустой патч (no-op) валиден.
+        run_chain.validate_harness2_run(run_dir)
+        # Отсутствующий patch.diff — по-прежнему fail-closed.
         (run_dir / "B" / "patch.diff").unlink()
         with self.assertRaises(run_chain.Harness2Error):
             run_chain.validate_harness2_run(run_dir)
