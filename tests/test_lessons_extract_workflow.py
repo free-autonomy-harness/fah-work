@@ -1,4 +1,4 @@
-"""Вариант B + auto-chain: `work / lessons-extract` НЕ публикует уроки сам.
+"""Вариант B, dispatch-only: `work / lessons-extract` НЕ публикует уроки сам.
 
 Контракт workflow:
 - публикация целиком в fah-shell / memory-publish: в этом workflow нет
@@ -10,8 +10,9 @@
   extractor'а, без `--structured-memory-dir`);
 - результат — artifact `lessons-extract-<run_id>` (draft.json,
   facts.json, карантин) для fah-shell / memory-publish;
-- ручной режим (workflow_dispatch, run_id опционален) сохранён; авто-режим
-  срабатывает на workflow_run успешного work/agent;
+- запуск только workflow_dispatch с default branch (main) — guard-канон
+  (секреты/токены); run_id опционален (auto-capable: пустой => выбрать
+  последний успешный agent run с harness-output);
 - run_id выбирается/валидируется скриптом select_lesson_run.py (успех +
   артефакт harness-output), входы только через env;
 - после успешного extract делается repository_dispatch в fah-shell узким
@@ -59,11 +60,15 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
         self.assertFalse(run_id["required"])
         self.assertEqual(run_id.get("default", ""), "")
 
-    def test_workflow_run_trigger_auto_chain(self) -> None:
-        self.assertIn("workflow_run", self.on)
-        wr = self.on["workflow_run"]
-        self.assertEqual(wr["types"], ["completed"])
-        self.assertIn("work / agent", wr["workflows"])
+    def test_dispatch_only_auto_capable_contract(self) -> None:
+        # Канон безопасности (guard): workflow с секретами остаётся dispatch-only.
+        triggers = set(self.on) if isinstance(self.on, dict) else {self.on}
+        self.assertEqual(triggers, {"workflow_dispatch"})
+        # Auto-capable: пустой run_id => select_lesson_run.py выберет последний
+        # успешный agent run с harness-output (доверенный dispatch, без workflow_run).
+        run_id = self.on["workflow_dispatch"]["inputs"]["run_id"]
+        self.assertFalse(run_id["required"])
+        self.assertEqual(run_id.get("default", ""), "")
 
     def test_publication_is_documented_as_fah_shell(self) -> None:
         # Комментарии workflow обязаны называть публикатора (вариант B),
@@ -210,15 +215,16 @@ class LessonsExtractWorkflowTest(unittest.TestCase):
         env = step.get("env") or {}
         self.assertEqual(env.get("GH_TOKEN"), "${{ steps.work-read.outputs.token }}")
         self.assertEqual(env.get("INPUT_RUN_ID"), "${{ inputs.run_id || '' }}")
-        self.assertEqual(env.get("WORKFLOW_RUN_ID"), "${{ github.event.workflow_run.id || '' }}")
+        # Dispatch-only: никаких workflow_run/env-событий в resolve-шаге.
+        self.assertNotIn("WORKFLOW_RUN_ID", env)
+        self.assertNotIn("EVENT_NAME", env)
 
-    def test_job_guard_allows_manual_main_and_successful_workflow_run(self) -> None:
-        cond = str(self.doc["jobs"]["extract"]["if"])
-        self.assertIn("workflow_dispatch", cond)
-        self.assertIn("refs/heads/main", cond)
-        self.assertIn("workflow_run", cond)
-        self.assertIn("workflow_run.conclusion", cond)
-        self.assertIn("success", cond)
+    def test_job_guard_exact_dispatch_only_main(self) -> None:
+        cond = self.doc["jobs"]["extract"]["if"]
+        self.assertEqual(
+            cond,
+            "github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'",
+        )
 
 
 class LessonsExtractQ2QueueTest(unittest.TestCase):

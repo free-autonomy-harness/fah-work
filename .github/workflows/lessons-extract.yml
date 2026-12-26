@@ -9,16 +9,15 @@ name: work / lessons-extract
 # `lessons-extract-<run_id>` (draft.json, facts.json, карантин) для
 # fah-shell / memory-publish; авто-публикации из fah-work нет.
 #
-# Авто-цепочка (P1.3): после успешного `work / agent` (workflow_run) этот
-# workflow выбирает/валидирует run_id (скрипт select_lesson_run.py: run должен
-# быть success и иметь артефакт harness-output), извлекает урок и по успеху
-# шлёт repository_dispatch в fah-shell (memory-publish) с run_id/именем
-# артефакта. Это cross-repo цепочка, поэтому используется repository_dispatch
-# (workflow_run работает только внутри одного репо).
+# Auto-capable (P1): workflow остаётся dispatch-only (канон безопасности:
+# секреты/токены). `run_id` опционален: при пустом значении скрипт
+# select_lesson_run.py выбирает последний успешный `work / agent` run с
+# артефактом harness-output (fail-closed, если подходящего нет). Это позволяет
+# запускать извлечение вручную или доверенным диспетчером (workflow_dispatch)
+# без явного run_id; авто-триггер через workflow_run намеренно НЕ используется.
 #
 # Доверенные границы:
-# * ручной запуск (workflow_dispatch) только с default branch (main);
-# * авто-запуск только по workflow_run успешного work/agent;
+# * запуск только через workflow_dispatch с default branch (main);
 # * факты берутся ТОЛЬКО из артефакта прогона (meta.json, route-*-answer.md,
 #   verify-результаты), модель их формулирует, но не выдумывает;
 # * невалидный ответ модели/урок → карантин, в draft не попадает
@@ -30,9 +29,6 @@ name: work / lessons-extract
 # Входы (run_id и т.п.) идут только через env — CV103: пользовательский
 # input нельзя интерполировать в run-блок (GitHub подставит его до bash).
 on:
-  workflow_run:
-    workflows: ["work / agent"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       lesson_model:
@@ -41,7 +37,7 @@ on:
         type: string
         default: ""
       run_id:
-        description: "id прогона work/agent (успешный, с verify-доказательствами). Пусто при авто-запуске (workflow_run)."
+        description: "id прогона work/agent (успешный, с verify-доказательствами). Пусто = выбрать последний успешный run с harness-output."
         required: false
         type: string
         default: ""
@@ -56,11 +52,9 @@ concurrency:
 
 jobs:
   extract:
-    # Аудит 2026-12-19: ручной dispatch только с default branch (main) — job
-    # читает secrets. Авто-запуск только для успешного завершения work/agent.
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    # Аудит 2026-12-19: workflow_dispatch-джобы с секретами пиннятся на main.
+    # Точное выражение guard'а зафиксировано в tests/test_workflow_dispatch_ref_guards.py.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -98,8 +92,8 @@ jobs:
           repositories: ${{ steps.work.outputs.name }}
           permission-actions: read
 
-      # Выбор/валидация run_id: ручной ввод ИЛИ авто (workflow_run). Скрипт
-      # проверяет, что прогон успешный и содержит артефакт harness-output
+      # Выбор/валидация run_id: явный ввод ИЛИ авто-выбор (пустой run_id).
+      # Скрипт проверяет, что прогон успешный и содержит артефакт harness-output
       # (digest/harness2 out). Fail-closed: без подходящего прогона — ошибка.
       - name: Resolve agent run id
         id: select-run
@@ -107,16 +101,9 @@ jobs:
           GH_TOKEN: ${{ steps.work-read.outputs.token }}
           WORK_REPO: ${{ github.repository }}
           INPUT_RUN_ID: ${{ inputs.run_id || '' }}
-          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id || '' }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          run_id=""
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            run_id="$INPUT_RUN_ID"
-          else
-            run_id="$WORKFLOW_RUN_ID"
-          fi
+          run_id="$INPUT_RUN_ID"
           if [ -n "$run_id" ]; then
             python3 work/scripts/select_lesson_run.py \
               --repo "$WORK_REPO" \
@@ -140,12 +127,10 @@ jobs:
         env:
           SELECTED_RUN_ID: ${{ steps.select-run.outputs.run_id || '' }}
           EVENT_NAME: ${{ github.event_name }}
-          WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion || '' }}
         run: |
           {
             echo "## lessons-extract"
             echo "- event: ${EVENT_NAME}"
-            echo "- workflow_run conclusion: ${WORKFLOW_RUN_CONCLUSION:-n/a}"
             if [ -n "$SELECTED_RUN_ID" ]; then
               echo "- selected agent run_id: ${SELECTED_RUN_ID}"
             else
