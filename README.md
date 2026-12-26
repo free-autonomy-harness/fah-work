@@ -50,9 +50,16 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   провайдер остаётся декларативным в `fah.config.yml`.
 - **`NVIDIA_API_KEY`** — ключ NVIDIA-маршрута цепочки
   (`nemotron-super-vl-nvidia`; org secret, visibility на `fah-work`).
-  Опционально несколько ключей `NVIDIA_API_KEY_1..N` + переменная
-  `HARNESS_KEY_SLOTS=N` для параллельных слотов (1 ключ = 1 слот;
-  без нумерованных ключей параллелизма нет).
+  Опционально несколько ключей `NVIDIA_API_KEY_1..16`. Ёмкость харнеса —
+  сумма лимитов живых ключей: `providers.<p>.limit` из `fah.config.yml`
+  (override `HARNESS_KEY_LIMIT_<PROVIDER>`); переменная
+  `HARNESS_KEY_SLOTS=N` — только fallback-коридор для CI, когда живых
+  ключей не обнаружено. Очереди: Q1 `issue` (base + нечётные ключи) и
+  Q2 `service` (чётные), без fallback между ними; выбирает ключ
+  `python scripts/key_slots.py select-queue --queue <q> --discriminator
+  <issue> --config fah.config.yml` (env-режим, из secrets allowlist'ом).
+  Слот/ключ не найден → fail-closed: отсутствующий ключ не подменяется
+  чужим.
 - **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
   mistral для FreeLLMAPI-роутера и provider-smoke); прямой провайдер mistral
   поддержан в `run_chain.py`, но в боевой цепочке маршрута нет.
