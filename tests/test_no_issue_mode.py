@@ -399,15 +399,16 @@ class AgentWorkflowNoIssueTest(unittest.TestCase):
         self.assertNotIn("runs-on", job)
         self.assertNotIn("steps", job)
 
-    def test_task_job_passes_slot_key_like_issue_path(self) -> None:
-        """Task-режим берёт ключ своего слота, а не один общий NVIDIA_API_KEY."""
+    def test_task_job_passes_selector_chosen_key(self) -> None:
+        """Task-режим получает ключ из Q1-селектора очереди в plan, не ручной слот."""
         key = self.task_job["secrets"]["NVIDIA_API_KEY"]
-        slot = "secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)]"
-        self.assertIn(slot, key)
-        # Legacy-одиночка допустим только при одном слоте -- как в agent job.
-        self.assertIn("needs.plan.outputs.slots == '1'", key)
-        self.assertIn("secrets.NVIDIA_API_KEY", key)
-        self.assertLess(key.index(slot), key.index("secrets.NVIDIA_API_KEY"))
+        # Динамический выбор: секрет передаётся по ИМЕНИ из outputs шага
+        # nvidia-key (job plan); ручной формат NVIDIA_API_KEY_<slot> и
+        # legacy-одиночка удалены (fail-closed: пустая Q1 роняет plan).
+        self.assertEqual(key, "${{ secrets[needs.plan.outputs.nvidia_key_secret] }}")
+        self.assertNotIn("format('NVIDIA_API_KEY_", key)
+        self.assertNotIn("needs.plan.outputs.slots == '1'", key)
+        self.assertNotIn("|| ''", key)
 
     def test_task_job_never_passes_token_or_raw_secrets(self) -> None:
         job = self.task_job

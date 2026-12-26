@@ -91,7 +91,24 @@ jobs:
       slots: ${{ steps.key-slot.outputs.slots }}
       budget: ${{ steps.key-slot.outputs.budget }}
       timeout: ${{ steps.key-slot.outputs.timeout }}
+      # T107 (follow-up): имя выбранного Q1-секрета для task-режима. Job task
+      # -- reusable-вызов, у него нет своих шагов, поэтому селектор живёт
+      # здесь (в plan), а caller передаёт секрет по этому имени.
+      nvidia_key_secret: ${{ steps.nvidia-key.outputs.name }}
     steps:
+      # T107 (follow-up): селектор очереди читает scripts/key_slots.py и
+      # fah.config.yml из репозитория — plan делает shallow-checkout (без
+      # credentials) и ставит PyYAML до шага селектора.
+      - name: Checkout work (selector sources)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # PyYAML обязателен селектору для чтения fah.config.yml; ставится ДО
+      # шага Select NVIDIA key, как в issue-пути job agent.
+      - name: Install PyYAML (key selector config)
+        run: python -m pip install 'PyYAML>=6.0,<7'
+
       # Два взаимоисключающих режима одного workflow: issue (прежний путь)
       # и task_spec (issue-less прогон по ветке PR). Ни один не выбран или
       # выбраны оба -- ошибка до токенов и checkout'а. Решение живёт в plan:
@@ -202,6 +219,34 @@ jobs:
           echo "budget=$(( (JOB_MINUTES - 20) * 60 ))" >> "$GITHUB_OUTPUT"
           echo "serialization slot $SLOT of $SLOTS for ${ISSUE:+issue }${ISSUE:-issue-less run}, chain budget $(( (JOB_MINUTES - 20) * 60 ))s"
 
+      # T107 (follow-up): task-режим идёт через reusable task-runner.yml, а
+      # reusable-вызов не имеет собственных шагов и принимает секреты только
+      # из needs-контекста. Поэтому выбор ключа Q1 для task-пути делается
+      # здесь (в plan) тем же селектором, что и в issue-пути #144/#141:
+      # scripts/key_slots.py select-queue --queue issue, явный allowlist
+      # (base NVIDIA_API_KEY + нечётные _1..15), никакой ручной арифметики
+      # NVIDIA_API_KEY_<slot>. В $GITHUB_OUTPUT попадает только ИМЯ секрета,
+      # значения не логируются; полный дамп всех секретов в env запрещён
+      # (см. DYNAMIC_KEY_QUEUES в scripts/key_slots.py): селектор получает
+      # только явные имена. Fail-closed: пустая Q1 — шаг красный,
+      # тихий fallback на другой ключ/очередь запрещён. Job agent не читает
+      # этот output (issue-путь выбирает ключ своим шагом), а job task
+      # гейтится mode == 'task' и не запускается при провале plan.
+      - name: Select NVIDIA key (Q1 issue queue, task path)
+        id: nvidia-key
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
+          NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
+          NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
+          NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
+          NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
+          NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
+          NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
+          NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+          DISCRIMINATOR: ${{ inputs.issue || inputs.base_sha || github.run_id }}
+        run: python3 scripts/key_slots.py select-queue --queue issue --discriminator "$DISCRIMINATOR" --config fah.config.yml
+
   # Task-режим (task_spec): прогон целиком делает reusable task-runner.yml --
   # checkout exact head, prompt, цепочка, gitleaks, проверка push-цели и
   # ЕДИНСТВЕННЫЙ push нового head. Здесь нет ни chain, ни push-логики.
@@ -222,10 +267,13 @@ jobs:
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-      # P5.1/T107: группа сериализации та же, что у issue-пути (слот из plan);
-      # выбор ключа внутри task-runner не переписывается этим PR. Только имена
-      # секретов, значения не печатаются.
-      NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs.plan.outputs.slot)] || (needs.plan.outputs.slots == '1' && secrets.NVIDIA_API_KEY) || '' }}
+      # P5.1/T107: ключ выбирает селектор очереди Q1 в job plan
+      # (steps.nvidia-key), caller передаёт секрет по ИМЕНИ из его outputs:
+      # secrets[needs.plan.outputs.nvidia_key_secret]. Ручной слот-выбор
+      # NVIDIA_API_KEY_<slot> и legacy-одиночка удалены; в reusable-вызов
+      # попадает только выбранный секрет, значения не печатаются. Пустая Q1
+      # роняет шаг селектора в plan (fail-closed), task не запустится.
+      NVIDIA_API_KEY: ${{ secrets[needs.plan.outputs.nvidia_key_secret] }}
       SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
 
   agent:
