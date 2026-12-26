@@ -1104,12 +1104,60 @@ def hermes_home_logs_dir(out_dir: Path) -> Path:
     «Worker execution is unknown.» без единой строки причины). Каталог создаём
     от текущего пользователя ЗАРАНЕЕ: docker создаёт отсутствующие host-каталоги
     от root, и remapped hermes (uid текущего пользователя) не смог бы туда писать.
+
+    Fail-closed guard корня (T112 (a)): на месте hermes-logs может уже стоять
+    симлинк — `mkdir(exist_ok=True)` его пропустил бы (is_dir() следует
+    ссылкам), а docker -v смонтировал бы в контейнер ЦЕЛЬ ссылки на запись.
+    Корень открывается O_NOFOLLOW|O_DIRECTORY (цель не разыменовывается,
+    ELOOP/ENOTDIR вместо открытия), подменённая запись убирается (unlink не
+    разыменовывает финальный компонент), каталог создаётся заново. Повторная
+    проверка после mkdir закрывает гонку с подменой между unlink и mkdir:
+    если подменить успели снова, запись убирается и монтировать нечего.
     """
     logs_dir = out_dir / "hermes-logs"
+
+    def probe_root_dir() -> int:
+        # O_NOFOLLOW|O_DIRECTORY: симлинк-корень даёт ELOOP, файл/FIFO —
+        # ENOTDIR, цель ссылки не открывается; O_NONBLOCK не даёт зависнуть,
+        # если имя подменили FIFO.
+        return os.open(
+            logs_dir,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
+
+    try:
+        fd = probe_root_dir()
+    except FileNotFoundError:
+        pass  # записи нет — создать ниже
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            # Корень — симлинк (docker смонтировал бы его цель) или не-каталог:
+            # убираем запись и создаём каталог заново.
+            _unlink_quiet(logs_dir)
+            log(
+                "hermes-logs: root is a symlink or not a directory; "
+                "removed, not followed"
+            )
+        # Прочие errno (EACCES и т.п.): mkdir ниже повторит ошибку, как раньше.
+    else:
+        os.close(fd)
+        return logs_dir
     try:
         logs_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
-        pass
+        return logs_dir
+    try:
+        fd = probe_root_dir()
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            # Гонка: корень подменили симлинком/файлом между unlink и mkdir —
+            # fail-closed: запись убираем, каталог пусть создаёт docker, а
+            # редакцию всё равно делает redact_hermes_home_logs (O_NOFOLLOW).
+            _unlink_quiet(logs_dir)
+            log("hermes-logs: root swapped during creation; removed, not followed")
+        return logs_dir
+    else:
+        os.close(fd)
     return logs_dir
 
 
