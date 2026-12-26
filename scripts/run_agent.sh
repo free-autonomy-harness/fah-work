@@ -111,9 +111,15 @@ else
     if [[ -n "${HARNESS_SUBAGENT_MAX_PARALLEL:-}" ]]; then
         MONITOR_PARALLEL_ARGS+=(--max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL}")
     fi
-    python3 "${SCRIPT_DIR}/subagent_monitor.py" \
+    # Аудит №1 P2: ключ не должен попадать в argv монитора — он виден любому
+    # локальному процессу в /proc/<pid>/cmdline весь poll-цикл. Обёртка ниже
+    # (python3 - читает программу из heredoc-stdin, поэтому код обёртки тоже
+    # не в argv) подставляет --api-key в sys.argv уже внутри интерпретатора,
+    # читая ключ из MONITOR_API_KEY: ключ уходит монитору через environment
+    # (та же схема, что subagent_monitor.py применяет для своих детей), а не
+    # через argv. subagent_monitor.py остаётся без правок (argparse --api-key).
+    MONITOR_SCRIPT_DIR="${SCRIPT_DIR}" MONITOR_API_KEY="${MONITOR_API_KEY}" python3 - \
         "${MONITOR_WORKSPACE_ARGS[@]}" \
-        --api-key "${MONITOR_API_KEY}" \
         "${MONITOR_CHAIN_ARGS[@]}" \
         "${MONITOR_ROUTER_ARGS[@]}" \
         "${MONITOR_PARALLEL_ARGS[@]}" \
@@ -122,7 +128,18 @@ else
         --usage-dir "${OUT}" \
         --base-repo "${BASE}" \
         --base-sha "${BASE_SHA}" \
-        --artifact-dir "${OUT}" &
+        --artifact-dir "${OUT}" <<'PY' &
+import os
+import sys
+
+repo_root = os.path.dirname(os.environ["MONITOR_SCRIPT_DIR"])
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+from scripts import subagent_monitor  # noqa: E402
+
+argv = ["--api-key", os.environ["MONITOR_API_KEY"]] + sys.argv[1:]
+sys.exit(subagent_monitor.main(argv))
+PY
     MONITOR_PID=$!
     echo "[run_agent] Subagent monitor started (PID: ${MONITOR_PID})"
 fi
