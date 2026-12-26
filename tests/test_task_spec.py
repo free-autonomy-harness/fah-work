@@ -1335,13 +1335,14 @@ class WorkflowContractTest(unittest.TestCase):
                 self.assertFalse(block.get("required", False))
 
     def test_chain_steps_receive_the_subq_key(self) -> None:
-        """Цепочка nemotron-only; SUBQ_API_KEY передаётся шагам для direct-провайдера subq."""
+        """Цепочка nemotron-only; SUBQ_API_KEY приходит по имени, которое
+        выбрал selector key_slots (allowlist, значения не логируются)."""
         steps = {step.get("name"): step for step in self.doc["jobs"]["task"]["steps"]}
         for name in ("Run agent chain (issue)", "Run agent chain (issue-less)"):
             with self.subTest(step=name):
                 self.assertEqual(
                     (steps[name].get("env") or {}).get("SUBQ_API_KEY"),
-                    "${{ secrets.SUBQ_API_KEY }}",
+                    "${{ secrets[steps.subq-key.outputs.name] }}",
                 )
 
     def test_app_secrets_declared_optional(self) -> None:
