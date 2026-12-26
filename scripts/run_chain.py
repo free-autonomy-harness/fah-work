@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts import harness2, structured_memory  # noqa: E402
+from scripts import assembler_layer, harness2, structured_memory  # noqa: E402
 from scripts import review_fix_spec, task_spec  # noqa: E402
 from scripts.complexity import MODEL_CAPABILITY_LEVELS, graded_chain  # noqa: E402
 from scripts.key_slots import apply_key_slot  # noqa: E402
@@ -3512,8 +3512,9 @@ def run_harness2(
                 seen_routes.add(route_name)
                 preflight(item)
         candidates: list[dict[str, Any]] = []
-        for candidate in plan["candidates"]:
-            route = candidate["route"]
+        planned = list(plan["candidates"])
+        launchable: list[dict[str, Any]] = []
+        for candidate in planned:
             name = candidate["name"]
             if budget_exhausted():
                 log(
@@ -3522,6 +3523,11 @@ def run_harness2(
                 )
                 budget_skipped.append(name)
                 break
+            launchable.append(candidate)
+
+        def _run_one_candidate(candidate: dict[str, Any]) -> dict[str, Any]:
+            route = candidate["route"]
+            name = candidate["name"]
             cand_prompt, cand_memory_info = _harness2_candidate_prompt(
                 run_dir,
                 name,
@@ -3530,7 +3536,7 @@ def run_harness2(
                 target=args.target,
                 exclude_issue=getattr(args, "issue", None),
             )
-            result = run_harness2_candidate(
+            return run_harness2_candidate(
                 candidate,
                 prompt=cand_prompt,
                 base=base,
@@ -3545,15 +3551,33 @@ def run_harness2(
                 memory_mode=str(candidate.get("memory_mode") or ""),
                 memory_info=cand_memory_info,
             )
+
+        if launchable:
+            # Параллельный запуск кандидатов (T129): оба стартуют сразу,
+            # результаты записываются в детерминированном порядке плана (A,B).
+            # Контракт параллельного сбора — assembler_layer.run_parallel_ordered.
+            try:
+                candidate_results = assembler_layer.run_parallel_ordered(
+                    launchable,
+                    _run_one_candidate,
+                    max_workers=min(2, len(launchable)),
+                )
+            except assembler_layer.AssemblerLayerError as exc:
+                raise Harness2Error(str(exc)) from exc
+        else:
+            candidate_results = []
+
+        for result in candidate_results:
             candidates.append(result)
+            cand_meta = result["meta"]
             meta["attempts"].append(
                 {
                     "kind": "candidate",
-                    "candidate": name,
-                    "route": route["name"],
-                    "model": route["model"],
-                    "strategy": candidate["strategy"],
-                    "memory_mode": candidate.get("memory_mode"),
+                    "candidate": result["name"],
+                    "route": cand_meta["route"],
+                    "model": cand_meta["model"],
+                    "strategy": cand_meta["strategy"],
+                    "memory_mode": cand_meta.get("memory_mode"),
                     "exit": result["attempt"].get("exit"),
                     "error": result["attempt"].get("error"),
                 }

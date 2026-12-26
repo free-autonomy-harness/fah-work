@@ -204,9 +204,11 @@ class ValidateCandidatesTest(unittest.TestCase):
         with self.assertRaisesRegex(AssemblerLayerError, "candidate name"):
             validate_candidates((plan("A"), unknown))
 
-    def test_same_model(self):
-        with self.assertRaisesRegex(AssemblerLayerError, "different models"):
-            validate_candidates((plan("A", model="same"), plan("B", model="same")))
+    def test_same_model_allowed_single_model_mode(self):
+        # Aligned with harness2/run_chain: same model is allowed when strategies differ.
+        a, b = validate_candidates((plan("A", model="same"), plan("B", model="same")))
+        self.assertEqual(a.model, "same")
+        self.assertEqual(b.model, "same")
 
     def test_same_strategy(self):
         with self.assertRaisesRegex(AssemblerLayerError, "different strategies"):
@@ -272,11 +274,11 @@ class ValidateOutcomesTest(unittest.TestCase):
         with self.assertRaisesRegex(AssemblerLayerError, "duplicate"):
             validate_outcomes((outcome("A"), outcome("A")))
 
-    def test_same_model(self):
-        with self.assertRaisesRegex(AssemblerLayerError, "different models"):
-            validate_outcomes(
-                (outcome("A", model="same"), outcome("B", model="same"))
-            )
+    def test_same_model_allowed_single_model_mode(self):
+        # Aligned with harness2/run_chain: same model is allowed when strategies differ.
+        a, b = validate_outcomes((outcome("A", model="same"), outcome("B", model="same")))
+        self.assertEqual(a.model, "same")
+        self.assertEqual(b.model, "same")
 
     def test_same_strategy(self):
         with self.assertRaisesRegex(AssemblerLayerError, "different strategies"):
@@ -686,13 +688,15 @@ class DecideTest(unittest.TestCase):
         self.assertIn("rm -rf /", decision.rationale)
         self.assertIn("import os", decision.rationale)
 
-    def test_assembler_model_collision_fails_closed(self):
-        with self.assertRaisesRegex(AssemblerLayerError, "must differ"):
-            decide(
-                (outcome("A"), outcome("B")),
-                AssemblerOutput(text="DECISION: A", model="model-a"),
-                contract=None,
-            )
+    def test_assembler_model_same_as_candidate_allowed_single_model_mode(self):
+        # Aligned with harness2/run_chain: assembler model may match candidates.
+        decision = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: A", model="model-a"),
+            contract=None,
+        )
+        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.source, "assembler")
 
     def test_blank_assembler_model_fails_closed(self):
         with self.assertRaisesRegex(AssemblerLayerError, "non-empty"):

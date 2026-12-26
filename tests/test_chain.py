@@ -3035,3 +3035,36 @@ class ChainTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class Harness2ParallelContractTest(unittest.TestCase):
+    def test_run_parallel_ordered_runs_all_and_preserves_order(self) -> None:
+        # Контракт, который использует run_chain.run_harness2 для кандидатов.
+        import threading
+        import time
+
+        from scripts import assembler_layer
+
+        started = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=5)
+
+        def run_one(name: str) -> dict:
+            with lock:
+                started.append(name)
+            barrier.wait(timeout=5)
+            return {"name": name, "done": True}
+
+        results = assembler_layer.run_parallel_ordered(["A", "B"], run_one, max_workers=2)
+        self.assertEqual([r["name"] for r in results], ["A", "B"])
+        self.assertEqual(set(started), {"A", "B"})
+
+    def test_run_parallel_ordered_propagates_failure(self) -> None:
+        from scripts import assembler_layer
+
+        def run_one(name: str) -> dict:
+            if name == "B":
+                raise RuntimeError("boom")
+            return {"name": name}
+
+        with self.assertRaises(RuntimeError):
+            assembler_layer.run_parallel_ordered(["A", "B"], run_one, max_workers=2)
