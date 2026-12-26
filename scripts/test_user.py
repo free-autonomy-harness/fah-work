@@ -779,7 +779,10 @@ def collect_evidence(
     try:
         comments = gh.get_comments(issue_repo, issue)
     except Exception as exc:  # noqa: BLE001 — доказательства опциональны для ревью
-        print(f"[test-user] evidence: get_comments failed: {exc}", file=sys.stderr)
+        print(
+            redact(f"[test-user] evidence: get_comments failed: {exc}"),
+            file=sys.stderr,
+        )
         return ""
     chunks: list[str] = []
     for comment in sorted(
@@ -1786,7 +1789,7 @@ def verdict_comment_exists(
         comments = gh.get_comments(repo, issue)
     except Exception as exc:  # noqa: BLE001 — ревью не должно падать на дедупе
         print(
-            f"[test-user] verdict dedup: cannot read {repo}#{issue}: {exc}",
+            redact(f"[test-user] verdict dedup: cannot read {repo}#{issue}: {exc}"),
             file=sys.stderr,
         )
         return False
@@ -1865,7 +1868,7 @@ def post_recreate_guard_comments(
         comments = gh.get_comments(repo, issue)
     except Exception as exc:  # noqa: BLE001 — ревью не должно падать на дедупе
         print(
-            f"[test-user] recreate-guard dedup: cannot read {repo}#{issue}: {exc}",
+            redact(f"[test-user] recreate-guard dedup: cannot read {repo}#{issue}: {exc}"),
             file=sys.stderr,
         )
         comments = []
@@ -1975,7 +1978,7 @@ def diary_note_exists(
         comments = gh.get_comments(repo, issue)
     except Exception as exc:  # noqa: BLE001 — дневник не должен ронять ревью
         print(
-            f"[test-user] diary dedup: cannot read {repo}#{issue}: {exc}",
+            redact(f"[test-user] diary dedup: cannot read {repo}#{issue}: {exc}"),
             file=sys.stderr,
         )
         return False
@@ -2905,8 +2908,7 @@ def _memory_lessons(alias: str, issue_text: str) -> list[dict[str, Any]]:
         )
     except Exception as exc:  # noqa: BLE001 - soft reference only
         print(
-            f"[test-user] memory lessons unavailable: "
-            f"{type(exc).__name__}: {exc}",
+            redact(f"[test-user] memory lessons unavailable: {type(exc).__name__}: {exc}"),
             file=sys.stderr,
         )
         return []
@@ -2985,7 +2987,7 @@ def reopen_parent_for_child(gh: GitHub, repo: str, parent_number: int) -> bool:
         parent = gh.get_issue(repo, parent_number) or {}
     except Exception as exc:  # noqa: BLE001
         print(
-            f"[test-user] reopen parent: cannot read {repo}#{parent_number}: {exc}",
+            redact(f"[test-user] reopen parent: cannot read {repo}#{parent_number}: {exc}"),
             file=sys.stderr,
         )
         return False
@@ -2996,7 +2998,7 @@ def reopen_parent_for_child(gh: GitHub, repo: str, parent_number: int) -> bool:
         gh.remove_label(repo, parent_number, "harness:done")
     except Exception as exc:  # noqa: BLE001
         print(
-            f"[test-user] reopen parent: {repo}#{parent_number} failed: {exc}",
+            redact(f"[test-user] reopen parent: {repo}#{parent_number} failed: {exc}"),
             file=sys.stderr,
         )
         return False
@@ -3010,7 +3012,10 @@ def reopen_parent_for_child(gh: GitHub, repo: str, parent_number: int) -> bool:
             "Надзор требований — от SPEC.md проекта.",
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"[test-user] reopen parent: comment failed: {exc}", file=sys.stderr)
+        print(
+            redact(f"[test-user] reopen parent: comment failed: {exc}"),
+            file=sys.stderr,
+        )
     return True
 
 
@@ -3109,7 +3114,7 @@ def requirements_source(
         spec = spec_gh.get_file(spec_repo, "SPEC.md", spec_ref)
     except Exception as exc:  # noqa: BLE001 - fail-soft: ревью идёт от issue
         print(
-            f"[test-user] SPEC.md unavailable: {type(exc).__name__}: {exc}",
+            redact(f"[test-user] SPEC.md unavailable: {type(exc).__name__}: {exc}"),
             file=sys.stderr,
         )
         return text, f"{issue_source} (SPEC.md unavailable: error)"
@@ -3172,7 +3177,7 @@ def _write_run_artifacts(
             )
     except OSError as exc:
         print(
-            f"[test-user] request ledger: cannot write {ledger_path}: {exc}",
+            redact(f"[test-user] request ledger: cannot write {ledger_path}: {exc}"),
             file=sys.stderr,
         )
 
@@ -3191,7 +3196,7 @@ def _write_run_artifacts(
         )
     except OSError as exc:
         print(
-            f"[test-user] request dedup: cannot write {dedup_path}: {exc}",
+            redact(f"[test-user] request dedup: cannot write {dedup_path}: {exc}"),
             file=sys.stderr,
         )
 
@@ -3219,7 +3224,7 @@ def _write_run_artifacts(
         temporary.replace(findings_path)
     except OSError as exc:
         print(
-            f"[test-user] findings artifact: cannot write {findings_path}: {exc}",
+            redact(f"[test-user] findings artifact: cannot write {findings_path}: {exc}"),
             file=sys.stderr,
         )
     return ledger_path, dedup_path, findings_path
@@ -3372,7 +3377,7 @@ def main(argv: list[str] | None = None) -> int:
         shots = collect_screenshots(args.out_dir, args.live_url)
     except Exception as exc:  # noqa: BLE001
         print(
-            f"[test-user] screenshots failed: {type(exc).__name__}: {exc}",
+            redact(f"[test-user] screenshots failed: {type(exc).__name__}: {exc}"),
             file=sys.stderr,
         )
         shots = []
@@ -3833,7 +3838,7 @@ def main(argv: list[str] | None = None) -> int:
             memory_artifact_path = str(memory_path)
         except OSError as exc:
             print(
-                f"[test-user] memory artifact: cannot write {memory_path}: {exc}",
+                redact(f"[test-user] memory artifact: cannot write {memory_path}: {exc}"),
                 file=sys.stderr,
             )
 

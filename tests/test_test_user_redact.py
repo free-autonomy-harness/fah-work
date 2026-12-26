@@ -19,8 +19,20 @@ sys.path.insert(0, str(SCRIPTS))
 import test_user as tu  # noqa: E402
 import test_user_memory as tum  # noqa: E402
 import test_user_requests as tur  # noqa: E402
+from test_user_requests import DuplicateResult  # noqa: E402
 
 SECRET = "ghp_super_secret_token_1234567890"
+
+
+def _guarded_escalation() -> DuplicateResult:
+    """DuplicateResult с recreate_guard+escalation (доходит до get_comments)."""
+    return DuplicateResult(
+        key="k",
+        reason="open_key",
+        duplicate_of="o/core#1",
+        recreate_guard=True,
+        escalation=True,
+    )
 
 
 class _FakeGH:
@@ -342,6 +354,139 @@ class MainErrorRedactionTest(unittest.TestCase):
             joined_comments = "\n".join(gh.comment_bodies)
             self.assertNotIn(manage_secret, joined_comments)
             self.assertIn("***", joined_comments)
+
+
+class StderrTailRedactionTest(unittest.TestCase):
+    """Redact-аудит №2 (2026-12-26): хвосты print(..., file=sys.stderr) без
+    redact() вокруг сырого {exc}. Текст исключения может содержать ключ
+    (URL прокси, тело ответа API), поэтому каждая точка обёрнута."""
+
+    def test_collect_evidence_redacts_get_comments_error(self) -> None:
+        gh = mock.Mock()
+        gh.get_comments.side_effect = RuntimeError(f"comments err {SECRET}")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            res = tu.collect_evidence(gh, "o/core", 1)
+        self.assertEqual(res, "")
+        self.assertNotIn(SECRET, stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+    def test_verdict_comment_exists_redacts_api_error(self) -> None:
+        gh = mock.Mock()
+        gh.get_comments.side_effect = RuntimeError(f"api err {SECRET}")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            res = tu.verdict_comment_exists(gh, "o/core", 1, "verdict body")
+        self.assertIs(res, False)
+        self.assertNotIn(SECRET, stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+    def test_diary_note_exists_redacts_api_error(self) -> None:
+        gh = mock.Mock()
+        gh.get_comments.side_effect = RuntimeError(f"diary err {SECRET}")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            res = tu.diary_note_exists(gh, "o/core", 1, alias="console", date_iso="2026-12-26")
+        self.assertIs(res, False)
+        self.assertNotIn(SECRET, stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+    def test_post_recreate_guard_comments_redacts_api_error(self) -> None:
+        gh = mock.Mock()
+        gh.get_comments.side_effect = RuntimeError(f"guard err {SECRET}")
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            res = tu.post_recreate_guard_comments(
+                gh, "o/core", 1, results=[_guarded_escalation()]
+            )
+        self.assertEqual(res, 1)
+        gh.comment.assert_called_once()
+        self.assertNotIn(SECRET, gh.comment.call_args[0][2])
+        self.assertNotIn(SECRET, stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+    def test_reopen_parent_redacts_read_and_comment_errors(self) -> None:
+        stderr = io.StringIO()
+        gh = mock.Mock()
+        gh.get_issue.side_effect = RuntimeError(f"parent read err {SECRET}")
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            contextlib.redirect_stderr(stderr),
+        ):
+            res = tu.reopen_parent_for_child(gh, "o/core", 13)
+        self.assertIs(res, False)
+        self.assertNotIn(SECRET, stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+        stderr2 = io.StringIO()
+        gh2 = mock.Mock()
+        gh2.get_issue.return_value = {"state": "closed"}
+        gh2.comment.side_effect = RuntimeError(f"parent comment err {SECRET}")
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            contextlib.redirect_stderr(stderr2),
+        ):
+            res2 = tu.reopen_parent_for_child(gh2, "o/core", 13)
+        self.assertIs(res2, True)
+        self.assertNotIn(SECRET, stderr2.getvalue())
+        self.assertIn("***", stderr2.getvalue())
+
+    def test_memory_lessons_redacts_exception(self) -> None:
+        stderr = io.StringIO()
+        import structured_memory
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"TEST_SECRET_TOKEN": SECRET, tum.MEMORY_LESSONS_ENV: "1"},
+            ),
+            mock.patch.object(
+                structured_memory,
+                "load_snapshot",
+                side_effect=RuntimeError(f"lessons boom {SECRET}"),
+            ),
+            contextlib.redirect_stderr(stderr),
+        ):
+            lessons = tu._memory_lessons("console", "some issue text")
+        self.assertEqual(lessons, [])
+        self.assertNotIn(SECRET, stderr.getvalue())
+        self.assertIn("***", stderr.getvalue())
+
+    def test_write_run_artifacts_redacts_oserror(self) -> None:
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET})
+        ):
+            out = Path(tmp)
+            unwritable = out / "nope" / "missing"
+            with mock.patch.object(
+                Path, "mkdir", side_effect=OSError(f"disk full {SECRET}")
+            ), contextlib.redirect_stderr(stderr):
+                ledger, dedup, findings = tu._write_run_artifacts(
+                    unwritable,
+                    parent_repo="o/core",
+                    ledger_view=None,
+                )
+            self.assertEqual(ledger, unwritable / "test-user-ledger.json")
+            self.assertEqual(dedup, unwritable / "test-user-dedup.json")
+            self.assertEqual(findings, unwritable / "test-user-findings.json")
+            # OSError-печати ledger/dedup/findings (scripts/test_user.py
+            # request ledger / request dedup / findings artifact) проходят
+            # через redact(): секрет из env замаскирован, сырого значения нет.
+            self.assertIn("***", stderr.getvalue())
+            self.assertNotIn(SECRET, stderr.getvalue())
 
 
 if __name__ == "__main__":
