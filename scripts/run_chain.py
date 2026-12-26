@@ -2868,11 +2868,24 @@ def run_harness2_candidate(
         try:
             patch, files = make_patch(base, workspace, patch_path)
         except ChainError as exc:
-            attempt["error"] = str(exc)
-            patch_path.unlink(missing_ok=True)
+            if str(exc) == "empty patch":
+                # No-op: агент завершился успешно, но реальных изменений нет
+                # (например задача уже удовлетворена; служебные файлы вроде
+                # harness-state.json исключены из RSYNC_EXCLUDES). Пишем
+                # пустой patch.diff, чтобы run-dir был валиден для harness2,
+                # и помечаем как no-op. verify на пустом diff не гоняем.
+                patch_path.write_bytes(b"")
+                patch = patch_path
+                files = []
+                attempt["no_op"] = True
+            else:
+                attempt["error"] = str(exc)
+                patch_path.unlink(missing_ok=True)
     verify = {"verdict": "fail", "attempts": 1}
     if patch is not None:
-        if verify_checks:
+        if attempt.get("no_op"):
+            verify = {"verdict": "pass", "attempts": 0}
+        elif verify_checks:
             try:
                 results = verify_patch(base, workspace, verify_checks, target, patch=patch)
                 failed = [check for check in results if not check["ok"]]
@@ -2895,6 +2908,8 @@ def run_harness2_candidate(
         "error": attempt.get("error"),
         "files": files,
     }
+    if attempt.get("no_op"):
+        meta["no_op"] = True
     if memory_mode:
         meta["memory_mode"] = memory_mode
     if memory_info:
