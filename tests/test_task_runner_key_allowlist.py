@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -99,7 +100,18 @@ class SelectorContractTest(unittest.TestCase):
     VALUE = "nvapi-secret-value-must-never-appear"
 
     def run_selector(self, env: dict[str, str], queue: str = "issue") -> subprocess.CompletedProcess[str]:
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY", "ALL_SECRETS_JSON"))}
+        # Санитизируем ambient CI-env: GITHUB_OUTPUT/GITHUB_ENV указывают на
+        # файлы runner'а, селектор уйдёт в файловый режим вместо stdout
+        # (на GitHub runner это ломало контракты и пачкало outputs шага).
+        # Секретные значения из env не очищаем намеренно: сами тесты задают
+        # их явно и ассертят, что они не утекают.
+        clean = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(
+                ("NVIDIA_API_KEY", "SUBQ_API_KEY", "ALL_SECRETS_JSON", "GITHUB_OUTPUT", "GITHUB_ENV")
+            )
+        }
         clean.update(env)
         return subprocess.run(
             [
@@ -141,6 +153,43 @@ class SelectorContractTest(unittest.TestCase):
         self.assertIn("name=NVIDIA_API_KEY_1\n", result.stdout)
         for value in (self.VALUE, "nvapi-even-q2-must-not-be-selected", "nvapi-odd-3"):
             self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_github_output_file_receives_name_never_values(self) -> None:
+        # Файловый режим runner'а: name=<KEY> дописывается в $GITHUB_OUTPUT,
+        # stdout молчит, значения секретов не попадают ни в файл, ни в потоки.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github_output.txt"
+            result = self.run_selector(
+                {"NVIDIA_API_KEY": self.VALUE, "GITHUB_OUTPUT": str(output)}
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("name=NVIDIA_API_KEY\n", output.read_text(encoding="utf-8"))
+            self.assertEqual(result.stdout, "")
+            for sink in (output.read_text(encoding="utf-8"), result.stdout + result.stderr):
+                self.assertNotIn(self.VALUE, sink)
+
+    def test_github_output_file_appends_without_truncating(self) -> None:
+        # Режим append: существующее содержимое файла (другие шаги) сохраняется.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github_output.txt"
+            output.write_text("preset=keep-me\n", encoding="utf-8")
+            result = self.run_selector(
+                {"NVIDIA_API_KEY": self.VALUE, "GITHUB_OUTPUT": str(output)}
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            content = output.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("preset=keep-me\n"))
+            self.assertIn("name=NVIDIA_API_KEY\n", content)
+            self.assertNotIn(self.VALUE, content)
+
+    def test_github_output_file_fail_closed_writes_nothing(self) -> None:
+        # Fail-closed и в файловом режиме: пустая очередь — файл не тронут.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github_output.txt"
+            result = self.run_selector({"GITHUB_OUTPUT": str(output)})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+            self.assertIn("no Q1 (issue) key available", result.stderr)
 
 
 if __name__ == "__main__":
