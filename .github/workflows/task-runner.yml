@@ -301,6 +301,52 @@ jobs:
           fi
           echo "checked out $actual"
 
+      # Ранний push-ref-чек: тот же контракт, что у финального «Verify push
+      # target ref» (task_spec.py push-ref), но до агентской цепи. Устаревшая
+      # спека (PR закрыт/пересобран) падает здесь за секунды вместо ~26 минут
+      # потерянного прогона; финальная проверка перед пушем остаётся как есть —
+      # окно гонки сжимается с длины цепи до длины checkout'а.
+      - name: Verify push target ref (early)
+        id: push_ref_early
+        if: steps.validate.outputs.kind != 'issue' && steps.validate.outputs.contents == 'write'
+        env:
+          TASK_TOKEN: ${{ secrets.TASK_TOKEN || steps.app-token.outputs.token || github.token }}
+          REPO: ${{ steps.validate.outputs.repo }}
+          PR: ${{ steps.validate.outputs.pr }}
+          HEAD_REF: ${{ steps.validate.outputs.head_ref }}
+          OLD_HEAD: ${{ steps.validate.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TASK_TOKEN:-}" ]; then
+            echo "::error::push-ref verification requires the TASK_TOKEN secret" >&2
+            exit 1
+          fi
+          api_base="https://api.github.com/repos/${REPO}"
+          pr_json="${RUNNER_TEMP}/pr-${PR}-early.json"
+          repo_json="${RUNNER_TEMP}/repo-early.json"
+          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api_base}/pulls/${PR}" -o "$pr_json"; then
+            echo "::error::cannot read PR #${PR} in ${REPO} with TASK_TOKEN (pull_requests: read is required to verify the push ref)" >&2
+            exit 1
+          fi
+          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${api_base}" -o "$repo_json"; then
+            echo "::error::cannot read repository ${REPO} with TASK_TOKEN" >&2
+            exit 1
+          fi
+          checkout_ref="$(git -C target rev-parse --abbrev-ref HEAD)" || {
+            echo "::error::cannot resolve the checked-out ref in target" >&2
+            exit 1
+          }
+          python3 work/scripts/task_spec.py push-ref \
+            --head-ref "$HEAD_REF" \
+            --checkout-ref "$checkout_ref" \
+            --pr-json "$pr_json" \
+            --repo-json "$repo_json" \
+            --expected-head "$OLD_HEAD"
+
       # Harness²-отчёт/bench: candidate_report.py живёт в fah-shell.
       # Checkout best-effort (post-publish bench и опциональный report);
       # отсутствие скрипта не блокирует публикацию результата.
