@@ -64,26 +64,46 @@ class GitHubAPI:
         return data
 
     def list_workflow_runs(
-        self, repo: str, workflow: str, *, per_page: int = 20
+        self,
+        repo: str,
+        workflow: str,
+        *,
+        per_page: int = 20,
+        max_pages: int = 10,
     ) -> list[dict[str, Any]]:
-        path = (
-            f"/repos/{repo}/actions/workflows/{workflow}/runs"
-            f"?status=success&per_page={per_page}"
-        )
-        data = self.get_json(path)
-        runs = (data or {}).get("workflow_runs")
-        if not isinstance(runs, list):
-            raise SelectionError("unexpected workflow runs payload")
-        return [r for r in runs if isinstance(r, dict)]
+        runs: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            path = (
+                f"/repos/{repo}/actions/workflows/{workflow}/runs"
+                f"?status=success&per_page={per_page}&page={page}"
+            )
+            data = self.get_json(path)
+            batch = (data or {}).get("workflow_runs")
+            if not isinstance(batch, list):
+                raise SelectionError("unexpected workflow runs payload")
+            page_runs = [r for r in batch if isinstance(r, dict)]
+            runs.extend(page_runs)
+            if len(batch) < per_page:
+                break
+        return runs
 
-    def list_artifacts(self, repo: str, run_id: int) -> list[dict[str, Any]]:
-        data = self.get_json(
-            f"/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"
-        )
-        artifacts = (data or {}).get("artifacts")
-        if not isinstance(artifacts, list):
-            raise SelectionError(f"unexpected artifacts payload for run {run_id}")
-        return [a for a in artifacts if isinstance(a, dict)]
+    def list_artifacts(
+        self, repo: str, run_id: int, *, per_page: int = 100, max_pages: int = 10
+    ) -> list[dict[str, Any]]:
+        artifacts: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            data = self.get_json(
+                f"/repos/{repo}/actions/runs/{run_id}/artifacts"
+                f"?per_page={per_page}&page={page}"
+            )
+            batch = (data or {}).get("artifacts")
+            if not isinstance(batch, list):
+                raise SelectionError(f"unexpected artifacts payload for run {run_id}")
+            page_items = [a for a in batch if isinstance(a, dict)]
+            artifacts.extend(page_items)
+            if len(batch) < per_page:
+                break
+        return artifacts
 
 
 def has_named_artifact(artifacts: list[dict[str, Any]], name: str) -> bool:
@@ -104,10 +124,38 @@ def _run_status(run: dict[str, Any]) -> str:
     return str(run.get("status") or "")
 
 
+def _run_workflow_path(run: dict[str, Any]) -> str:
+    return str(run.get("path") or "")
+
+
+def _workflow_matches(run: dict[str, Any], workflow: str) -> bool:
+    path = _run_workflow_path(run)
+    if not path:
+        return False
+    expected = workflow.strip()
+    if not expected:
+        return False
+    return (
+        path == expected
+        or path.endswith(f"/{expected}")
+        or path == f".github/workflows/{expected}"
+    )
+
+
 def validate_run(
-    gh: GitHubAPI, repo: str, run_id: int, artifact_name: str
+    gh: GitHubAPI,
+    repo: str,
+    run_id: int,
+    artifact_name: str,
+    *,
+    workflow: str = DEFAULT_WORKFLOW,
 ) -> dict[str, Any]:
     run = gh.get_run(repo, run_id)
+    if not _workflow_matches(run, workflow):
+        raise SelectionError(
+            f"run {run_id} belongs to workflow {_run_workflow_path(run)!r}, "
+            f"expected {workflow!r}; refusing to extract"
+        )
     status = _run_status(run)
     conclusion = _run_conclusion(run)
     if status != "completed":
@@ -152,13 +200,23 @@ def select_latest_successful(
             continue
         artifacts = gh.list_artifacts(repo, rid)
         if has_named_artifact(artifacts, artifact_name):
+            status = _run_status(run)
+            conclusion = _run_conclusion(run)
+            if status != "completed":
+                raise SelectionError(
+                    f"run {rid} is not completed (status={status!r}); refusing to extract"
+                )
+            if conclusion != "success":
+                raise SelectionError(
+                    f"run {rid} is not successful (conclusion={conclusion!r}); refusing to extract"
+                )
             return {
                 "run_id": rid,
                 "workflow_id": run.get("workflow_id"),
                 "html_url": run.get("html_url"),
                 "head_sha": run.get("head_sha"),
-                "status": _run_status(run),
-                "conclusion": _run_conclusion(run),
+                "status": status,
+                "conclusion": conclusion,
                 "artifact_name": artifact_name,
                 "artifact_found": True,
                 "source": "latest-success",
@@ -178,7 +236,7 @@ def select_run(
 ) -> dict[str, Any]:
     gh = GitHubAPI(token)
     if run_id is not None:
-        return validate_run(gh, repo, run_id, artifact_name)
+        return validate_run(gh, repo, run_id, artifact_name, workflow=workflow)
     return select_latest_successful(gh, repo, workflow, artifact_name)
 
 

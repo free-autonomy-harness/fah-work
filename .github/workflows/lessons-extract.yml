@@ -216,12 +216,14 @@ jobs:
       # (тот же паттерн, что notify.yml). Токен узкий (только fah-shell).
       - name: Resolve fah-shell repo name
         id: shell
+        if: success()
         env:
           SHELL_REPO: ${{ vars.FAH_SHELL_REPO || format('{0}/fah-shell', github.repository_owner) }}
         run: echo "name=${SHELL_REPO#*/}" >> "$GITHUB_OUTPUT"
 
       - name: Fah-shell dispatch token
         id: shell-dispatch
+        if: success()
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
           app-id: ${{ secrets.APP_ID }}
@@ -231,6 +233,7 @@ jobs:
           permission-contents: write
 
       - name: Dispatch fah-shell / memory-publish
+        if: success()
         env:
           GH_TOKEN: ${{ steps.shell-dispatch.outputs.token }}
           SHELL_REPO: ${{ vars.FAH_SHELL_REPO || format('{0}/fah-shell', github.repository_owner) }}
