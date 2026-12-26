@@ -11,6 +11,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
 
+try:  # imported as ``scripts.subagent_protocol`` from the repo root
+    from scripts.redact import redact
+except ImportError:  # pragma: no cover - direct script execution
+    from redact import redact
+
 QUEUE_DIR = ".harness-subagents"
 ID_PATTERN = re.compile(r"req-[A-Za-z0-9-]{1,64}")
 
@@ -367,7 +372,16 @@ def read_request(workspace: Path, request_id: str = "") -> Optional[SubagentRequ
 
 
 def write_response(workspace: Path, response: SubagentResponse) -> None:
+    """Атомарно записать response.json.
+
+    Единая точка redact-а: error может содержать секреты, поднятые по стеку
+    (_call_nvidia → RuntimeError с телом ответа/traceback'ом, env-ключи
+    маршрута). Маскируем перед записью в очередь, чтобы response.json
+    никогда не содержал сырых значений секретов.
+    """
     _validate_id(response.id)
+    if response.error:
+        response.error = redact(response.error)
     _atomic_json(_queue(workspace) / response.id / "response.json", response.to_json())
 
 
