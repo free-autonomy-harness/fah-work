@@ -1638,10 +1638,20 @@ class LoadSpecFileBoundedReadTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "spec.json"
             path.write_bytes(b" " * (task_spec.MAX_SPEC_BYTES + 1))
-            with self.assertRaises(task_spec.TaskSpecError) as ctx:
-                task_spec.load_spec_file(path)
+            opened: list[Path] = []
+            real_open = Path.open
+
+            def spy_open(self: Path, *args: object, **kwargs: object) -> object:
+                opened.append(self)
+                return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+            with unittest.mock.patch.object(Path, "open", spy_open):
+                with self.assertRaises(task_spec.TaskSpecError) as ctx:
+                    task_spec.load_spec_file(path)
             self.assertIn("too large", str(ctx.exception))
             self.assertIn(str(task_spec.MAX_SPEC_BYTES), str(ctx.exception))
+            # Stat-гейт отсекает 64К+1 ДО чтения: open не должен вызываться.
+            self.assertEqual(opened, [])
 
     def test_load_spec_file_read_size_is_capped(self) -> None:
         # Spy на Path.open: чтение обязано идти с лимитом MAX_SPEC_BYTES+1,
