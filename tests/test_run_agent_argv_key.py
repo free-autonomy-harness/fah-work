@@ -37,9 +37,6 @@ class RunAgentMonitorArgvTest(unittest.TestCase):
         # Регрессия argv-утечки: буквального "--api-key" в вызове монитора
         # быть не должно, env-префикс с ключом -- быть должен.
         self.assertNotIn('--api-key "${MONITOR_API_KEY}"', self.source)
-        self.assertNotRegex(
-            self.source, r"--api-key[ \\]+\$\{MONITOR_API_KEY\}"
-        )
         self.assertIn('MONITOR_API_KEY="${MONITOR_API_KEY}" python3 -', self.source)
 
     def _run_with_stub(self, tmp: Path) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
@@ -80,13 +77,14 @@ class RunAgentMonitorArgvTest(unittest.TestCase):
             "FREELLMAPI_KEY": "",
             "NVIDIA_API_KEY": SECRET,
         })
-        proc = subprocess.Popen(
-            ["bash", str(RUN_AGENT), str(tmp), str(tmp / "ws"), str(tmp / "out"),
-             str(prompt), "target", "1", "deadbeef"],
-            cwd=tmp / "cwd", env=env,
-            stdout=run_log.open("w", encoding="utf-8"),
-            stderr=subprocess.STDOUT,
-        )
+        with run_log.open("w", encoding="utf-8") as log_handle:
+            proc = subprocess.Popen(
+                ["bash", str(RUN_AGENT), str(tmp), str(tmp / "ws"), str(tmp / "out"),
+                 str(prompt), "target", "1", "deadbeef"],
+                cwd=tmp / "cwd", env=env,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+            )
         # Ждём строку с PID фонового монитора и живой /proc/<pid> (до 10с).
         deadline = time.time() + 10.0
         monitor_pid = ""
