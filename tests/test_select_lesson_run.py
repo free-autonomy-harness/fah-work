@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -296,6 +297,40 @@ class SelectLessonRunTest(unittest.TestCase):
         with self.assertRaises(sel.SelectionError) as ctx:
             sel.select_latest_successful(gh, "o/r", "agent.yml", "harness-output")
         self.assertIn("not successful", str(ctx.exception))
+
+    def test_http_error_body_with_secret_is_redacted(self) -> None:
+        """Аудит P4 №4: 300 байт тела HTTP-ошибки GitHub идут через redact().
+
+        Тело ответа внешнее: значение токена (runtime-сентинел из env),
+        отражённое в ошибке API, не должно попадать в SelectionError/stderr.
+        """
+        secret = "ghp_" + "z" * 36
+        body = json.dumps({"message": f"bad credential {secret}"}).encode("utf-8")
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 422, "Unprocessable Entity", {}, io.BytesIO(body)
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(sel.SelectionError) as ctx:
+                sel.GitHubAPI("tok").get_json("/repos/o/r")
+        message = str(ctx.exception)
+        self.assertIn("GitHub API GET /repos/o/r failed: HTTP 422", message)
+        self.assertIn("***", message)
+        self.assertNotIn(secret, message)
+
+    def test_http_error_body_without_secrets_is_kept(self) -> None:
+        """Чистое тело ошибки не искажается: сообщение сохраняет суть."""
+        body = json.dumps({"message": "Resource not accessible by integration"}).encode("utf-8")
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden", {}, io.BytesIO(body)
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "x" * 12}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(sel.SelectionError) as ctx:
+                sel.GitHubAPI("tok").get_json("/repos/o/r")
+        message = str(ctx.exception)
+        self.assertIn("HTTP 403", message)
+        self.assertIn("Resource not accessible by integration", message)
 
     def test_validate_run_rejects_foreign_workflow(self) -> None:
         gh = FakeGH(
