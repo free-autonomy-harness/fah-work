@@ -473,7 +473,7 @@ class StderrTailRedactionTest(unittest.TestCase):
             unwritable = out / "nope" / "missing"
             with mock.patch.object(
                 Path, "mkdir", side_effect=OSError(f"disk full {SECRET}")
-            ):
+            ), contextlib.redirect_stderr(stderr):
                 ledger, dedup, findings = tu._write_run_artifacts(
                     unwritable,
                     parent_repo="o/core",
@@ -482,6 +482,11 @@ class StderrTailRedactionTest(unittest.TestCase):
             self.assertEqual(ledger, unwritable / "test-user-ledger.json")
             self.assertEqual(dedup, unwritable / "test-user-dedup.json")
             self.assertEqual(findings, unwritable / "test-user-findings.json")
+            # OSError-печати ledger/dedup/findings (scripts/test_user.py
+            # request ledger / request dedup / findings artifact) проходят
+            # через redact(): секрет из env замаскирован, сырого значения нет.
+            self.assertIn("***", stderr.getvalue())
+            self.assertNotIn(SECRET, stderr.getvalue())
 
 
 if __name__ == "__main__":
