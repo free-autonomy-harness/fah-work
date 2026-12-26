@@ -3283,3 +3283,7 @@ class Harness2ParallelContractTest(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(set(results.keys()), {"A", "B"})
             self.assertTrue(all(r[0]["ok"] for r in results.values()))
+=======
+        with self.assertRaises(RuntimeError):
+            assembler_layer.run_parallel_ordered(["A", "B"], run_one, max_workers=2)
+>>>>>>> d085e86 (harness2: run candidates in parallel with deterministic ordering)
