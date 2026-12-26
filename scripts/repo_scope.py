@@ -25,14 +25,185 @@ fail-closed.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import sys
-from typing import NoReturn
+from pathlib import Path
+from typing import Any, NoReturn
 
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REPO_RE = re.compile(
+    r"^(?!\.(?:/|\Z))(?!.*/\.\Z)(?!.*\.\.)[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z"
+)
+
+
+# --- A-39: identity репозиториев из fah.config.yml -------------------------
+# Карта owner/repos живёт в fah.config.yml каждого репо; здесь — её пин
+# (REPO_ANCHOR + хеш), зеркало scripts/common.py в fah-core: копии без
+# общих пакетов сверяются пином, дрейф = fail-closed (validate на импорте
+# + сверка конфига в canonical_repo()). Rename = правка конфигов и пина.
+ROOT = Path(__file__).resolve().parents[1]
+FAH_CONFIG_FILE = ROOT / "fah.config.yml"
+REPO_ANCHOR = {
+    "owner": "free-autonomy-harness",
+    "repos": {
+        "core": "fah-core",
+        "manage": "fah-manage-settings",
+        "verify": "fah-verify",
+        "work": "fah-work",
+        "shell": "fah-shell",
+        "docs": "fah-docs",
+        "connection": "fah-connection",
+        "console": "fah-console",
+    },
+}
+REPO_MAP_SHA256 = (
+    "610077fd48a4db0ef5d8d0f72ff1cf93118baf4d87a8d18134606542e05fdcc0"
+)
+_REPO_ANCHOR_ROLES = frozenset(REPO_ANCHOR["repos"])
+_REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+class RepoConfigError(ValueError):
+    """fah.config.yml отсутствует/битый или карта owner/repos разошлась с пином."""
+
+
+def _repo_map_digest(owner: Any, repos: Any) -> str:
+    payload = json.dumps(
+        {"owner": owner, "repos": repos}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def validate_repo_anchor(anchor: Any = None) -> dict:
+    """Строгая проверка пина: ключи/роли точ-в-точь, regex, уникальность,
+    хеш == REPO_MAP_SHA256. Отклонение → RepoConfigError."""
+    anchor = REPO_ANCHOR if anchor is None else anchor
+    if not isinstance(anchor, dict) or set(anchor) != {"owner", "repos"}:
+        raise RepoConfigError("REPO_ANCHOR: нужны ровно ключи owner/repos")
+    owner, repos = anchor.get("owner"), anchor.get("repos")
+    if not isinstance(owner, str) or not _REPO_NAME_RE.match(owner):
+        raise RepoConfigError(f"REPO_ANCHOR: битый owner {owner!r}")
+    if not isinstance(repos, dict) or set(repos) != _REPO_ANCHOR_ROLES:
+        raise RepoConfigError(
+            f"REPO_ANCHOR: роли {sorted(repos or {})} != {sorted(_REPO_ANCHOR_ROLES)}"
+        )
+    for role, name in repos.items():
+        if not isinstance(name, str) or not _REPO_NAME_RE.match(name):
+            raise RepoConfigError(f"REPO_ANCHOR: битое имя роли {role}={name!r}")
+    if len(set(repos.values())) != len(repos):
+        raise RepoConfigError("REPO_ANCHOR: дубли канонических имён")
+    if _repo_map_digest(owner, repos) != REPO_MAP_SHA256:
+        raise RepoConfigError("REPO_ANCHOR: хеш карты не совпал с REPO_MAP_SHA256")
+    return anchor
+
+
+validate_repo_anchor()
+_FAH_CONFIG_CACHE: dict | None = None
+
+
+def load_fah_config(path: Path | None = None) -> dict:
+    """Ленивый загрузчик fah.config.yml: нет файла/битый YAML → {}.
+    Identity-пути ходят через canonical_repo() (строгая сверка с пином)."""
+    global _FAH_CONFIG_CACHE
+    if path is None and _FAH_CONFIG_CACHE is not None:
+        return _FAH_CONFIG_CACHE
+    cfg_path = FAH_CONFIG_FILE if path is None else Path(path)
+    data: dict = {}
+    try:
+        import yaml
+
+        with cfg_path.open(encoding="utf-8") as fh:
+            loaded = yaml.safe_load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+    if path is None:
+        _FAH_CONFIG_CACHE = data
+    return data
+
+
+def canonical_repo(role: str, config: dict | None = None) -> str:
+    """Канонический full_name по роли из fah.config.yml (fail-closed).
+
+    Не путать с test_user_requests.canonical_repo() — тот резолвит
+    исторические rename-имена в актуальные и живёт в своём модуле."""
+    cfg = load_fah_config() if config is None else config
+    owner, repos = cfg.get("owner"), cfg.get("repos")
+    if not isinstance(owner, str) or not isinstance(repos, dict) or not repos:
+        raise RepoConfigError("fah.config.yml: нет owner/repos — canonical_repo недоступен")
+    if owner != REPO_ANCHOR["owner"] or dict(repos) != REPO_ANCHOR["repos"]:
+        raise RepoConfigError("fah.config.yml: карта owner/repos разошлась с REPO_ANCHOR-пином")
+    if role not in repos:
+        resolved = normalize_repo(role, cfg)
+        if resolved.casefold() != str(role).strip().casefold():
+            return resolved
+        raise RepoConfigError(f"неизвестная роль репо {role!r}; роли: {sorted(repos)}")
+    return f"{owner}/{repos[role]}"
+
+
+def normalize_repo(value: Any, config: dict | None = None) -> str:
+    """Переходная нормализация к каноническому full_name (A-39): канон или
+    алиас из ``repo_aliases`` конфига → канон; неизвестное внешнее — как есть.
+    Карта при этом сверяется с пином. Сравнения — через same_repo()."""
+    cfg = load_fah_config() if config is None else config
+    owner, repos = cfg.get("owner"), cfg.get("repos")
+    if not isinstance(owner, str) or not isinstance(repos, dict) or not repos:
+        raise RepoConfigError("fah.config.yml: нет owner/repos — normalize_repo недоступен")
+    if owner != REPO_ANCHOR["owner"] or dict(repos) != REPO_ANCHOR["repos"]:
+        raise RepoConfigError("fah.config.yml: карта owner/repos разошлась с REPO_ANCHOR-пином")
+    text = str(value or "").strip()
+    if not text:
+        return text
+    by_full = {f"{owner}/{name}".casefold(): f"{owner}/{name}" for name in repos.values()}
+    by_bare = {name.casefold(): full for name, full in
+               ((name, f"{owner}/{name}") for name in repos.values())}
+    low = text.casefold()
+    if low in by_full:
+        return by_full[low]
+    if low in by_bare:
+        return by_bare[low]
+    aliases = cfg.get("repo_aliases") or {}
+    if isinstance(aliases, dict):
+        for alias_key, target in aliases.items():
+            if str(alias_key).strip().casefold() != low:
+                continue
+            tgt = str(target).strip()
+            if tgt in repos:
+                return f"{owner}/{repos[tgt]}"
+            if tgt.casefold() in by_full:
+                return by_full[tgt.casefold()]
+            if tgt.casefold() in by_bare:
+                return by_bare[tgt.casefold()]
+            raise RepoConfigError(f"repo_aliases: битый target {target!r} для {alias_key!r}")
+    return text
+
+
+def same_repo(left: Any, right: Any, config: dict | None = None) -> bool:
+    return normalize_repo(left, config).casefold() == normalize_repo(right, config).casefold()
+
+
+def canonical_owner(config: dict | None = None) -> str:
+    cfg = load_fah_config() if config is None else config
+    canonical_repo("core", cfg)
+    return str(cfg["owner"])
+
+
+def _anchor_repo(role: str) -> str:
+    """Full_name прямо из REPO_ANCHOR-пина (без чтения конфига).
+
+    Только для DEFAULT_IMMUNE_REPOS ниже: импорт repo_scope не должен
+    зависеть от наличия fah.config.yml (test_user_requests импортирует
+    якорь в чистых unit-контекстах), а иммунный список от дрейфа конфига
+    ослабеть не может — пин валидируется на импорте выше, конфиг же
+    строго сверяется в canonical_repo() у потребителей."""
+    return f"{REPO_ANCHOR['owner']}/{REPO_ANCHOR['repos'][role]}"
+
+
 DEFAULT_IMMUNE_REPOS = (
-    "free-autonomy-harness/fah-manage-settings",
-    "free-autonomy-harness/fah-verify",
+    _anchor_repo("manage"),
+    _anchor_repo("verify"),
 )
 DEFAULT_IMMUNE_LIST = ",".join(DEFAULT_IMMUNE_REPOS)
 # Узкое исключение review-fix/pr-fix (решение владельца 2026-12-22): чинить PR
@@ -45,6 +216,14 @@ def fail(message: str) -> NoReturn:
     raise SystemExit(2)
 
 
+def is_valid_repo_slug(repo: str) -> bool:
+    """Проверить строгий формат ``owner/name`` без ``.``/``..`` и ``..`` внутри сегментов."""
+    if not REPO_RE.match(repo):
+        return False
+    owner_part, name_part = repo.split("/", 1)
+    return all(seg not in (".", "..") and ".." not in seg for seg in (owner_part, name_part))
+
+
 def parse_immune_list(raw: str) -> list[str]:
     """Comma-separated immune-list -> нормализованные ``owner/name`` (lower).
 
@@ -55,7 +234,7 @@ def parse_immune_list(raw: str) -> list[str]:
         item = item.strip()
         if not item:
             fail("--immune-list contains an empty entry (refusing to run without the immune filter)")
-        if not REPO_RE.match(item):
+        if not is_valid_repo_slug(item):
             fail(f"--immune-list entry {item!r} is not in 'owner/name' format")
         entries.append(item.lower())
     return entries
@@ -82,7 +261,7 @@ def validate_repo(
     repo = (value or "").strip()
     if not repo:
         fail(f"{flag} is empty (expected 'owner/name')")
-    if not REPO_RE.match(repo):
+    if not is_valid_repo_slug(repo):
         fail(f"{flag} {repo!r} is not in 'owner/name' format (^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$)")
     if immune and repo.lower() in immune:
         exempt = (pr_fix_repo or "").strip().lower()

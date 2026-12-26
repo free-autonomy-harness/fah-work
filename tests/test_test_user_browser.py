@@ -1740,6 +1740,65 @@ class ArtifactSafetyTest(unittest.TestCase):
             self.assertIn("dialogs", text)
             self.assertNotIn(SECRET, text)
 
+    def test_nvidia_malformed_choices_types_fail_closed(self) -> None:
+        for bad_choices in ([None], 123):
+            payload = json.dumps({"choices": bad_choices}).encode("utf-8")
+
+            class FullResp:
+                def __init__(self, data: bytes) -> None:
+                    self._data = data
+
+                def read(self, amt: int = -1) -> bytes:
+                    return self._data if amt < 0 else self._data[:amt]
+
+                def __enter__(self) -> "FullResp":
+                    return self
+
+                def __exit__(self, *exc: object) -> bool:
+                    return False
+
+            model_full = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=False)
+            with mock.patch.object(
+                urllib.request, "urlopen", return_value=FullResp(payload)
+            ):
+                with self.assertRaises(tub.BrowserUserError) as ctx:
+                    model_full.decide({"url": FAIN_URL}, b"")
+            self.assertEqual(ctx.exception.error_class, "model")
+            self.assertEqual(ctx.exception.source, "provider")
+
+            chunk = b"data: " + payload + b"\n\n"
+
+            class StreamResp:
+                def __init__(self, line: bytes) -> None:
+                    self._line = line
+
+                def __iter__(self):
+                    return iter([self._line])
+
+                def __enter__(self) -> "StreamResp":
+                    return self
+
+                def __exit__(self, *exc: object) -> bool:
+                    return False
+
+            model_stream = tub.NvidiaDecisionModel("k" * 20, timeout=5, stream=True)
+            with mock.patch.object(
+                urllib.request, "urlopen", return_value=StreamResp(chunk)
+            ):
+                with self.assertRaises(tub.BrowserUserError) as ctx2:
+                    model_stream.decide({"url": FAIN_URL}, b"")
+            self.assertEqual(ctx2.exception.error_class, "model")
+            self.assertEqual(ctx2.exception.source, "provider")
+
+    def test_canonicalize_url_malformed_ipv6_raises_browser_user_error(self) -> None:
+        broken = "https://bob:p4ssw0rd@[::1/x?token=tok12345"
+        with self.assertRaises(tub.BrowserUserError) as ctx:
+            tub.canonicalize_url(broken)
+        self.assertEqual(ctx.exception.error_class, "action")
+        self.assertEqual(ctx.exception.source, "page")
+        for leak in ("bob", "p4ssw0rd", "tok12345"):
+            self.assertNotIn(leak, ctx.exception.message)
+
 
 if __name__ == "__main__":
     unittest.main()

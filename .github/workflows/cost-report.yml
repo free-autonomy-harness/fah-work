@@ -17,7 +17,7 @@ on:
         required: true
         type: string
       issue_repo:
-        description: "owner/name репо с issue (например free-autonomy-harness/fah-core)"
+        description: "owner/name репо с issue (например owner/fah-core)"
         required: true
         type: string
       issue:
@@ -67,7 +67,7 @@ jobs:
         env:
           ISSUE_REPO: ${{ inputs.issue_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
+          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
         run: |
           # Единый helper (repo_scope.py): owner/name формат, owner, immune-list.
           name=$(python3 scripts/repo_scope.py \

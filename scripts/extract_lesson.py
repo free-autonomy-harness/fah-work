@@ -63,6 +63,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import structured_memory  # noqa: E402  # единственный источник схемы урока
 from redact import redact  # noqa: E402
+from repo_scope import canonical_repo  # noqa: E402
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # Единственная NVIDIA-модель харнеса (владелец 2026-12-22); канон id —
@@ -71,7 +72,7 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
-DEFAULT_WORK_REPO = "free-autonomy-harness/fah-work"
+DEFAULT_WORK_REPO = canonical_repo("work")
 GITHUB_API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 

@@ -271,7 +271,7 @@ jobs:
           TARGET_REPO: ${{ inputs.target_repo }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify
+          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
         run: |
           # Issue-путь передаёт issue_repo явно (plan отклоняет пустой);
           # fallback на target -- защита от пустого входа, не режим.
@@ -339,7 +339,7 @@ jobs:
         if: vars.HARNESS2_ENABLED != '' && vars.HARNESS2_ENABLED != '0' && vars.HARNESS2_ENABLED != 'false'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: free-autonomy-harness/fah-shell
+          repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
           # Закреплённый SHA fah-shell main: candidate_report.py + его
           # зависимость scripts/ab_support.py. Обновлять вместе с fah-shell.
           ref: 46101fd3e98fa296dd964e2201c874a1229c5d3d
@@ -367,6 +367,8 @@ jobs:
           # P1.3: ручной A/B-запуск выбирает режим; core/dispatch не передаёт
           # input, поэтому обычная очередь остаётся в безопасном shadow.
           HARNESS_MEMORY_MODE: ${{ inputs.memory_mode || 'shadow' }}
+          HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '0' }}
+          HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           # P5.5: английский промпт / русский ответ. По умолчанию off — обычная
           # очередь и baseline-промпт не меняются (input'ов у dispatch максимум
           # 10, поэтому A/B-флаги P5.5/P5.2 живут в vars, а не в inputs).
@@ -411,6 +413,49 @@ jobs:
             --template work/scripts/prompt.md \
             --out-dir out \
             --verify-json "$VERIFY_JSON"
+          # T123: при включённом Harness² собираем per-candidate промпты
+          # (A — с уроками памяти, B — без). Обычная очередь не меняется.
+          if [ -n "${HARNESS2_ENABLED:-}" ] && [ "${HARNESS2_ENABLED}" != "0" ]; then
+            IFS=',' read -r H2_MODE_A H2_MODE_B <<< "${HARNESS2_MEMORY_MODES:-retrieved,baseline}"
+            H2_MODE_A="${H2_MODE_A:-retrieved}"
+            H2_MODE_B="${H2_MODE_B:-baseline}"
+            for pair in "A:${H2_MODE_A}" "B:${H2_MODE_B}"; do
+              cand="${pair%%:*}"
+              cmode="${pair#*:}"
+              case "$cmode" in
+                baseline)
+                  H2_SHADOW=false H2_PLAYBOOK=false H2_ENABLED=false H2_STRICT=false
+                  ;;
+                shadow)
+                  H2_SHADOW=true H2_PLAYBOOK=false H2_ENABLED=false H2_STRICT=false
+                  ;;
+                playbook)
+                  H2_SHADOW=false H2_PLAYBOOK=true H2_ENABLED=false H2_STRICT=true
+                  ;;
+                retrieved)
+                  H2_SHADOW=false H2_PLAYBOOK=false H2_ENABLED=true H2_STRICT=true
+                  ;;
+                *)
+                  echo "unsupported HARNESS2 candidate ${cand} memory_mode=${cmode}" >&2
+                  exit 2
+                  ;;
+              esac
+              mkdir -p "out/harness2/${cand}"
+              HARNESS_MEMORY_MODE="$cmode" \
+              HARNESS_MEMORY_SHADOW="$H2_SHADOW" \
+              HARNESS_MEMORY_PLAYBOOK="$H2_PLAYBOOK" \
+              HARNESS_MEMORY_ENABLED="$H2_ENABLED" \
+              HARNESS_MEMORY_STRICT="$H2_STRICT" \
+              python work/scripts/fetch_issue.py \
+                --repo "$ISSUE_REPO" \
+                --issue "$ISSUE" \
+                --target "$TARGET" \
+                --base-sha "$BASE_SHA" \
+                --template work/scripts/prompt.md \
+                --out-dir "out/harness2/${cand}" \
+                --verify-json "$VERIFY_JSON"
+            done
+          fi
 
       - name: Report agent started
         # Наблюдаемость не должна блокировать саму модель: при сбое API
@@ -744,6 +789,7 @@ jobs:
           # checkout'а fah-shell выше; переменная может переопределить путь.
           HARNESS2_ENABLED: ${{ vars.HARNESS2_ENABLED || '0' }}
           HARNESS2_STRATEGIES: ${{ vars.HARNESS2_STRATEGIES || '' }}
+          HARNESS2_MEMORY_MODES: ${{ vars.HARNESS2_MEMORY_MODES || '' }}
           HARNESS2_ASSEMBLER_ROUTE: ${{ vars.HARNESS2_ASSEMBLER_ROUTE || '' }}
           HARNESS2_CANDIDATE_REPORT: ${{ vars.HARNESS2_CANDIDATE_REPORT || 'fah-shell/scripts/candidate_report.py' }}
         run: |

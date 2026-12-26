@@ -5,7 +5,9 @@ Endpoint:
 - без HERMES_BASE_URL — как раньше: NVIDIA API (https://integrate.api.nvidia.com/v1),
   ключ NVIDIA_API_KEY;
 - с HERMES_BASE_URL — `<HERMES_BASE_URL>/chat/completions` (OpenAI-compatible
-  роутер, напр. локальный FreeLLMAPI), ключ FREELLMAPI_KEY или NVIDIA_API_KEY.
+  роутер, напр. локальный FreeLLMAPI), ключ FREELLMAPI_KEY или NVIDIA_API_KEY;
+- с HARNESS_SUBAGENT_KEY_ENV — ключ строго из указанной переменной (без
+  fallback на FREELLMAPI_KEY / NVIDIA_API_KEY, fail-closed как в preflight_once).
 """
 from __future__ import annotations
 
@@ -25,6 +27,10 @@ def resolve_endpoint() -> tuple[str, list[str]]:
         return NVIDIA_API_URL, ["NVIDIA_API_KEY"]
     if not base.startswith(("http://", "https://")) or len(base) < len("http://x"):
         raise RuntimeError(f"HERMES_BASE_URL: ожидается http(s)://host[:port][/v1], получено {base!r}")
+    explicit = os.environ.get("HARNESS_SUBAGENT_KEY_ENV", "").strip()
+    if explicit:
+        # Маршрут сам указывает свою key_env: fail-closed, не подмешиваем чужие ключи.
+        return f"{base}/chat/completions", [explicit]
     return f"{base}/chat/completions", ["FREELLMAPI_KEY", "NVIDIA_API_KEY"]
 
 

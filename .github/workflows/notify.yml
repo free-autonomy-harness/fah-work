@@ -58,7 +58,7 @@ jobs:
       - name: Resolve integrations repo (P4.2)
         id: integrations
         env:
-          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || format('{0}/fah-connection', github.repository_owner) }}
         run: |
           name="${INTEGRATIONS_REPO#*/}"
           if [ -z "$name" ]; then
@@ -90,7 +90,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
           INTEGRATIONS_GH_TOKEN: ${{ steps.integrations-token.outputs.token }}
-          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || format('{0}/fah-connection', github.repository_owner) }}
           CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/fah-core', github.repository_owner) }}
           WORK_REPO: ${{ github.repository }}
           ARTIFACT_DIR: artifact

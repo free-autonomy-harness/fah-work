@@ -233,7 +233,14 @@ def _normalize_path(path: str) -> str:
 def canonicalize_url(url: str) -> str:
     """Канонизировать http(s)-URL: убрать userinfo и dot-segments (`.`/`..`)."""
     raw = str(url or "")
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise BrowserUserError(
+            "action",
+            f"invalid URL ({exc}): {_safe_url_head(raw)}",
+            source="page",
+        ) from exc
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         return raw
@@ -804,10 +811,10 @@ class NvidiaDecisionModel(DecisionModel):
                 f"incomplete provider response (IncompleteRead): {exc}",
                 source="provider",
             ) from exc
-        except AttributeError as exc:
+        except (AttributeError, TypeError, KeyError, IndexError) as exc:
             raise BrowserUserError(
                 "model",
-                f"malformed provider payload (AttributeError): {exc}",
+                f"malformed provider payload ({type(exc).__name__}): {exc}",
                 source="provider",
             ) from exc
         except urllib.error.HTTPError as exc:

@@ -1075,7 +1075,7 @@ class Harness2Test(unittest.TestCase):
             if step.get("name") == "Checkout fah-shell candidate report"
         )
         self.assertEqual(
-            checkout["with"]["repository"], "free-autonomy-harness/fah-shell"
+            checkout["with"]["repository"], "${{ format('{0}/fah-shell', github.repository_owner) }}"
         )
         self.assertRegex(str(checkout["with"]["ref"]), r"^[0-9a-f]{40}$")
         require = next(

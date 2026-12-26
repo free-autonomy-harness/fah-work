@@ -2491,12 +2491,23 @@ class ChainTest(unittest.TestCase):
             self.assertIn("finished", (out / "patch.diff").read_text(encoding="utf-8"))
             self.assertEqual(len(meta["attempts"]), 4)  # 2 preflight + 2 main routes
 
-    def test_failed_mandatory_explore_skips_main_call(self) -> None:
+    def test_failed_explore_does_not_block_main_route(self) -> None:
+        # Live-кейс review-fix: explore-субагент висит до deadline и раньше
+        # убивал маршрут целиком (main не вызывался). Теперь провал explore
+        # фиксируется отдельной попыткой, а основной маршрут идёт дальше.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "base").mkdir()
+            base = root / "base"
+            workspace = root / "workspace"
             out = root / "out"
             out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
             prompt = root / "prompt.txt"
             prompt.write_text("task")
             chain_file = root / "chain.json"
@@ -2504,20 +2515,31 @@ class ChainTest(unittest.TestCase):
                 "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
                 "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
             }]))
+
+            def fake_run_route(route, **kwargs):
+                run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("half done\n", encoding="utf-8")
+                return {"route": route["name"], "exit": 1, "error": "Response remained truncated"}
+
             argv = [
                 "--chain", str(chain_file), "--prompt", str(prompt),
-                "--base", str(root / "base"), "--workspace", str(root / "workspace"),
+                "--base", str(base), "--workspace", str(workspace),
                 "--out", str(out), "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
             ]
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(
-                run_chain, "call_orchestrated_subagent", return_value={"status": "failed", "error": "deadline"}
-            ), mock.patch.object(run_chain, "run_route") as main_call:
-                self.assertEqual(run_chain._main(argv), 1)
-            main_call.assert_not_called()
+                run_chain, "call_orchestrated_subagent",
+                return_value={"status": "failed", "error": "deadline waiting for orchestrator subagent"},
+            ), mock.patch.object(run_chain, "run_route", side_effect=fake_run_route) as main_call:
+                # Partial patch маршрута доходит до артефакта (exit 0), как в
+                # соседнем тесте про упавшие маршруты.
+                self.assertEqual(run_chain._main(argv), 0)
+            main_call.assert_called_once()
             meta = json.loads((out / "meta.json").read_text())
-            self.assertIn("explore subagent failed", meta["attempts"][-1]["error"])
+            explore_attempts = [a for a in meta["attempts"] if a.get("kind") == "explore"]
+            self.assertEqual(len(explore_attempts), 1)
+            self.assertIn("explore subagent failed", explore_attempts[0]["error"])
 
     def test_all_routes_failed_but_work_survives_as_partial_patch(self) -> None:
         """Цепочка не должна заканчиваться пустотой: правки упавшего маршрута

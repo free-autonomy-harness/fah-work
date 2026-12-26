@@ -374,6 +374,29 @@ class HelperBehaviorTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.report(), [])
 
+    def test_missing_workspace_with_binary_patch_fails_closed(self) -> None:
+        (self.out / "patch.diff").write_text(BINARY_PATCH, encoding="utf-8")
+        proc = self.run_helper(workspace=self.tmp / "no-such-workspace")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = self.report()
+        self.assertIsInstance(report, dict)
+        self.assertIn("error", report)
+
+        # Опущенный --workspace (workspace=None) тоже обязан падать fail-closed.
+        env = dict(os.environ, FAKE_GITLEAKS_CAPTURE=str(self.capture))
+        proc_none = subprocess.run(
+            [
+                sys.executable, str(HELPER),
+                "--out-dir", str(self.out),
+                "--gitleaks-bin", str(self.bin),
+            ],
+            text=True, capture_output=True, env=env, timeout=60,
+        )
+        self.assertEqual(proc_none.returncode, 2, proc_none.stderr)
+        report_none = self.report()
+        self.assertIsInstance(report_none, dict)
+        self.assertIn("error", report_none)
+
     def test_missing_binary_fails_closed_with_error_report(self) -> None:
         (self.out / "patch.diff").write_text(CLEAN_PATCH, encoding="utf-8")
         proc = self.run_helper(bin_path=str(self.tmp / "no-such-gitleaks"))

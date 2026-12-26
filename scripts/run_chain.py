@@ -164,6 +164,12 @@ def enforce_budget_abort(
 HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
+# Explore — read-only разведка по ограниченному контексту; вешать на неё
+# почти весь маршрут нельзя: зависший explore-субагент (live: deadline
+# waiting for orchestrator subagent на 54-й минуте во всех review-fix
+# ранах) сжигал бюджет маршрута целиком. Потолок 10 минут, дальше —
+# маршрут идёт без explore (см. fail-open ниже).
+EXPLORE_MAX_SECONDS = 600
 SUBAGENT_RESULT_CHARS = 8000
 # Транскрипт маршрута не должен раздувать артефакт: 2 МБ с запасом.
 TRANSCRIPT_MAX_CHARS = 2_000_000
@@ -2526,8 +2532,16 @@ def sha256(path: Path) -> str:
 # ---------------------------------------------------------------------------
 HARNESS2_ENABLED_ENV = "HARNESS2_ENABLED"
 HARNESS2_STRATEGIES_ENV = "HARNESS2_STRATEGIES"
+HARNESS2_MEMORY_MODES_ENV = "HARNESS2_MEMORY_MODES"
+HARNESS2_MEMORY_MODE_OVERRIDE_ENV = "HARNESS_MEMORY_MODE"
 HARNESS2_ASSEMBLER_ROUTE_ENV = "HARNESS2_ASSEMBLER_ROUTE"
 HARNESS2_REPORT_ENV = "HARNESS2_CANDIDATE_REPORT"
+HARNESS2_MEMORY_MODES_WITH = ("retrieved", "playbook")
+HARNESS2_MEMORY_MODES_WITHOUT = ("baseline", "shadow")
+HARNESS2_DEFAULT_MEMORY_MODES = ("retrieved", "baseline")
+HARNESS2_ALL_MEMORY_MODES = (
+    HARNESS2_MEMORY_MODES_WITH + HARNESS2_MEMORY_MODES_WITHOUT + ("full",)
+)
 # candidate_report.py (fah-shell) — локальный host-side скрипт: тот же предел,
 # что у git/rsync в run_host. Без таймаута зависший отчёт держал бы весь
 # Harness²-контур вечно, обнуляя бюджет и дедлайны маршрутов.
@@ -2584,6 +2598,42 @@ def harness2_strategies() -> tuple[str, str]:
             + f" (supported: {', '.join(sorted(HARNESS2_STRATEGY_INSTRUCTIONS))})"
         )
     return parts[0], parts[1]
+
+
+def harness2_memory_modes() -> dict[str, Any]:
+    """T123: per-candidate memory_mode (A с уроками, B без) + HARNESS_MEMORY_MODE override."""
+    override = os.environ.get(HARNESS2_MEMORY_MODE_OVERRIDE_ENV, "").strip()
+    if override:
+        if override not in HARNESS2_ALL_MEMORY_MODES:
+            raise Harness2Error(
+                f"unsupported {HARNESS2_MEMORY_MODE_OVERRIDE_ENV}: {override!r} "
+                f"(supported: {', '.join(HARNESS2_ALL_MEMORY_MODES)})"
+            )
+        return {
+            "modes": {name: override for name in HARNESS2_CANDIDATE_NAMES},
+            "override": override,
+        }
+    raw = os.environ.get(HARNESS2_MEMORY_MODES_ENV, "").strip()
+    parts = (
+        [part.strip() for part in raw.split(",")]
+        if raw
+        else list(HARNESS2_DEFAULT_MEMORY_MODES)
+    )
+    if len(parts) != 2 or not all(parts):
+        raise Harness2Error(
+            f"{HARNESS2_MEMORY_MODES_ENV} must list exactly two comma-separated memory modes"
+        )
+    if parts[0] not in HARNESS2_MEMORY_MODES_WITH:
+        raise Harness2Error(
+            f"candidate A memory_mode must be one of {HARNESS2_MEMORY_MODES_WITH}, "
+            f"got {parts[0]!r}"
+        )
+    if parts[1] not in HARNESS2_MEMORY_MODES_WITHOUT:
+        raise Harness2Error(
+            f"candidate B memory_mode must be one of {HARNESS2_MEMORY_MODES_WITHOUT}, "
+            f"got {parts[1]!r}"
+        )
+    return {"modes": {"A": parts[0], "B": parts[1]}, "override": None}
 
 
 def harness2_validate_capabilities(plan: dict[str, Any]) -> dict[str, Any]:
@@ -2681,12 +2731,19 @@ def harness2_plan(available_routes: list[dict[str, Any]]) -> dict[str, Any]:
     if str(assembler["model"]) in models:
         raise Harness2Error("assembler model must differ from both candidate models")
     strategies = harness2_strategies()
+    memory_modes = harness2_memory_modes()
     plan = {
         "candidates": [
-            {"name": name, "route": route, "strategy": strategy}
+            {
+                "name": name,
+                "route": route,
+                "strategy": strategy,
+                "memory_mode": memory_modes["modes"][name],
+            }
             for name, route, strategy in zip(HARNESS2_CANDIDATE_NAMES, candidates, strategies)
         ],
         "assembler": {"name": "assembler", "route": assembler, "strategy": "assemble"},
+        "memory_modes": memory_modes,
     }
     return harness2_validate_capabilities(plan)
 
@@ -2709,6 +2766,8 @@ def run_harness2_candidate(
     seed: int | None,
     verify_checks: list[dict[str, Any]],
     target: str,
+    memory_mode: str = "",
+    memory_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Один кандидат: изолированный workspace, общий prompt + стратегия."""
     name = str(candidate["name"])
@@ -2776,6 +2835,10 @@ def run_harness2_candidate(
         "error": attempt.get("error"),
         "files": files,
     }
+    if memory_mode:
+        meta["memory_mode"] = memory_mode
+    if memory_info:
+        meta["memory"] = memory_info
     if partial:
         meta["partial_patch"] = partial["path"]
         meta["partial_files"] = partial["files"]
@@ -3159,6 +3222,78 @@ def harness2_cost_metrics(entries: list[dict[str, Any]]) -> dict[str, Any]:
     return {"routes": len(rows), "rows": rows, "totals": totals}
 
 
+def _harness2_candidate_prompt(
+    run_dir: Path,
+    name: str,
+    fallback_prompt: str,
+    memory_modes: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    """Взять per-candidate prompt (out/harness2/<A|B>/prompt.txt), если он собран."""
+    if memory_modes.get("override") is not None:
+        return fallback_prompt, {}
+    cand_dir = run_dir / name
+    prompt_file = cand_dir / "prompt.txt"
+    if not prompt_file.is_file():
+        return fallback_prompt, {}
+    cand_prompt = prompt_file.read_text(encoding="utf-8")
+    info: dict[str, Any] = {}
+    mem_file = cand_dir / "memory.json"
+    if mem_file.is_file():
+        try:
+            mem = json.loads(mem_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            mem = {}
+        if isinstance(mem, dict):
+            if isinstance(mem.get("lesson_ids"), list):
+                info["lesson_ids"] = [str(x) for x in mem["lesson_ids"]]
+            for key in ("playbook_sha256", "snapshot_sha256"):
+                val = mem.get(key)
+                if isinstance(val, str) and val:
+                    info[key] = val
+    return cand_prompt, info
+
+
+def build_harness2_ab_report(
+    *,
+    candidates: list[dict[str, Any]],
+    selection: dict[str, Any],
+    memory_modes: dict[str, Any],
+    cost: dict[str, Any],
+) -> dict[str, Any]:
+    """T123: структурированная A/B-сводка (без утечки секретов) для ab_report/meta."""
+    rows_by_role = {
+        str(row.get("role") or ""): row for row in (cost.get("rows") or []) if isinstance(row, dict)
+    }
+    cand_entries: list[dict[str, Any]] = []
+    for cand in candidates:
+        name = str(cand["name"])
+        cmeta = cand["meta"]
+        patch = cand.get("patch")
+        patch_bytes = patch.stat().st_size if patch is not None and patch.is_file() else 0
+        cost_row = rows_by_role.get(f"candidate-{name}", {})
+        cand_entries.append(
+            {
+                "name": name,
+                "model": redact(str(cmeta.get("model") or "")),
+                "route": redact(str(cmeta.get("route") or "")),
+                "strategy": redact(str(cmeta.get("strategy") or "")),
+                "memory_mode": redact(str(cmeta.get("memory_mode") or "")),
+                "verify": str((cmeta.get("verify") or {}).get("verdict") or "fail"),
+                "attempts": int((cmeta.get("verify") or {}).get("attempts") or 1),
+                "patch_bytes": patch_bytes,
+                "cost_usd": cost_row.get("estimated_cost_usd"),
+            }
+        )
+    return {
+        "decision": selection.get("decision"),
+        "decision_source": selection.get("decision_source"),
+        "final_patch_source": selection.get("final_patch_source"),
+        "memory_modes": memory_modes,
+        "candidates": cand_entries,
+        "cost": cost,
+    }
+
+
 def run_harness2(
     *,
     args: argparse.Namespace,
@@ -3217,7 +3352,9 @@ def run_harness2(
 
     try:
         plan = harness2_plan(available_routes)
+        memory_modes = plan.get("memory_modes") or harness2_memory_modes()
         meta["harness2"]["capabilities"] = plan["capabilities"]
+        meta["harness2"]["memory_modes"] = memory_modes
         # Preflight всех трёх маршрутов ДО первого тяжёлого вызова: мёртвый
         # маршрут не должен сжечь кандидата. При исчерпанном бюджете не
         # тратим даже на это.
@@ -3235,9 +3372,12 @@ def run_harness2(
                 )
                 budget_skipped.append(name)
                 break
+            cand_prompt, cand_memory_info = _harness2_candidate_prompt(
+                run_dir, name, prompt, memory_modes
+            )
             result = run_harness2_candidate(
                 candidate,
-                prompt=prompt,
+                prompt=cand_prompt,
                 base=base,
                 workspace=workspace.parent / f"{workspace.name}-harness2-{name}",
                 out_dir=run_dir / name,
@@ -3247,6 +3387,8 @@ def run_harness2(
                 seed=seed,
                 verify_checks=verify_checks,
                 target=args.target,
+                memory_mode=str(candidate.get("memory_mode") or ""),
+                memory_info=cand_memory_info,
             )
             candidates.append(result)
             meta["attempts"].append(
@@ -3256,6 +3398,7 @@ def run_harness2(
                     "route": route["name"],
                     "model": route["model"],
                     "strategy": candidate["strategy"],
+                    "memory_mode": candidate.get("memory_mode"),
                     "exit": result["attempt"].get("exit"),
                     "error": result["attempt"].get("error"),
                 }
@@ -3418,6 +3561,12 @@ def run_harness2(
             else None
         ),
         "report": report,
+        "ab_report": build_harness2_ab_report(
+            candidates=candidates,
+            selection=selection,
+            memory_modes=memory_modes,
+            cost=meta["harness2"]["cost"],
+        ),
     }
     # Строгий abort (pr-fix): бюджет исчерпан до конца плана -- не публикуем
     # даже удачного кандидата как финал, а честно падаем с накопленной
@@ -3780,6 +3929,10 @@ def _main(argv: list[str] | None = None) -> int:
         if previous_explore:
             explore_text = previous_explore
         else:
+            explore_deadline = min(
+                deadline - HANDOFF_RESERVE_SECONDS,
+                time.monotonic() + EXPLORE_MAX_SECONDS,
+            )
             explore = call_orchestrated_subagent(
                 workspace,
                 out_dir,
@@ -3791,27 +3944,38 @@ def _main(argv: list[str] | None = None) -> int:
                 ),
                 context=repository_context(base, workspace, prompt),
                 route_id=route_id,
-                deadline=deadline - HANDOFF_RESERVE_SECONDS,
+                deadline=explore_deadline,
                 caller_model=str(route["model"]),
             )
             if explore.get("status") != "completed" or not str(explore.get("result") or "").strip():
-                attempt = {
-                    "kind": "route",
-                    "route": route["name"],
-                    "model": route["model"],
-                    "exit": None,
-                    "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
-                }
-                attempts.append(attempt)
-                log(attempt["error"])
-                continue
-            explore_text = str(explore["result"])
-        route_prompt += (
-            "\n\n## Mandatory orchestrator explore (read-only)\n\n"
-            + explore_text
-            + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
-            "Дополнительные subagents вызывай через protocol ниже."
-        )
+                # Explore — оптимизация контекста, не обязательный гейт:
+                # зависший/пустой explore не должен убивать маршрут целиком
+                # (live: все review-fix раны падали именно здесь, потратив
+                # почти весь бюджет). Идём в основной маршрут без него;
+                # провал фиксируем отдельной попыткой kind=explore.
+                attempts.append(
+                    {
+                        "kind": "explore",
+                        "route": route["name"],
+                        "model": route["model"],
+                        "exit": None,
+                        "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
+                    }
+                )
+                log(
+                    f"explore subagent failed: {explore.get('error') or 'empty result'}; "
+                    "продолжаем маршрут без explore"
+                )
+                explore_text = ""
+            else:
+                explore_text = str(explore["result"])
+        if explore_text:
+            route_prompt += (
+                "\n\n## Mandatory orchestrator explore (read-only)\n\n"
+                + explore_text
+                + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
+                "Дополнительные subagents вызывай через protocol ниже."
+            )
         try:
             attempt = run_route(
                 route,

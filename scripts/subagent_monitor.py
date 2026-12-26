@@ -15,6 +15,7 @@ import concurrent.futures
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -53,6 +54,37 @@ _CHAIN_ERRORS = (OSError, ValueError, json.JSONDecodeError, RecursionError)
 # Константы совпадают с run_chain (модуль монитора не тянет тяжёлый импорт).
 SUBQ_PROVIDER = "subq"
 SUBQ_KEY_ENV = "SUBQ_API_KEY"
+NVIDIA_PROVIDER = "nvidia"
+NVIDIA_KEY_ENV = "NVIDIA_API_KEY"
+MAX_KEY_INDEX = 16
+# Канон key_slots: индекс строго ASCII-цифры без ведущих нулей.
+_ASCII_INDEX_RE = re.compile(r"^[1-9][0-9]*$")
+_PROVIDER_KEY_SPECS: dict[str, tuple[str, int]] = {
+    NVIDIA_PROVIDER: (NVIDIA_KEY_ENV, 1),
+    SUBQ_PROVIDER: (SUBQ_KEY_ENV, 2),
+}
+
+
+def _is_canonical_key_env(provider: str, key_env: str) -> bool:
+    """Проверить, что key_env входит в allowlist канонических ключей провайдера.
+
+    NVIDIA: ``NVIDIA_API_KEY`` и ``NVIDIA_API_KEY_1..16``.
+    SubQ: ``SUBQ_API_KEY`` и ``SUBQ_API_KEY_2..16`` (``_1`` не существует).
+    Ведущие нули, не-ASCII цифры и индексы вне диапазона отклоняются.
+    """
+    spec = _PROVIDER_KEY_SPECS.get(provider)
+    if spec is None or not key_env:
+        return False
+    base, min_index = spec
+    if key_env == base:
+        return True
+    prefix = f"{base}_"
+    if not key_env.startswith(prefix):
+        return False
+    suffix = key_env[len(prefix):]
+    if not _ASCII_INDEX_RE.match(suffix):
+        return False
+    return min_index <= int(suffix) <= MAX_KEY_INDEX
 SUBQ_BASE_URL_ENV = "HARNESS_SUBQ_BASE_URL"
 SUBQ_BASE_URL_DEFAULT = "https://api.subq.ai/v1"
 
@@ -126,10 +158,12 @@ def load_chain_specs(path: Path = DEFAULT_CHAIN) -> dict[str, dict[str, Any]]:
         name = str(route.get("name") or model)
         provider = str(route.get("provider") or "")
         key_env = str(route.get("key_env") or "")
-        if provider == SUBQ_PROVIDER and key_env != SUBQ_KEY_ENV:
-            raise ValueError(f"{name}: subq route must use {SUBQ_KEY_ENV}, got {key_env or '<empty>'}")
-        if provider == "nvidia" and key_env != "NVIDIA_API_KEY":
-            raise ValueError(f"{name}: nvidia route must use NVIDIA_API_KEY, got {key_env or '<empty>'}")
+        if provider in _PROVIDER_KEY_SPECS and not _is_canonical_key_env(provider, key_env):
+            base, min_index = _PROVIDER_KEY_SPECS[provider]
+            raise ValueError(
+                f"{name}: {provider} route must use {base} "
+                f"(or {base}_{min_index}..{MAX_KEY_INDEX}), got {key_env or '<empty>'}"
+            )
         preflight = route.get("preflight_params")
         specs[model] = {
             "provider": provider,

@@ -109,7 +109,7 @@ class AgentTokenScopeTest(unittest.TestCase):
         )
         self.assertEqual(
             self.resolve_step["env"]["IMMUNE_LIST"],
-            ",".join(sorted(IMMUNE_REPOS)),
+            "${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}",
         )
         # create-github-app-token получает `owner:` отдельно и ждёт имена без
         # owner; resolver обязан отдать ровно имя и сверить owner.
