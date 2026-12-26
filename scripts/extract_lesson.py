@@ -35,6 +35,7 @@ import tempfile
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 
 
 class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
@@ -200,24 +201,32 @@ def safe_extract_zip(zf: zipfile.ZipFile, dest_dir: Path) -> list[Path]:
             )
         target.parent.mkdir(parents=True, exist_ok=True)
         copied = 0
-        with zf.open(info) as src, open(target, "wb") as dst:
-            while True:
-                chunk = src.read(1 << 20)
-                if not chunk:
-                    break
-                copied += len(chunk)
-                if copied > MAX_EXTRACTED_FILE_BYTES:
-                    raise ExtractError(
-                        f"artifact entry {raw_name!r} exceeds "
-                        f"{MAX_EXTRACTED_FILE_BYTES} bytes during extraction"
-                    )
-                total += len(chunk)
-                if total > MAX_EXTRACTED_BYTES:
-                    raise ExtractError(
-                        f"artifact zip exceeds {MAX_EXTRACTED_BYTES} bytes "
-                        "after extraction"
-                    )
-                dst.write(chunk)
+        try:
+            with zf.open(info) as src, open(target, "wb") as dst:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > MAX_EXTRACTED_FILE_BYTES:
+                        raise ExtractError(
+                            f"artifact entry {raw_name!r} exceeds "
+                            f"{MAX_EXTRACTED_FILE_BYTES} bytes during extraction"
+                        )
+                    total += len(chunk)
+                    if total > MAX_EXTRACTED_BYTES:
+                        raise ExtractError(
+                            f"artifact zip exceeds {MAX_EXTRACTED_BYTES} bytes "
+                            "after extraction"
+                        )
+                    dst.write(chunk)
+        except ExtractError:
+            raise
+        except (zlib.error, zipfile.BadZipFile, OSError, EOFError, RuntimeError,
+                NotImplementedError, ValueError) as exc:
+            raise ExtractError(
+                f"cannot extract artifact entry {raw_name!r}: {exc}"
+            ) from exc
         written.append(target)
     return written
 
@@ -311,9 +320,9 @@ class GitHubAPI:
         zip_path = dest_dir.parent / f"{name}-{run_id}.zip"
         zip_path.write_bytes(payload)
         staging = dest_dir.parent / (dest_dir.name + ".staging")
-        if staging.exists():
-            shutil.rmtree(staging)
         try:
+            if staging.exists():
+                shutil.rmtree(staging)
             with zipfile.ZipFile(zip_path) as zf:
                 safe_extract_zip(zf, staging)
             if dest_dir.exists():
@@ -322,6 +331,12 @@ class GitHubAPI:
         except zipfile.BadZipFile as exc:
             shutil.rmtree(staging, ignore_errors=True)
             raise ExtractError(f"artifact zip is invalid: {exc}") from exc
+        except ExtractError:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except OSError as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise ExtractError(f"cannot extract artifact zip: {exc}") from exc
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise

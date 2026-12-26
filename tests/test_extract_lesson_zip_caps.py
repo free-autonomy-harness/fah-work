@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -163,6 +164,88 @@ class DownloadArtifactCapsTest(unittest.TestCase):
         resp = _FakeResponse(b"not a zip", content_length=9)
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(extractor.ExtractError):
             self._download_with(resp, Path(tmp))
+
+    def test_corrupted_deflate_raises_extract_error(self) -> None:
+        payload = _corrupted_deflate_zip()
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(extractor.ExtractError):
+            self._download_with(_FakeResponse(payload, len(payload)), Path(tmp))
+
+    def test_corrupted_deflate_main_reports_error_without_traceback(self) -> None:
+        payload = _corrupted_deflate_zip()
+
+        class _RunClient(extractor.GitHubAPI):
+            def get_run(self, repo, run_id):
+                return {"name": "agent worker", "conclusion": "success"}
+
+            def list_run_artifacts(self, repo, run_id):
+                return [
+                    {"id": 1, "name": extractor.ARTIFACT_NAME, "expired": False}
+                ]
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return _FakeResponse(payload, len(payload))
+
+        old_client = extractor.GitHubAPI
+        old_opener = extractor._opener
+        extractor.GitHubAPI = _RunClient
+        extractor._opener = _Opener()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    rc = extractor.main(
+                        [
+                            "--run-id",
+                            "1",
+                            "--work-repo",
+                            "repo/x",
+                            "--out",
+                            str(Path(tmp) / "draft.json"),
+                            "--quarantine",
+                            str(Path(tmp) / "quarantine"),
+                        ]
+                    )
+        finally:
+            extractor.GitHubAPI = old_client
+            extractor._opener = old_opener
+        self.assertEqual(rc, 1)
+        self.assertIn("error:", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_staging_removal_error_raises_extract_error(self) -> None:
+        payload = _zip_bytes([("meta.json", b"{}")])
+        resp = _FakeResponse(payload, len(payload))
+        real_rmtree = extractor.shutil.rmtree
+
+        def _boom(path, *args, **kwargs):
+            if str(path).endswith(".staging"):
+                if kwargs.get("ignore_errors"):
+                    return None
+                raise OSError("permission denied")
+            return real_rmtree(path, *args, **kwargs)
+
+        old_rmtree = extractor.shutil.rmtree
+        extractor.shutil.rmtree = _boom
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                stale = Path(tmp) / "out.staging"
+                stale.mkdir()
+                with self.assertRaises(extractor.ExtractError):
+                    self._download_with(resp, Path(tmp))
+        finally:
+            extractor.shutil.rmtree = old_rmtree
+
+
+def _corrupted_deflate_zip() -> bytes:
+    """Валидная zip-сигнатура, но deflate-данные члена испорчены → zlib.error."""
+    raw = _zip_bytes([("meta.json", b'{"status": "success"} ' * 20)])
+    payload = bytearray(raw)
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        info = zf.getinfo("meta.json")
+    start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    payload[start : start + info.compress_size] = b"\xff" * info.compress_size
+    return bytes(payload)
 
 
 if __name__ == "__main__":
