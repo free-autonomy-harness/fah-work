@@ -347,6 +347,124 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
             self.assertNotRegex(expr, r"\d\s*[*/+-]\s*\d", msg=expr)
 
 
+class TaskPathQueueSelectorTest(unittest.TestCase):
+    """T107 (follow-up): task-путь выбирает ключ селектором очереди Q1.
+
+    Job task — reusable-вызов task-runner.yml без собственных шагов, поэтому
+    селектор живёт в job plan, а caller передаёт секрет по имени из outputs.
+    Ручной слот-выбор NVIDIA_API_KEY_<slot> и legacy-одиночка в caller'е
+    недопустимы: только динамическое имя из steps.nvidia-key.outputs.name.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = yaml.safe_load(WF.read_text(encoding="utf-8"))
+        cls.text = WF.read_text(encoding="utf-8")
+        cls.plan = cls.doc["jobs"]["plan"]
+        cls.selector = next(
+            s for s in cls.plan["steps"] if s.get("id") == "nvidia-key"
+        )
+        cls.task_job = cls.doc["jobs"]["task"]
+
+    # T107 allowlist Q1: base (legacy) + нечётные индексы 1..15 (MAX 16);
+    # чётные — Q2 (service), в этот allowlist не входят.
+    Q1_ALLOWLIST = [
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_1",
+        "NVIDIA_API_KEY_3",
+        "NVIDIA_API_KEY_5",
+        "NVIDIA_API_KEY_7",
+        "NVIDIA_API_KEY_9",
+        "NVIDIA_API_KEY_11",
+        "NVIDIA_API_KEY_13",
+        "NVIDIA_API_KEY_15",
+    ]
+
+    def test_plan_selects_q1_key_via_queue_selector(self) -> None:
+        # Точная команда селектора: очередь issue, дискриминатор прогона,
+        # декларативный конфиг корня репозитория (plan чекает work без path:).
+        self.assertEqual(self.selector["name"], "Select NVIDIA key (Q1 issue queue, task path)")
+        run = self.selector["run"]
+        self.assertIn("select-queue", run)
+        self.assertIn("--queue issue", run)
+        self.assertIn("--config fah.config.yml", run)
+        self.assertIn("--discriminator", run)
+        self.assertEqual(
+            self.selector["env"]["DISCRIMINATOR"],
+            "${{ inputs.issue || inputs.base_sha || github.run_id }}",
+        )
+
+    def test_plan_selector_env_is_explicit_q1_allowlist(self) -> None:
+        # Явный allowlist env: base + нечётные Q1; ни одного чётного (Q2)
+        # имени; никаких toJSON(secrets)/ALL_SECRETS_JSON в workflow.
+        env = self.selector["env"]
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        self.assertEqual(sorted(env.keys()), sorted(self.Q1_ALLOWLIST + ["DISCRIMINATOR"]))
+        for name in self.Q1_ALLOWLIST:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        self.assertNotIn("toJSON(secrets)", self.text)
+        self.assertNotIn("ALL_SECRETS_JSON", self.text)
+
+    def test_plan_selector_run_has_no_literal_secret_names(self) -> None:
+        # Селектор выбирает ключ динамически: литеральных имён секретов в
+        # run-блоке нет (имена приходят только через allowlist env).
+        for name in self.Q1_ALLOWLIST:
+            self.assertNotIn(name, self.selector["run"])
+
+    def test_task_job_uses_dynamic_secret_name_only(self) -> None:
+        # Caller передаёт секрет строго по имени из outputs селектора; ручной
+        # динамический format и legacy-одиночка удалены. Пин скоуплен на job
+        # task: issue-путь (job agent) ещё держит свой слот-выбор — это зона
+        # PR #144 и он здесь не трогается.
+        key = self.task_job["secrets"]["NVIDIA_API_KEY"]
+        self.assertEqual(key, "${{ secrets[needs.plan.outputs.nvidia_key_secret] }}")
+        task_blob = str(self.task_job["secrets"])
+        self.assertNotIn("format('NVIDIA_API_KEY_", task_blob)
+        self.assertNotIn("secrets.NVIDIA_API_KEY }}", task_blob)
+        self.assertNotIn("|| ''", task_blob)
+        self.assertEqual(
+            self.plan["outputs"]["nvidia_key_secret"],
+            "${{ steps.nvidia-key.outputs.name }}",
+        )
+
+    def test_selector_step_preceded_by_checkout_and_pyyaml(self) -> None:
+        # Селектор читает scripts/key_slots.py и fah.config.yml из репозитория:
+        # checkout и PyYAML стоят до шага селектора (порядок обязателен).
+        names = [s.get("name") for s in self.plan["steps"]]
+        checkout = next(
+            s for s in self.plan["steps"] if s.get("name") == "Checkout work (selector sources)"
+        )
+        install = next(
+            s for s in self.plan["steps"] if s.get("name") == "Install PyYAML (key selector config)"
+        )
+        self.assertIn("persist-credentials", str(checkout.get("with") or {}))
+        self.assertIn("python -m pip install", install["run"])
+        self.assertIn("PyYAML", install["run"])
+        self.assertLess(names.index("Checkout work (selector sources)"), names.index("Select NVIDIA key (Q1 issue queue, task path)"))
+        self.assertLess(names.index("Install PyYAML (key selector config)"), names.index("Select NVIDIA key (Q1 issue queue, task path)"))
+
+    def test_task_path_empty_q1_fails_closed(self) -> None:
+        # Fail-closed: пустая Q1 роняет шаг селектора в plan (код 1, без
+        # fallback на другую очередь); task job гейтится mode == 'task' и не
+        # запускается при провале plan, тихой подмены ключа нет.
+        self.assertNotIn("|| ''", self.task_job["secrets"]["NVIDIA_API_KEY"])
+        self.assertEqual(self.plan["outputs"]["nvidia_key_secret"], "${{ steps.nvidia-key.outputs.name }}")
+        self.assertIn("task", self.doc["jobs"]["task"]["if"])
+
+    def test_agent_path_has_no_plan_selector_dependency(self) -> None:
+        # Issue-путь (job agent) выбирает ключ своим селектором/слотом и не
+        # зависит от plan-селектора task-пути (output nvidia_key_secret).
+        agent_steps = self.doc["jobs"]["agent"]["steps"]
+        chain = next(
+            s for s in agent_steps if s.get("name") == "Run Hermes model chain"
+        )
+        self.assertNotIn("needs.plan.outputs.nvidia_key_secret", str(chain["env"]))
+        for step in agent_steps:
+            self.assertNotIn("needs.plan.outputs.nvidia_key_secret", str(step.get("env") or ""))
+        # Caller-зависимость только у job task (needs: plan).
+        self.assertEqual(self.doc["jobs"]["agent"]["needs"], "plan")
+
+
 class RunChainKeySlotTest(unittest.TestCase):
     """Ключ, который видит preflight, — тот же, что записан в meta.json."""
 
