@@ -5,23 +5,32 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import os
+import re
 from typing import Any
 
 _SECRET_ENV_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY")
 
+# Secret base suffix followed by one or more _<ASCII digits> groups
+# (e.g. _KEY_2, _TOKEN_2_4_8, _PRIVATE_KEY_1_2). Alternation is longest-first
+# so _PRIVATE_KEY wins over _KEY; digits are ASCII-only ([0-9], not \d) to
+# stay fail-closed on non-ASCII tails like API_KEY_².
+_SECRET_ENV_TAIL_RE = re.compile(
+    r"(?:_PRIVATE_KEY|_TOKEN|_SECRET|_KEY)(?:_[0-9]+)+\Z"
+)
+
 
 def _is_secret_env_name(name: str) -> bool:
-    """Return True if env var name ends with a secret suffix or _<ASCII_DIGITS>."""
+    """Return True if env name ends with a secret suffix or _<ASCII_DIGITS> slot(s).
+
+    Matches base names (*_TOKEN/_KEY/_SECRET/_PRIVATE_KEY) and one or more
+    trailing numeric slot groups (e.g. _KEY_2_3, _TOKEN_2_4_8). Names that
+    merely contain KEY/TOKEN (KEYBOARD, KEY_DATE, K2_KEY0) or end with a
+    non-ASCII tail (API_KEY_², КЛЮЧ_1) are not secret names.
+    """
     upper = name.upper()
     if upper.endswith(_SECRET_ENV_SUFFIXES):
         return True
-    head, sep, tail = upper.rpartition("_")
-    return bool(
-        sep
-        and tail.isascii()
-        and tail.isdigit()
-        and head.endswith(_SECRET_ENV_SUFFIXES)
-    )
+    return bool(_SECRET_ENV_TAIL_RE.search(upper))
 
 
 def redact(text: str | None, *, extra_secrets: Iterable[Any] | None = None) -> str:
@@ -30,7 +39,7 @@ def redact(text: str | None, *, extra_secrets: Iterable[Any] | None = None) -> s
 
     Scans:
     1. Environment variables ending in _TOKEN, _KEY, _SECRET, _PRIVATE_KEY,
-       with an optional _<N> ASCII-digit suffix (len >= 8)
+       with one or more trailing _<N> ASCII-digit slot suffixes (len >= 8)
     2. Any extra secrets provided explicitly (len >= 4)
 
     Secrets are deduplicated and applied longest-first so a shorter prefix/substring

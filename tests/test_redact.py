@@ -117,6 +117,62 @@ class RedactTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": "/home/user"}, clear=True):
             self.assertEqual(redact("hello world"), "hello world")
 
+    def test_redacts_multi_numeric_slot_suffixes(self) -> None:
+        env = {
+            "API_KEY_2_3": "multi-key-0001",
+            "GH_TOKEN_2_4_8": "multi-tok-0002",
+            "A_KEY_1_2_3_4": "multi-key2-0003",
+            "X_SECRET_10_20": "multi-sec-0004",
+            "DEPLOY_PRIVATE_KEY_1_2": "multi-priv-0005",
+            "SHORT_KEY_2_3": "1234567",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            out = redact(
+                "k23=multi-key-0001 t248=multi-tok-0002 k1234=multi-key2-0003 "
+                "s1020=multi-sec-0004 p12=multi-priv-0005 short=1234567"
+            )
+        self.assertEqual(
+            out,
+            "k23=*** t248=*** k1234=*** s1020=*** p12=*** short=1234567",
+        )
+
+    def test_ignores_unrelated_key_token_names(self) -> None:
+        env = {
+            "KEYBOARD": "kbd-12345678",
+            "KEY_DATE": "date-12345678",
+            "MY_KEY_DATE": "mydate-123456",
+            "K2_KEY0": "k2key0-123456",
+            "KEY0": "key0-12345678",
+            "KEYBOARD_1": "kbd1-12345678",
+            "TOKEN_2_3": "tok23-12345678",
+            "KEY_ПАРОЛЬ": "ru-12345678",
+            "КЛЮЧ_1": "rukey-12345678",
+            "API_KEY_²": "sup-12345678",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            out = redact(
+                "kbd=kbd-12345678 date=date-12345678 mydate=mydate-123456 "
+                "k2=k2key0-123456 k0=key0-12345678 kb1=kbd1-12345678 "
+                "t23=tok23-12345678 ru=ru-12345678 ruk=rukey-12345678 "
+                "sup=sup-12345678"
+            )
+        self.assertEqual(
+            out,
+            "kbd=kbd-12345678 date=date-12345678 mydate=mydate-123456 "
+            "k2=k2key0-123456 k0=key0-12345678 kb1=kbd1-12345678 "
+            "t23=tok23-12345678 ru=ru-12345678 ruk=rukey-12345678 "
+            "sup=sup-12345678",
+        )
+
+    def test_lowercase_multi_slot_and_ascii_digits_only(self) -> None:
+        env = {
+            "lowercase_token_2_3": "low-tok-0001",
+            "api_key_1_16": "low-key-0002",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            out = redact("l23=low-tok-0001 l116=low-key-0002")
+        self.assertEqual(out, "l23=*** l116=***")
+
 
 if __name__ == "__main__":
     unittest.main()
