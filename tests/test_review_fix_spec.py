@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import yaml
@@ -16,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.review_fix_spec import (  # noqa: E402
+    MAX_SPEC_BYTES,
     SAME_HEAD_RULE,
     ReviewFixSpecError,
     assert_new_head,
@@ -339,6 +341,71 @@ class PayloadTest(unittest.TestCase):
             with self.assertRaises(ReviewFixSpecError) as ctx:
                 load_spec(path)
             self.assertIn("too large", str(ctx.exception))
+
+    def test_load_spec_exactly_64k_passes(self) -> None:
+        # Ровно MAX_SPEC_BYTES байт валидного JSON — граница принята.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            body = json.dumps(spec())
+            self.assertLess(len(body), MAX_SPEC_BYTES)
+            path.write_text(body + " " * (MAX_SPEC_BYTES - len(body)), encoding="utf-8")
+            self.assertEqual(path.stat().st_size, MAX_SPEC_BYTES)
+            normalized = load_spec(path)
+            self.assertEqual(normalized["pr"], 56)
+
+    def test_load_spec_over_64k_bounded_read(self) -> None:
+        # 64К+1 байт: отказ «too large», но чтение ограничено
+        # MAX_SPEC_BYTES+1 — весь файл не попадает в память.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            path.write_bytes(b" " * (MAX_SPEC_BYTES + 1))
+            opened: list[Path] = []
+            real_open = Path.open
+
+            def spy_open(self: Path, *args: object, **kwargs: object) -> object:
+                opened.append(self)
+                return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+            with unittest.mock.patch.object(Path, "open", spy_open):
+                with self.assertRaises(ReviewFixSpecError) as ctx:
+                    load_spec(path)
+            self.assertIn("too large", str(ctx.exception))
+            # Stat-гейт отсекает 64К+1 ДО чтения: open не должен вызываться.
+            self.assertEqual(opened, [])
+
+    def test_load_spec_read_size_is_capped(self) -> None:
+        # Spy на Path.open: чтение обязано идти с лимитом MAX_SPEC_BYTES+1,
+        # безлимитный read_bytes() (size=-1) запрещён. Файл ровно 64К —
+        # проходит stat-гейт, поэтому сам факт чтения происходит.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "spec.json"
+            body = json.dumps(spec())
+            self.assertLess(len(body), MAX_SPEC_BYTES)
+            path.write_text(body + " " * (MAX_SPEC_BYTES - len(body)), encoding="utf-8")
+            sizes: list[int] = []
+            real_open = Path.open
+
+            def spy_open(self: Path, *args: object, **kwargs: object) -> object:
+                handle = real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+                class Tracked:
+                    def __enter__(inner: object) -> "Tracked":
+                        handle.__enter__()  # type: ignore[attr-defined]
+                        return inner
+
+                    def __exit__(inner: object, *exc: object) -> bool:
+                        return handle.__exit__(*exc)  # type: ignore[attr-defined]
+
+                    def read(inner: object, size: int = -1, /) -> bytes:
+                        sizes.append(size)
+                        return handle.read(size)  # type: ignore[attr-defined]
+
+                return Tracked()
+
+            with unittest.mock.patch.object(Path, "open", spy_open):
+                normalized = load_spec(path)
+            self.assertEqual(normalized["pr"], 56)
+            self.assertEqual(sizes, [MAX_SPEC_BYTES + 1])
 
     def test_load_spec_invalid_utf8(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
