@@ -2073,6 +2073,11 @@ def run_route(
         # проход здесь лишь дублировал бы обход, маркер и лог.
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
+            if usage.get("failure"):
+                # usage-<route>.json пишет агент/провайдер: attempt целиком
+                # уезжает в meta.json артефакта (upload if: always()), поэтому
+                # failure редактируется до склейки в error/attempts.
+                usage["failure"] = redact(str(usage["failure"]), extra_secrets=secrets)
             failure = str(usage.get("failure") or "").strip()
             worker_log = hermes_worker_log_tail(out_dir, secrets=list(secrets))
             if idle_state.get("killed"):
@@ -2879,7 +2884,7 @@ def run_harness2_candidate(
                 files = []
                 attempt["no_op"] = True
             else:
-                attempt["error"] = str(exc)
+                attempt["error"] = redact(str(exc))
                 patch_path.unlink(missing_ok=True)
     verify = {"verdict": "fail", "attempts": 1}
     if patch is not None:
@@ -2894,8 +2899,12 @@ def run_harness2_candidate(
                 failed = results
             verify = {"verdict": "fail" if failed else "pass", "attempts": 1}
             if failed:
-                attempt["error"] = "verify failed: " + "; ".join(
-                    f"{check['name']}: {check.get('error') or 'exit!=0'}" for check in failed
+                # Хвост stderr verify-команды едет в meta.json кандидата
+                # (артефакт if: always()): редактируется до записи.
+                attempt["error"] = "verify failed: " + redact(
+                    "; ".join(
+                        f"{check['name']}: {check.get('error') or 'exit!=0'}" for check in failed
+                    )
                 )
         else:
             verify = {"verdict": "pass", "attempts": 1}
@@ -2917,6 +2926,10 @@ def run_harness2_candidate(
     if partial:
         meta["partial_patch"] = partial["path"]
         meta["partial_files"] = partial["files"]
+    # error приходит из usage/stderr агента и уезжает в артефакт (if: always()):
+    # та же причина, что у build_handoff (:2352) — редактируем перед записью.
+    if meta.get("error"):
+        meta["error"] = redact(str(meta["error"]))
     _harness2_write_json(out_dir / "meta.json", meta)
     return {"name": name, "dir": out_dir, "patch": patch, "meta": meta, "attempt": attempt}
 
@@ -3005,12 +3018,13 @@ def run_harness2_assembler(
         except ChainError:
             patch_path.unlink(missing_ok=True)
     (out_dir / "decision.md").write_text(decision_text, encoding="utf-8")
+    attempt_error = attempt.get("error")
     meta = {
         "model": str(route["model"]),
         "route": str(route["name"]),
         "strategy": "assemble",
         "exit": attempt.get("exit"),
-        "error": attempt.get("error"),
+        "error": redact(str(attempt_error)) if attempt_error is not None else None,
         "files": files,
     }
     _harness2_write_json(out_dir / "meta.json", meta)
@@ -3555,7 +3569,13 @@ def run_harness2(
                     "strategy": candidate["strategy"],
                     "memory_mode": candidate.get("memory_mode"),
                     "exit": result["attempt"].get("exit"),
-                    "error": result["attempt"].get("error"),
+                    # error кандидата из usage/stderr агента: attempts уезжают
+                    # в meta.json артефакта (upload if: always()).
+                    "error": (
+                        redact(str(result["attempt"].get("error")))
+                        if result["attempt"].get("error")
+                        else None
+                    ),
                 }
             )
         assembler_workspace = workspace.parent / f"{workspace.name}-harness2-assembler"
@@ -3585,7 +3605,11 @@ def run_harness2(
                     "route": plan["assembler"]["route"]["name"],
                     "model": plan["assembler"]["route"]["model"],
                     "exit": assembler["attempt"].get("exit"),
-                    "error": assembler["attempt"].get("error"),
+                    "error": (
+                        redact(str(assembler["attempt"].get("error")))
+                        if assembler["attempt"].get("error")
+                        else None
+                    ),
                 }
             )
         # Стоимость считаем до валидации: даже failed-прогон должен оставить
@@ -4126,7 +4150,11 @@ def _main(argv: list[str] | None = None) -> int:
                         "route": route["name"],
                         "model": route["model"],
                         "exit": None,
-                        "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
+                        # explore.error приходит от orchestrated subagent
+                        # (модель-управляемый текст): редактируем до attempts.
+                        "error": redact(
+                            f"explore subagent failed: {explore.get('error') or 'empty result'}"
+                        ),
                     }
                 )
                 log(
@@ -4186,7 +4214,7 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             patch_path, files = make_patch(base, workspace, patch_path)
         except ChainError as exc:
-            attempt["error"] = str(exc)
+            attempt["error"] = redact(str(exc))
             patch_path.unlink(missing_ok=True)
             log(f"route {route['name']} produced no patch: {exc}")
             continue
@@ -4195,18 +4223,25 @@ def _main(argv: list[str] | None = None) -> int:
             try:
                 check_results = verify_patch(base, workspace, verify_checks, args.target, patch=patch_path)
             except ChainError as exc:
-                attempt["error"] = str(exc)
+                attempt["error"] = redact(str(exc))
                 gate_rejected = True
                 patch_path.unlink(missing_ok=True)
                 log(f"route {route['name']} could not be verified: {exc}")
                 continue
             attempt["verify"] = check_results
             failed = [c for c in check_results if not c["ok"]]
+            # Сырой stderr verify-команды (check["error"]) тоже уезжает в
+            # attempts -> артефакт: редактируем на месте, до склейки detail.
+            for check in failed:
+                if check.get("error"):
+                    check["error"] = redact(str(check["error"]))
             if failed:
                 detail = "; ".join(
                     f"{c['name']}: {c.get('error') or 'exit!=0'}" for c in failed
                 )
-                attempt["error"] = f"verify failed: {detail}"
+                # Хвост stderr verify-команды (до 2000 симв.) едет в error:
+                # редактируется до meta.json/attempts (артефакт if: always()).
+                attempt["error"] = f"verify failed: {redact(detail)}"
                 gate_rejected = True
                 log(f"route {route['name']} rejected by verify: {detail}")
                 # Патч отклонён: не оставляем его в артефакте для publish.
