@@ -191,6 +191,11 @@ class PushGateE2E(unittest.TestCase):
         return result
 
     def test_open_pr_at_expected_head_pushes_the_patch(self) -> None:
+        early = self.run_step("Verify push target ref (early)")
+        self.assertEqual(early.returncode, 0, early.stderr)
+        self.assertIn("push ref verified", early.stdout)
+        self.assert_no_token(early)
+
         verify = self.run_step("Verify push target ref")
         self.assertEqual(verify.returncode, 0, verify.stderr)
         self.assertIn("push ref verified", verify.stdout)
@@ -259,6 +264,28 @@ class PushGateE2E(unittest.TestCase):
             },
             contains="not open",
         )
+
+    def test_early_check_rejects_closed_pr_before_the_chain(self) -> None:
+        """Гонка review-fix: PR смержен во время прогона.
+
+        Ранний чек (сразу после checkout'а, до агентской цепи) обязан отклонить
+        устаревшую спеку за секунды — с тем же вердиктом, что и финальный.
+        """
+        result = self.run_step(
+            "Verify push target ref (early)",
+            {
+                "FAKE_PR_JSON": json.dumps(
+                    {
+                        "state": "closed",
+                        "head": {"sha": self.old_head, "ref": BRANCH},
+                    }
+                )
+            },
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not open", result.stderr)
+        self.assert_no_token(result)
+        self.assertEqual(self.remote_head(), self.old_head)
 
     def test_moved_pr_head_is_rejected_without_echo(self) -> None:
         result = self.assert_verify_rejected(
