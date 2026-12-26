@@ -680,7 +680,6 @@ class ReviewFixWiringTest(unittest.TestCase):
                 "APP_ID",
                 "APP_PRIVATE_KEY",
                 "NVIDIA_API_KEY",
-                *(f"NVIDIA_API_KEY_{i}" for i in range(1, 16, 2)),
                 "SUBQ_API_KEY",
                 *(f"SUBQ_API_KEY_{i}" for i in range(2, 17)),
             },
@@ -689,10 +688,17 @@ class ReviewFixWiringTest(unittest.TestCase):
             job["permissions"], {"contents": "read", "actions": "read"}
         )
 
-    def test_agent_run_passes_explicit_allowlist_without_secret_dump(self) -> None:
+    def test_agent_run_passes_slot_key_without_secret_dump(self) -> None:
+        """Ключ слота резолвит вызывающий (как в agent.yml task): выражение
+        приоритетно, legacy-одиночка только при одном слоте; значений нет."""
         secrets = self.doc["jobs"]["agent-run"]["secrets"]
+        self.assertEqual(
+            secrets["NVIDIA_API_KEY"],
+            "${{ secrets[format('NVIDIA_API_KEY_{0}', needs['review-fix'].outputs.slot)]"
+            " || (needs['review-fix'].outputs.slots == '1' && secrets.NVIDIA_API_KEY) || '' }}",
+        )
         for name, value in secrets.items():
-            if name.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY")):
+            if name.startswith("SUBQ_API_KEY"):
                 self.assertEqual(value, f"${{{{ secrets.{name} }}}}", name)
         for forbidden in ("toJSON(secrets)", "toJson(secrets)"):
             self.assertNotIn(forbidden, self.text)
