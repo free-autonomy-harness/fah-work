@@ -489,5 +489,278 @@ class StderrTailRedactionTest(unittest.TestCase):
             self.assertNotIn(SECRET, stderr.getvalue())
 
 
+class FetchUrlSchemeGuardTest(unittest.TestCase):
+    """P2 №10: fetch_url/collect_screenshots принимают только http(s).
+
+    file:// (и прочие схемы) не читаются и не уходят в LLM-промпт.
+    """
+
+    def test_file_url_rejected_without_reading(self) -> None:
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                tu.urllib.request,
+                "urlopen",
+                side_effect=AssertionError("urlopen must not be called"),
+            ),
+            contextlib.redirect_stderr(stderr),
+        ):
+            status, body = tu.fetch_url("file:///etc/passwd")
+        self.assertEqual((status, body), (0, b""))
+        self.assertIn("rejected", stderr.getvalue())
+        self.assertIn("file:///etc/passwd", stderr.getvalue())
+
+    def test_non_http_schemes_and_hostless_rejected(self) -> None:
+        for url in (
+            "ftp://example.test/x",
+            "data:text/plain,secret",
+            "javascript:alert(1)",
+            "https:///no-host",
+            "",
+        ):
+            with self.subTest(url=url):
+                with mock.patch.object(
+                    tu.urllib.request,
+                    "urlopen",
+                    side_effect=AssertionError("urlopen must not be called"),
+                ), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(tu.fetch_url(url), (0, b""))
+
+    def test_http_schemes_pass_through(self) -> None:
+        for url in ("https://example.test/", "http://example.test/page"):
+            with self.subTest(url=url):
+                class _Resp:
+                    status = 200
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
+                    def geturl(self):
+                        return url
+
+                    def read(self, limit):
+                        return b"<html>ok</html>"
+
+                with mock.patch.object(
+                    tu.urllib.request, "urlopen", return_value=_Resp()
+                ) as opened:
+                    self.assertEqual(
+                        tu.fetch_url(url), (200, b"<html>ok</html>")
+                    )
+                opened.assert_called_once()
+
+    def test_redirect_to_file_scheme_discarded(self) -> None:
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return "file:///etc/passwd"
+
+            def read(self, limit):
+                return b"root:x:0:0"
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(tu.urllib.request, "urlopen", return_value=_Resp()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(tu.fetch_url("https://example.test/"), (0, b""))
+        self.assertIn("rejected after redirect", stderr.getvalue())
+
+    def test_collect_screenshots_rejects_non_http_without_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(
+                    tu.subprocess,
+                    "run",
+                    side_effect=AssertionError("subprocess must not be called"),
+                ),
+                contextlib.redirect_stderr(stderr),
+            ):
+                shots = tu.collect_screenshots(out_dir, "file:///etc/passwd")
+            self.assertEqual(shots, [])
+            self.assertFalse((out_dir / "_shoot.py").exists())
+            self.assertIn("skipped", stderr.getvalue())
+
+
+class ResidualRedactionTest(unittest.TestCase):
+    """P2 №9: unparseable verdict / parse_verdict / review RuntimeError redacted.
+
+    Redact применяется ДО среза [:150]/[:200]: секрет на границе не должен
+    утечь даже частично (например, префиксом ghp_s).
+    """
+
+    def test_unparseable_verdict_note_redacted_before_slice(self) -> None:
+        # Секрет начинается на позиции 145: старый content[:150] отдал бы
+        # "ghp_s" в errors/исключение.
+        content = "x" * 145 + SECRET + "y" * 200
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            mock.patch.object(
+                tu, "nvidia_vision_call", return_value=content
+            ),
+            mock.patch.object(tu, "_sleep"),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                tu.review_with_fallback(
+                    "key",
+                    prompt="p",
+                    issue_text="i",
+                    screenshots=[],
+                    html=b"",
+                    models=["m"],
+                    is_valid=lambda text: False,
+                    preflight=False,
+                    budget_seconds=200,
+                )
+            # ошибка в fallback stderr и в исключении — redacted
+            self.assertNotIn(SECRET, stderr.getvalue())
+            self.assertNotIn(SECRET, str(ctx.exception))
+            self.assertIn("unparseable verdict", str(ctx.exception))
+            self.assertIn("***", str(ctx.exception))
+
+    def test_unparseable_verdict_returned_errors_redacted(self) -> None:
+        content = "oops " + SECRET
+        with (
+            mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}),
+            mock.patch.object(
+                tu,
+                "nvidia_vision_call",
+                side_effect=[content, '{"verdict": "done", "tasks": []}'],
+            ),
+        ):
+            raw, used, errors = tu.review_with_fallback(
+                "key",
+                prompt="p",
+                issue_text="i",
+                screenshots=[],
+                html=b"",
+                models=["a", "b"],
+                is_valid=tu.verdict_is_parseable,
+                preflight=False,
+            )
+        self.assertEqual(used, "b")
+        self.assertTrue(any("unparseable verdict" in e for e in errors))
+        for e in errors:
+            self.assertNotIn(SECRET, e)
+            self.assertNotIn("ghp_", e)
+            self.assertIn("***", e)
+
+    def test_parse_verdict_error_redacted_before_slice(self) -> None:
+        # Секрет на границе [:200]: старый raw[:200] утёк бы префиксом.
+        raw = "z" * 195 + SECRET + "tail"
+        with mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}):
+            with self.assertRaises(ValueError) as ctx:
+                tu.parse_verdict(raw)
+        message = str(ctx.exception)
+        self.assertNotIn(SECRET, message)
+        self.assertNotIn("ghp_", message)
+        self.assertIn("***", message)
+        self.assertIn("verdict has no JSON object", message)
+
+    def test_parse_verdict_unknown_verdict_redacted(self) -> None:
+        with mock.patch.dict(os.environ, {"TEST_SECRET_TOKEN": SECRET}):
+            with self.assertRaises(ValueError) as ctx:
+                tu.parse_verdict(
+                    json.dumps({"verdict": SECRET, "tasks": []})
+                )
+        self.assertNotIn(SECRET, str(ctx.exception))
+        self.assertNotIn("ghp_", str(ctx.exception))
+        self.assertIn("***", str(ctx.exception))
+
+    def test_main_review_runtime_error_message_redacted(self) -> None:
+        gh = _FakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with self.assertRaises(RuntimeError) as ctx:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "GH_TOKEN": "ghp_dummy_token_0000",
+                        "NVIDIA_API_KEY": "nvapi-dummy-key-0000",
+                        "TEST_SECRET_TOKEN": SECRET,
+                    },
+                    clear=False,
+                ), mock.patch.object(tu, "GitHub", return_value=gh), \
+                        mock.patch.object(tu, "repo_exists", return_value=False), \
+                        mock.patch.object(
+                            tu, "fetch_url", return_value=(200, b"<html>ok</html>")
+                        ), \
+                        mock.patch.object(
+                            tu, "collect_screenshots", return_value=[]
+                        ), \
+                        mock.patch.object(
+                            tu,
+                            "review_with_fallback",
+                            side_effect=RuntimeError(f"chain failed {SECRET}"),
+                        ), \
+                        contextlib.redirect_stderr(stderr), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    tu.main([
+                        "--live-url", "https://x.test/",
+                        "--issue-repo", "o/core",
+                        "--issue", "13",
+                        "--out-dir", tmp,
+                        "--target-alias", "console",
+                    ])
+            self.assertNotIn(SECRET, str(ctx.exception))
+            self.assertNotIn(SECRET, stderr.getvalue())
+            self.assertIn("***", str(ctx.exception))
+            self.assertIn("***", stderr.getvalue())
+            findings_json = (Path(tmp) / "test-user-findings.json").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn(SECRET, findings_json)
+
+    def test_main_parse_verdict_failure_redacted_no_raise(self) -> None:
+        gh = _FakeGH()
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GH_TOKEN": "ghp_dummy_token_0000",
+                    "NVIDIA_API_KEY": "nvapi-dummy-key-0000",
+                    "TEST_SECRET_TOKEN": SECRET,
+                },
+                clear=False,
+            ), mock.patch.object(tu, "GitHub", return_value=gh), \
+                    mock.patch.object(tu, "repo_exists", return_value=False), \
+                    mock.patch.object(
+                        tu, "fetch_url", return_value=(200, b"<html>ok</html>")
+                    ), \
+                    mock.patch.object(tu, "collect_screenshots", return_value=[]), \
+                    mock.patch.object(
+                        tu,
+                        "review_with_fallback",
+                        return_value=("no json " + SECRET, "m", []),
+                    ), \
+                    contextlib.redirect_stderr(stderr), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = tu.main([
+                    "--live-url", "https://x.test/",
+                    "--issue-repo", "o/core",
+                    "--issue", "13",
+                    "--out-dir", tmp,
+                    "--target-alias", "console",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertNotIn(SECRET, stderr.getvalue())
+            self.assertIn("***", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
