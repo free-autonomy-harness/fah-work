@@ -797,6 +797,102 @@ def reset_workspace(base: Path, workspace: Path) -> None:
         raise ChainError(f"cannot reset workspace: {proc.stderr[-2000:]}")
 
 
+def _write_out_bytes(path: Path, data: bytes) -> None:
+    """Атомарно записать файл в каталог, доступный недоверенному контейнеру.
+
+    out_dir монтируется в контейнер как /out, поэтому контейнер может
+    оставить там симлинк (route-r.log -> файл хоста, meta.json -> ...) или
+    FIFO. Path.write_text/os.replace по пути следуют симлинку и перезаписали
+    бы цель ссылки на хосте (P1: route-m.log -> victim, ORIG -> err).
+
+    Здесь запись идёт через dir_fd открытого родителя (O_DIRECTORY|
+    O_NOFOLLOW) в уникальный tmp (O_CREAT|O_EXCL|O_NOFOLLOW) и атомарно
+    подменяется os.replace(src_dir_fd, dst_dir_fd): rename не разыменовывает
+    финальный компонент, поэтому даже гонка с подменой на симлинк заменяет
+    саму запись, а не пишет в её цель. Не-регулярная запись (симлинк/FIFO/
+    устройство) убирается через dir_fd до записи; каталог на месте файла —
+    отказ (EISDIR), fail-closed.
+    """
+    dir_fd = os.open(
+        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    try:
+        try:
+            st = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            if stat.S_ISDIR(st.st_mode):
+                raise OSError(
+                    errno.EISDIR, f"out_dir entry is a directory: {path.name}"
+                )
+            if not _unlink_at(dir_fd, path.name):
+                raise OSError(
+                    errno.EPERM,
+                    f"cannot remove non-regular out_dir entry: {path.name}",
+                )
+            log(f"out_dir: {path.name} is not a regular file; removed, not followed")
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(errno.EIO, "short write")
+                view = view[written:]
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+def _write_out_text(path: Path, text: str) -> None:
+    """Записать utf-8 текст безопасно для out_dir (см. _write_out_bytes)."""
+    _write_out_bytes(path, text.encode("utf-8"))
+
+
+def _read_out_bytes(source: Path) -> bytes:
+    """Прочитать регулярный файл через O_NOFOLLOW, не следуя симлинку.
+
+    Исходники копирования (usage-*.json, patch.diff) лежат в out_dir
+    недоверенного контейнера: симлинк на файл хоста иначе уехал бы в
+    артефакт.
+    """
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(
+                errno.EINVAL, f"source is not a regular file: {source.name}"
+            )
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _copy_out_file(source: Path, dest: Path) -> None:
+    """Скопировать файл в out_dir без разыменования симлинков с обеих сторон."""
+    _write_out_bytes(dest, _read_out_bytes(source))
+
+
 def make_patch(base: Path, workspace: Path, out_patch: Path) -> tuple[Path, list[str]]:
     tmp = Path(tempfile.mkdtemp(prefix="harness-patch-"))
     patchrepo = tmp / "patchrepo"
@@ -825,7 +921,7 @@ def make_patch(base: Path, workspace: Path, out_patch: Path) -> tuple[Path, list
         if not diff.stdout.strip():
             raise ChainError("empty patch")
         out_patch.parent.mkdir(parents=True, exist_ok=True)
-        out_patch.write_text(diff.stdout, encoding="utf-8")
+        _write_out_text(out_patch, diff.stdout)
         names = run_host(
             ["git", "-C", str(patchrepo), "diff", "--cached", "--name-only"],
             what="git diff --name-only",
@@ -969,10 +1065,10 @@ def transcript_supported(image: str, out_dir: Path) -> bool:
 def mark_transcript_unsupported(image: str, out_dir: Path, detail: str) -> None:
     path = transcript_marker(image, out_dir)
     try:
-        path.write_text(
+        _write_out_text(
+            path,
             json.dumps({"supported": False, "detail": detail[:500]}, ensure_ascii=False)
             + "\n",
-            encoding="utf-8",
         )
     except OSError:
         pass
@@ -1071,7 +1167,7 @@ def write_route_outputs(
         raw = redact(stdout, extra_secrets=secrets)
         if len(raw) > TRANSCRIPT_MAX_CHARS:
             raw = raw[:TRANSCRIPT_MAX_CHARS] + "\n… (транскрипт обрезан)\n"
-        jsonl_path.write_text(raw, encoding="utf-8")
+        _write_out_text(jsonl_path, raw)
     except OSError:
         pass
     answer = ""
@@ -1084,8 +1180,9 @@ def write_route_outputs(
         answer = stdout.strip()
     if answer:
         try:
-            (out_dir / f"route-{route_name}-answer.md").write_text(
-                redact(answer, extra_secrets=secrets), encoding="utf-8"
+            _write_out_text(
+                out_dir / f"route-{route_name}-answer.md",
+                redact(answer, extra_secrets=secrets),
             )
         except OSError:
             pass
@@ -1097,8 +1194,9 @@ def write_route_outputs(
     if not log_parts:
         log_parts.append("(no output)")
     try:
-        (out_dir / f"route-{route_name}.log").write_text(
-            "\n".join(log_parts), encoding="utf-8"
+        _write_out_text(
+            out_dir / f"route-{route_name}.log",
+            "\n".join(log_parts),
         )
     except OSError:
         pass
@@ -2115,9 +2213,9 @@ def run_route(
                 f"{redact(proc.stderr[-500:], extra_secrets=secrets)}"
             )
             try:
-                (out_dir / f"route-{route['name']}-transcript-failed.log").write_text(
+                _write_out_text(
+                    out_dir / f"route-{route['name']}-transcript-failed.log",
                     redact(proc.stdout + "\n" + proc.stderr, extra_secrets=secrets),
-                    encoding="utf-8",
                 )
             except OSError:
                 pass
@@ -2309,9 +2407,10 @@ def orchestrator_entries(out_dir: Path) -> list[dict[str, Any]]:
 def record_orchestrator(out_dir: Path, entry: dict[str, Any]) -> None:
     entries = orchestrator_entries(out_dir)
     entries.append(entry)
-    tmp = out_dir / "orchestrator.tmp"
-    tmp.write_text(json.dumps(entries, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, out_dir / "orchestrator.json")
+    _write_out_text(
+        out_dir / "orchestrator.json",
+        json.dumps(entries, indent=2, ensure_ascii=False) + "\n",
+    )
 
 
 def call_orchestrated_subagent(
@@ -2459,8 +2558,9 @@ def build_handoff(
         "transcript": transcript,
         "subagent_results": orchestrator_entries(out_dir),
     }
-    (out_dir / "handoff.json").write_text(
-        json.dumps(handoff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    _write_out_text(
+        out_dir / "handoff.json",
+        json.dumps(handoff, indent=2, ensure_ascii=False) + "\n",
     )
     return handoff
 
@@ -2874,7 +2974,7 @@ def harness2_plan(available_routes: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _harness2_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_out_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def run_harness2_candidate(
@@ -2942,7 +3042,7 @@ def run_harness2_candidate(
                 # harness-state.json исключены из RSYNC_EXCLUDES). Пишем
                 # пустой patch.diff, чтобы run-dir был валиден для harness2,
                 # и помечаем как no-op. verify на пустом diff не гоняем.
-                patch_path.write_bytes(b"")
+                _write_out_bytes(patch_path, b"")
                 patch = patch_path
                 files = []
                 attempt["no_op"] = True
@@ -3085,7 +3185,7 @@ def run_harness2_assembler(
             patch, files = make_patch(base, workspace, patch_path)
         except ChainError:
             patch_path.unlink(missing_ok=True)
-    (out_dir / "decision.md").write_text(decision_text, encoding="utf-8")
+    _write_out_text(out_dir / "decision.md", decision_text)
     attempt_error = attempt.get("error")
     meta = {
         "model": str(route["model"]),
@@ -3737,7 +3837,7 @@ def run_harness2(
         for entry in cost_entries:
             source = Path(entry["out_dir"]) / f"usage-{entry['route']}.json"
             if source.exists():
-                shutil.copyfile(source, out_dir / source.name)
+                _copy_out_file(source, out_dir / source.name)
         meta["harness2"]["cost"] = harness2_cost_metrics(cost_entries)
         validated = validate_harness2_run(run_dir)
         selection = select_harness2_final(validated["candidates"], assembler)
@@ -3792,7 +3892,7 @@ def run_harness2(
     patch_path = out_dir / "patch.diff"
     patch_path.unlink(missing_ok=True)
     if publishable and final_patch is not None and final_patch.is_file():
-        shutil.copyfile(final_patch, patch_path)
+        _copy_out_file(final_patch, patch_path)
         meta.update(
             {
                 "status": "success",
@@ -3884,7 +3984,7 @@ def run_harness2(
         if winner_entry is not None:
             source = Path(winner_entry["out_dir"]) / f"usage-{winner_entry['route']}.json"
             if source.exists():
-                shutil.copyfile(source, out_dir / "usage.json")
+                _copy_out_file(source, out_dir / "usage.json")
     _harness2_write_json(out_dir / "meta.json", meta)
     cost = meta["harness2"].get("cost") or {}
     totals = cost.get("totals") or {}
@@ -4380,7 +4480,7 @@ def _main(argv: list[str] | None = None) -> int:
 
         usage = out_dir / f"usage-{route['name']}.json"
         if usage.exists():
-            shutil.copyfile(usage, out_dir / "usage.json")
+            _copy_out_file(usage, out_dir / "usage.json")
         meta.update(
             {
                 "status": "success",
@@ -4393,7 +4493,7 @@ def _main(argv: list[str] | None = None) -> int:
             }
         )
         meta["subagents"] = load_subagent_stats(out_dir)
-        (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_out_text(out_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
         log(f"success via {route['name']}, files={len(files)}, subagents={meta['subagents']['calls']}")
         return 0
 
@@ -4429,8 +4529,9 @@ def _main(argv: list[str] | None = None) -> int:
     # только в артефакте (patch-partial-*.patch) для разбора.
     if gate_rejected:
         patch_path.unlink(missing_ok=True)
-        (out_dir / "meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        _write_out_text(
+            out_dir / "meta.json",
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
         )
         log("all routes failed and patch was rejected by gate — nothing to publish")
         return 1
@@ -4445,8 +4546,9 @@ def _main(argv: list[str] | None = None) -> int:
         if partial:
             meta["partial_patch"] = partial["path"]
             meta["partial_files"] = partial["files"]
-        (out_dir / "meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        _write_out_text(
+            out_dir / "meta.json",
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
         )
         log(
             f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s): aborting "
@@ -4457,7 +4559,7 @@ def _main(argv: list[str] | None = None) -> int:
     partial = save_partial_patch(base, workspace, out_dir, "final")
     if partial:
         try:
-            shutil.copyfile(out_dir / partial["path"], patch_path)
+            _copy_out_file(out_dir / partial["path"], patch_path)
         except OSError:
             partial = None
     if partial:
@@ -4471,8 +4573,9 @@ def _main(argv: list[str] | None = None) -> int:
             }
         )
         meta["subagents"] = load_subagent_stats(out_dir)
-        (out_dir / "meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        _write_out_text(
+            out_dir / "meta.json",
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
         )
         log(
             f"all routes failed, but partial work preserved "
@@ -4481,7 +4584,7 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     patch_path.unlink(missing_ok=True)
-    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_out_text(out_dir / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
     log("all routes failed")
     return 1
 
@@ -4527,8 +4630,9 @@ def main(argv: list[str] | None = None) -> int:
             "attempts": [],
             "subagents": load_subagent_stats(out_dir),
         }
-        (out_dir / "meta.json").write_text(
-            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        _write_out_text(
+            out_dir / "meta.json",
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
         )
         print(f"[agent] fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
