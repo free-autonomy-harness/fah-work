@@ -14,8 +14,13 @@ _SECRET_ENV_SUFFIXES = ("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY")
 # (e.g. _KEY_2, _TOKEN_2_4_8, _PRIVATE_KEY_1_2). Alternation is longest-first
 # so _PRIVATE_KEY wins over _KEY; digits are ASCII-only ([0-9], not \d) to
 # stay fail-closed on non-ASCII tails like API_KEY_².
+_SECRET_ENV_SUFFIX_ALTERNATION = "|".join(
+    re.escape(suffix)
+    for suffix in sorted(_SECRET_ENV_SUFFIXES, key=len, reverse=True)
+)
+
 _SECRET_ENV_TAIL_RE = re.compile(
-    r"(?:_PRIVATE_KEY|_TOKEN|_SECRET|_KEY)(?:_[0-9]+)+\Z"
+    rf"(?:{_SECRET_ENV_SUFFIX_ALTERNATION})(?:_[0-9]+)+\Z"
 )
 
 
