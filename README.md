@@ -51,16 +51,19 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   `SUBQ_API_KEY_2..16` живой в `task-runner.yml` и `review-fix.yml`
   (выбор имени — `scripts/key_slots.py select-queue --queue subq`), в
   `fah.config.yml` — `providers.subq` (`priority`: issue `[3]`,
-  service `[1,2]`). Пустая SubQ-очередь прогон не роняет: selector отдаёт
-  пустое имя, downstream получает пустой `SUBQ_API_KEY` (direct subq routes
-  disabled).
+  service `[1,2]`). Пустая SubQ-очередь прогон не роняет: строго
+  `select-queue --queue subq` при пустой очереди падает fail-closed (exit 1 /
+  QueueSelectionError), а обёртка-шаг в `task-runner.yml:299-303` ловит это
+  и пишет пустое `name=`; downstream получает пустой `SUBQ_API_KEY`
+  (direct subq routes disabled).
 - **`NVIDIA_API_KEY`** — ключ NVIDIA-маршрута цепочки
   (`nemotron-super-vl-nvidia`; org secret, visibility на `fah-work`).
   Опционально несколько ключей `NVIDIA_API_KEY_1..16`. Ёмкость харнеса —
   сумма лимитов живых ключей: `providers.<p>.limit` из `fah.config.yml`
   (override `HARNESS_KEY_LIMIT_<PROVIDER>`); переменная
   `HARNESS_KEY_SLOTS=N` — только fallback-коридор для CI, когда живых
-  ключей не обнаружено. Очереди: Q1 `issue` (base + нечётные ключи) и
+  ключей не обнаружено. Очереди: Q1 `issue` (нечётные ключи; одиночный base
+  `NVIDIA_API_KEY` — только fallback при их отсутствии, не в сумме) и
   Q2 `service` (чётные), без fallback между ними; выбирает ключ
   `python scripts/key_slots.py select-queue --queue <q> --discriminator
   <issue> --config fah.config.yml` (env-режим, из secrets allowlist'ом).
