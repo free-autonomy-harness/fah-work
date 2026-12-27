@@ -117,6 +117,50 @@ class RedactTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HOME": "/home/user"}, clear=True):
             self.assertEqual(redact("hello world"), "hello world")
 
+    def test_redacts_high_confidence_token_shapes(self) -> None:
+        tokens = {
+            "ghp": "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+            "gho": "gho_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+            "ghs": "ghs_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+            "ghu": "ghu_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+            "ghr": "ghr_" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+            "pat": "github_pat_" + "11ABCDEFG0123456789_abcdefghij",
+            "nvapi": "nvapi-" + "AbCdEf0123456789_-xyZ" + "0000",
+            "sk": "sk-" + "AbCdEf0123456789abcdefXY",
+            "xoxb": "xoxb-" + "1234567890-abcdef",
+            "akia": "AKIA" + "ABCDEFGHIJKLMNOP",
+            "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "pk": "-----BEGIN RSA PRIVATE KEY-----",
+        }
+        with mock.patch.dict(os.environ, {}, clear=True):
+            for label, token in tokens.items():
+                out = redact(f"before {label}={token} after")
+                self.assertNotIn(token, out, label)
+                self.assertIn("***", out, label)
+            joined = " ".join(tokens.values())
+            out = redact(joined)
+            for token in tokens.values():
+                self.assertNotIn(token, out)
+
+    def test_no_false_positives_on_ordinary_text_and_hashes(self) -> None:
+        payload = (
+            "long word: "
+            + "abcdefghijklmnopqrstuvwxyz0123456789" * 3
+            + " hyphens: task-management-configuration-file-name "
+            "disk-usage-report-for-the-quarter-2026 "
+            "ghp_short gho_123 github_pat_short nvapi-short sk-1 "
+            "xoxb-1 AKIA123 eyJshort.eyJshort.eyJshort "
+            "sha256: "
+            "a3f5c9d2e1b4a6978c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b"
+            " sha1: 0123456789abcdef0123456789abcdef01234567 "
+            "md5: 0123456789abcdef0123456789abcdef "
+            "url: https://example.com/a/b/c?x=1 "
+            "path: /home/runner/work/repo/file.py"
+        )
+        with mock.patch.dict(os.environ, {"HOME": "/home/user"}, clear=True):
+            self.assertEqual(redact(payload), payload)
+
     def test_redacts_multi_numeric_slot_suffixes(self) -> None:
         env = {
             "API_KEY_2_3": "multi-key-0001",
