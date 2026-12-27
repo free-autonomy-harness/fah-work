@@ -79,6 +79,10 @@ jobs:
       head_ref: ${{ steps.validate.outputs.head_ref }}
       base_sha: ${{ steps.pr.outputs.base_sha }}
       task_spec_json: ${{ steps.task-spec.outputs.json }}
+      # Слот ключа для agent-run (как plan в agent.yml): секрет выбирается
+      # выражением NVIDIA_API_KEY_<slot>; значения ключей не печатаются.
+      slot: ${{ steps.key-slot.outputs.slot }}
+      slots: ${{ steps.key-slot.outputs.slots }}
     env:
       SPEC_JSON: ${{ inputs.spec_json || github.event.client_payload.spec_json || '' }}
       # Весь client_payload: core шлёт {repo, pr, head_sha, head_ref, base_sha,
@@ -124,6 +128,27 @@ jobs:
           esac
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
           echo "mode: $mode (event $EVENT_NAME)"
+
+      # Слот ключа для делегирования в task-runner (как "Resolve key slot" в
+      # plan agent.yml). review-fix -- issue-less прогон по ветке PR:
+      # дискриминатора нет, слот фиксированный (1), ёмкость --
+      # vars.HARNESS_KEY_SLOTS с той же валидацией. Секрет выбирает
+      # выражение в job agent-run ниже (NVIDIA_API_KEY_<slot>); значения
+      # ключей нигде не печатаются.
+      - name: Resolve key slot
+        id: key-slot
+        env:
+          KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+        run: |
+          set -euo pipefail
+          SLOTS="${KEY_SLOTS:-1}"
+          if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
+          # Issue-less прогон: дискриминатора нет, слот задаёт вызывающий
+          # (compat-вход key_slot в plan agent.yml), иначе 1.
+          SLOT=1
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "slots=$SLOTS" >> "$GITHUB_OUTPUT"
+          echo "serialization slot $SLOT of $SLOTS for issue-less review-fix run"
 
       - name: Resolve spec source
         id: source
@@ -505,18 +530,12 @@ jobs:
     secrets:
       APP_ID: ${{ secrets.APP_ID }}
       APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
-      # A-37: явный allowlist секретов, дамп всех секретов не используется.
-      # Выбор ИМЕНИ делает task-runner через scripts/key_slots.py
-      # select-queue; в логи и outputs попадает только имя, никогда значение.
-      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-      NVIDIA_API_KEY_1: ${{ secrets.NVIDIA_API_KEY_1 }}
-      NVIDIA_API_KEY_3: ${{ secrets.NVIDIA_API_KEY_3 }}
-      NVIDIA_API_KEY_5: ${{ secrets.NVIDIA_API_KEY_5 }}
-      NVIDIA_API_KEY_7: ${{ secrets.NVIDIA_API_KEY_7 }}
-      NVIDIA_API_KEY_9: ${{ secrets.NVIDIA_API_KEY_9 }}
-      NVIDIA_API_KEY_11: ${{ secrets.NVIDIA_API_KEY_11 }}
-      NVIDIA_API_KEY_13: ${{ secrets.NVIDIA_API_KEY_13 }}
-      NVIDIA_API_KEY_15: ${{ secrets.NVIDIA_API_KEY_15 }}
+      # Тот же слот-схема, что в job task agent.yml: ключ своего слота
+      # (NVIDIA_API_KEY_<slot> из outputs job review-fix выше); allowlist
+      # нечётных NVIDIA_API_KEY_N больше не передаётся — выбор имени делает
+      # вызывающий (как в agent.yml, «ключ слота вызывающий резолвит сам»).
+      # Значения секретов не печатаются.
+      NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', needs['review-fix'].outputs.slot)] || (needs['review-fix'].outputs.slots == '1' && secrets.NVIDIA_API_KEY) || '' }}
       SUBQ_API_KEY: ${{ secrets.SUBQ_API_KEY }}
       SUBQ_API_KEY_2: ${{ secrets.SUBQ_API_KEY_2 }}
       SUBQ_API_KEY_3: ${{ secrets.SUBQ_API_KEY_3 }}

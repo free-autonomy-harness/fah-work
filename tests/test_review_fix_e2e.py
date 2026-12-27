@@ -680,7 +680,6 @@ class ReviewFixWiringTest(unittest.TestCase):
                 "APP_ID",
                 "APP_PRIVATE_KEY",
                 "NVIDIA_API_KEY",
-                *(f"NVIDIA_API_KEY_{i}" for i in range(1, 16, 2)),
                 "SUBQ_API_KEY",
                 *(f"SUBQ_API_KEY_{i}" for i in range(2, 17)),
             },
@@ -689,10 +688,17 @@ class ReviewFixWiringTest(unittest.TestCase):
             job["permissions"], {"contents": "read", "actions": "read"}
         )
 
-    def test_agent_run_passes_explicit_allowlist_without_secret_dump(self) -> None:
+    def test_agent_run_passes_slot_key_without_secret_dump(self) -> None:
+        """Ключ слота резолвит вызывающий (как в agent.yml task): выражение
+        приоритетно, legacy-одиночка только при одном слоте; значений нет."""
         secrets = self.doc["jobs"]["agent-run"]["secrets"]
+        self.assertEqual(
+            secrets["NVIDIA_API_KEY"],
+            "${{ secrets[format('NVIDIA_API_KEY_{0}', needs['review-fix'].outputs.slot)]"
+            " || (needs['review-fix'].outputs.slots == '1' && secrets.NVIDIA_API_KEY) || '' }}",
+        )
         for name, value in secrets.items():
-            if name.startswith(("NVIDIA_API_KEY", "SUBQ_API_KEY")):
+            if name.startswith("SUBQ_API_KEY"):
                 self.assertEqual(value, f"${{{{ secrets.{name} }}}}", name)
         for forbidden in ("toJSON(secrets)", "toJson(secrets)"):
             self.assertNotIn(forbidden, self.text)
@@ -727,6 +733,87 @@ class ReviewFixWiringTest(unittest.TestCase):
             outputs["task_spec_json"], "${{ steps.task-spec.outputs.json }}"
         )
         self.assertEqual(outputs["base_sha"], "${{ steps.pr.outputs.base_sha }}")
+        self.assertEqual(
+            outputs["slot"], "${{ steps.key-slot.outputs.slot }}"
+        )
+        self.assertEqual(
+            outputs["slots"], "${{ steps.key-slot.outputs.slots }}"
+        )
+
+    def test_agent_run_passes_slot_key_like_agent_task_mode(self) -> None:
+        """Run-режим берёт ключ своего слота, как job task в agent.yml.
+
+        Секрет NVIDIA_API_KEY в репо не заведён: ключи живут слотами
+        NVIDIA_API_KEY_<N>. Зеркало agent.yml (needs.plan.outputs.slot):
+        секрет слота из outputs job review-fix, legacy-одиночка допустима
+        только при одном слоте.
+        """
+        key = self.doc["jobs"]["agent-run"]["secrets"]["NVIDIA_API_KEY"]
+        slot = (
+            "secrets[format('NVIDIA_API_KEY_{0}', "
+            "needs['review-fix'].outputs.slot)]"
+        )
+        self.assertIn(slot, key)
+        # Legacy-одиночка допустима только при одном слоте -- как в agent.yml.
+        self.assertIn("needs['review-fix'].outputs.slots == '1'", key)
+        self.assertIn("secrets.NVIDIA_API_KEY", key)
+        self.assertLess(key.index(slot), key.index("secrets.NVIDIA_API_KEY"))
+
+    def test_review_fix_job_resolves_key_slot_like_agent_plan(self) -> None:
+        step = next(
+            s for s in self.doc["jobs"]["review-fix"]["steps"]
+            if s.get("name") == "Resolve key slot"
+        )
+        # Ёмкость -- vars.HARNESS_KEY_SLOTS (как в plan agent.yml), через env.
+        self.assertEqual(step["env"]["KEY_SLOTS"],
+                         "${{ vars.HARNESS_KEY_SLOTS || '1' }}")
+        self.assertEqual(step["id"], "key-slot")
+
+
+class ResolveKeySlotStepE2E(unittest.TestCase):
+    """Шаг "Resolve key slot" как есть: issue-less слот = 1, ёмкость из vars.
+
+    review-fix не имеет дискриминатора (issue нет), поэтому слот всегда 1;
+    валидация ёмкости -- то же правило, что в plan agent.yml. Значения
+    секретов шаг не получает вовсе и ничего, кроме slot/slots, не печатает.
+    """
+
+    def run_key_slot(
+        self, root: Path, key_slots: str | None
+    ) -> tuple[subprocess.CompletedProcess, str]:
+        output = root / "key-slot.out"
+        output.write_text("", encoding="utf-8")
+        env = {"GITHUB_OUTPUT": str(output), "KEY_SLOTS": key_slots or ""}
+        result = run_step("Resolve key slot", root, env)
+        return result, output.read_text(encoding="utf-8")
+
+    def test_issue_less_slot_is_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result, output = self.run_key_slot(Path(tmp), None)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("slot=1", output)
+            self.assertIn("slots=1", output)
+
+    def test_capacity_from_vars_garbage_normalized_to_one(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result, output = self.run_key_slot(root, "15")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("slot=1", output)
+            self.assertIn("slots=15", output)
+            result, output = self.run_key_slot(root, "not-a-number")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("slot=1", output)
+            self.assertIn("slots=1", output)
+
+    def test_step_prints_only_slot_counters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result, output = self.run_key_slot(Path(tmp), "3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for line in output.splitlines():
+                self.assertRegex(line, r"^(slot|slots)=\d+$")
+            # Значений ключей в шаге нет и в выводе быть не может.
+            self.assertNotIn("nvapi-", result.stdout + result.stderr + output)
 
 
 if __name__ == "__main__":
