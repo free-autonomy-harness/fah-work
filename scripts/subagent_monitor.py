@@ -297,7 +297,7 @@ class SubagentMonitor:
                 tmp.write_text(json.dumps(self.stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                 os.replace(tmp, self.stats_file)
             except OSError as exc:
-                print(f"[subagent-monitor] cannot write stats: {exc}", file=sys.stderr)
+                print(f"[subagent-monitor] cannot write stats: {redact(str(exc))}", file=sys.stderr)
 
     def _usage_slug(self, model: str) -> str:
         return "".join(ch if ch.isalnum() or ch in "-." else "-" for ch in model).strip("-") or "unknown"
@@ -336,7 +336,7 @@ class SubagentMonitor:
                     tmp.write_text(json.dumps(body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                     os.replace(tmp, path)
                 except OSError as exc:
-                    print(f"[subagent-monitor] cannot write usage: {exc}", file=sys.stderr)
+                    print(f"[subagent-monitor] cannot write usage: {redact(str(exc))}", file=sys.stderr)
 
     def _route_spec(self, model: str) -> dict[str, Any]:
         return self.route_specs.get(model, {})
@@ -528,7 +528,11 @@ class SubagentMonitor:
                         time.sleep(min(2 ** (attempt - 1), max(0.0, deadline - time.time())))
                         continue
                     break
-            print(f"[subagent-monitor] route failed, trying next: {errors[-1]}", file=sys.stderr)
+            print(
+                f"[subagent-monitor] route failed, trying next: "
+                f"{redact(errors[-1], extra_secrets=[self.api_key])}",
+                file=sys.stderr,
+            )
         self.last_model = ""
         return SubagentResponse(
             id=request.id, status="failed", route_id=request.route_id,
@@ -675,20 +679,23 @@ class SubagentMonitor:
                 # некому и нечем. Карантин вместо вечного повтора и падения.
                 quarantined = self._quarantine_request(workspace, request_id)
                 print(
-                    f"[subagent-monitor] Cannot reject invalid request {request_id!r}: {exc}"
-                    f" (quarantined: {quarantined})",
+                    f"[subagent-monitor] Cannot reject invalid request "
+                    f"{redact(repr(request_id))}: "
+                    f"{redact(str(exc))} (quarantined: {quarantined})",
                     file=sys.stderr,
                 )
                 continue
             except OSError as exc:
                 print(
-                    f"[subagent-monitor] Cannot write rejection for {request_id!r}: {exc}",
+                    f"[subagent-monitor] Cannot write rejection for "
+                    f"{redact(repr(request_id))}: {redact(str(exc))}",
                     file=sys.stderr,
                 )
                 continue
             clear_request(workspace, request_id)
             print(
-                f"[subagent-monitor] Rejected invalid request {request_id}: {error}",
+                f"[subagent-monitor] Rejected invalid request {request_id}: "
+                f"{redact(str(error))}",
                 file=sys.stderr,
             )
 
@@ -775,7 +782,7 @@ def main(argv: list[str] | None = None) -> int:
         # Harness² workspace'ы создаёт run_chain уже после старта монитора:
         # это не ошибка, poll-цикл подхватит их, когда они появятся.
         print(
-            f"[subagent-monitor] workspace not created yet: {workspace}",
+            f"[subagent-monitor] workspace not created yet: {redact(str(workspace))}",
             file=sys.stderr,
         )
     if len(missing) == len(workspaces):
@@ -787,14 +794,14 @@ def main(argv: list[str] | None = None) -> int:
         chain_routes = load_chain_routes(chain_path)
         chain_specs = load_chain_specs(chain_path)
     except _CHAIN_ERRORS as exc:
-        print(f"Error: cannot load subagent chain: {exc}", file=sys.stderr)
+        print(f"Error: cannot load subagent chain: {redact(str(exc))}", file=sys.stderr)
         return 1
     # Полная цепочка — allow-list для ролевых вызовов: сужение через --model
     # не должно ломать вызов по тегу роли.
     allowed_models = list(chain_models)
     if args.model:
         if args.model not in chain_models:
-            print(f"Error: --model is not in chain: {args.model}", file=sys.stderr)
+            print(f"Error: --model is not in chain: {redact(str(args.model))}", file=sys.stderr)
             return 1
         chain_models = [args.model]
     monitor = SubagentMonitor(
@@ -820,7 +827,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     except Exception as exc:  # noqa: BLE001
-        print(f"[subagent-monitor] Fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(
+            f"[subagent-monitor] Fatal: {type(exc).__name__}: {redact(str(exc))}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

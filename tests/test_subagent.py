@@ -398,6 +398,276 @@ class SubagentMonitorEndpointEnvTest(unittest.TestCase):
         self.assertEqual(cls.call_args.kwargs["base_url"], "http://127.0.0.1:4000/v1")
 
 
+class SubagentMonitorStderrRedactTest(unittest.TestCase):
+    """stderr монитора не печатает сырые секреты (env-ключи/тела ошибок)."""
+
+    SECRET = "topsecret-value-123"
+
+    def _run_with_stderr(self, fn):
+        import contextlib
+        import io
+
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False):
+            with contextlib.redirect_stderr(stderr):
+                value = fn()
+        return value, stderr.getvalue()
+
+    def test_route_failed_stderr_redacts_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            monitor = SubagentMonitor(
+                workspace=Path(tmp), api_key="nv-key-abcdef123456",
+                models=["m/one"], stats_file=None,
+            )
+            request = SubagentRequest.create(
+                "general", "Task", route_id="r1",
+                timeout_seconds=1, deadline_epoch=time.time() + 1,
+            )
+            with mock.patch.object(monitor, "_call_nvidia") as call, \
+                    mock.patch("subagent_monitor.time.sleep", return_value=None):
+                call.side_effect = RuntimeError(
+                    f"API 400 body: HARNESS_TEST_TOKEN={self.SECRET} boom"
+                )
+                response, err = self._run_with_stderr(
+                    lambda: monitor._execute_subagent(request)
+                )
+            self.assertEqual(response.status, "failed")
+            self.assertIn("route failed, trying next:", err)
+            self.assertIn("m/one attempt 1: RuntimeError:", err)
+            self.assertIn("boom", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_route_failed_stderr_redacts_api_key_not_in_env(self) -> None:
+        api_key = "nvapi-0123456789abcdef-not-in-env"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertNotIn(api_key, os.environ.values())
+            monitor = SubagentMonitor(
+                workspace=Path(tmp), api_key=api_key,
+                models=["m/one"], stats_file=None,
+            )
+            request = SubagentRequest.create(
+                "general", "Task", route_id="r1",
+                timeout_seconds=1, deadline_epoch=time.time() + 1,
+            )
+            with mock.patch.object(monitor, "_call_nvidia") as call, \
+                    mock.patch("scripts.subagent_monitor.time.sleep", return_value=None):
+                call.side_effect = RuntimeError(f"API 400 body: key={api_key} boom")
+                response, err = self._run_with_stderr(
+                    lambda: monitor._execute_subagent(request)
+                )
+            self.assertEqual(response.status, "failed")
+            self.assertIn("route failed, trying next:", err)
+            self.assertIn("m/one attempt 1: RuntimeError:", err)
+            self.assertIn("boom", err)
+            self.assertIn("***", err)
+            self.assertNotIn(api_key, err)
+
+    def test_cli_workspace_missing_stderr_redacts_secret(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / f"HARNESS_TEST_TOKEN={self.SECRET}" / "ws"
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False), \
+                    mock.patch("scripts.subagent_monitor.SubagentMonitor") as cls, \
+                    contextlib.redirect_stderr(stderr):
+                code = subagent_monitor.main([
+                    "--workspace", tmp, "--workspace", str(missing),
+                    "--api-key", "k",
+                    "--chain", str(SCRIPTS / "model_chain.json"),
+                ])
+            err = stderr.getvalue()
+            self.assertEqual(code, 0)
+            cls.return_value.run.assert_called_once()
+            self.assertIn("workspace not created yet:", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_cli_chain_load_error_stderr_redacts_secret(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_chain = Path(tmp) / f"HARNESS_TEST_TOKEN={self.SECRET}" / "chain.json"
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False), \
+                    mock.patch("scripts.subagent_monitor.SubagentMonitor") as cls, \
+                    contextlib.redirect_stderr(stderr):
+                code = subagent_monitor.main([
+                    "--workspace", tmp, "--api-key", "k",
+                    "--chain", str(bad_chain),
+                ])
+            err = stderr.getvalue()
+            self.assertEqual(code, 1)
+            cls.assert_not_called()
+            self.assertIn("Error: cannot load subagent chain:", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_cli_model_not_in_chain_stderr_redacts_secret(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False), \
+                    mock.patch("scripts.subagent_monitor.SubagentMonitor") as cls, \
+                    contextlib.redirect_stderr(stderr):
+                code = subagent_monitor.main([
+                    "--workspace", tmp, "--api-key", "k",
+                    "--chain", str(SCRIPTS / "model_chain.json"),
+                    "--model", f"HARNESS_TEST_TOKEN={self.SECRET}",
+                ])
+            err = stderr.getvalue()
+            self.assertEqual(code, 1)
+            cls.assert_not_called()
+            self.assertIn("Error: --model is not in chain:", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_fatal_stderr_redacts_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            import contextlib
+            import io
+
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False):
+                with mock.patch.object(
+                    SubagentMonitor, "run",
+                    side_effect=RuntimeError(
+                        f"API 400 body: HARNESS_TEST_TOKEN={self.SECRET} boom"
+                    ),
+                ):
+                    with contextlib.redirect_stderr(stderr):
+                        code = subagent_monitor.main([
+                            "--workspace", tmp, "--api-key", "k",
+                            "--chain", str(SCRIPTS / "model_chain.json"),
+                        ])
+            err = stderr.getvalue()
+            self.assertEqual(code, 1)
+            self.assertIn("[subagent-monitor] Fatal: RuntimeError:", err)
+            self.assertIn("boom", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_reject_invalid_stderr_redacts_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            root = workspace / ".harness-subagents" / "req-valid-1"
+            root.mkdir(parents=True)
+            (root / "request.json").write_text(
+                json.dumps({
+                    "id": "req-valid-1", "type": "general", "task": "t",
+                    "role": f"HARNESS_TEST_TOKEN={self.SECRET}",
+                }),
+                encoding="utf-8",
+            )
+            monitor = SubagentMonitor(
+                workspace=workspace, api_key="k" * 12, models=["m/one"],
+                stats_file=None,
+            )
+            err = ""
+            import contextlib
+            import io
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False):
+                with contextlib.redirect_stderr(stderr):
+                    monitor._reject_invalid(workspace)
+            err = stderr.getvalue()
+            self.assertIn("Rejected invalid request req-valid-1:", err)
+            self.assertIn("Unknown role tag", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_reject_invalid_oserror_stderr_redacts_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            bad_id = "req-valid-oserr-1"
+            root = workspace / ".harness-subagents" / bad_id
+            root.mkdir(parents=True)
+            (root / "request.json").write_text(
+                json.dumps({
+                    "id": bad_id, "type": "general", "task": "t",
+                    "role": "HARNESS_TEST_ROLE=unknown",
+                }),
+                encoding="utf-8",
+            )
+            monitor = SubagentMonitor(
+                workspace=workspace, api_key="k" * 12, models=["m/one"],
+                stats_file=None,
+            )
+            import contextlib
+            import io
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False), \
+                    mock.patch(
+                        "scripts.subagent_monitor.write_response",
+                        side_effect=OSError(
+                            f"disk full HARNESS_TEST_TOKEN={self.SECRET}"
+                        ),
+                    ), \
+                    contextlib.redirect_stderr(stderr):
+                monitor._reject_invalid(workspace)
+            err = stderr.getvalue()
+            self.assertIn("Cannot write rejection for", err)
+            self.assertIn("disk full", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_reject_invalid_quarantine_stderr_redacts_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            bad_id = f"req-HARNESS_TEST_TOKEN={self.SECRET}"
+            root = workspace / ".harness-subagents" / bad_id
+            root.mkdir(parents=True)
+            (root / "request.json").write_text(
+                json.dumps({"id": bad_id, "type": "general", "task": "t"}),
+                encoding="utf-8",
+            )
+            monitor = SubagentMonitor(
+                workspace=workspace, api_key="k" * 12, models=["m/one"],
+                stats_file=None,
+            )
+            import contextlib
+            import io
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False):
+                with contextlib.redirect_stderr(stderr):
+                    monitor._reject_invalid(workspace)
+            err = stderr.getvalue()
+            self.assertIn("Cannot reject invalid request", err)
+            self.assertIn("quarantined: True", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+    def test_write_stats_and_usage_oserror_redacts_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            import contextlib
+            import io
+
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False):
+                with mock.patch(
+                    "subagent_monitor.os.replace",
+                    side_effect=OSError(f"disk full HARNESS_TEST_TOKEN={self.SECRET}"),
+                ):
+                    with contextlib.redirect_stderr(stderr):
+                        monitor = SubagentMonitor(
+                            workspace=root, api_key="k" * 12, models=["m/one"],
+                            stats_file=root / "subs.json", usage_dir=root,
+                        )
+                        monitor._record_usage("m/one", None)
+            err = stderr.getvalue()
+            self.assertIn("cannot write stats:", err)
+            self.assertIn("cannot write usage:", err)
+            self.assertIn("disk full", err)
+            self.assertIn("***", err)
+            self.assertNotIn(self.SECRET, err)
+
+
 class RunAgentShTest(unittest.TestCase):
     """run_agent.sh: router-ветка монитора и fail-fast для относительного chain."""
 
