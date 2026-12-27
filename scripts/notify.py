@@ -68,7 +68,10 @@ def api(method: str, path: str, token: str, data: dict | None = None) -> dict | 
             return None
         # Тело ответа GitHub может отражать untrusted-данные (issue,
         # комментарии): печатаем только через redact, как detail.
-        err_body = redact(exc.read().decode("utf-8", "replace")[:500])
+        # redact ДО среза: иначе секрет на границе 500 остаётся частично.
+        err_body = redact(
+            exc.read().decode("utf-8", "replace"), extra_secrets=[token]
+        )[:500]
         print(f"[notify] api {method} {path} failed: {exc.code} {err_body}", file=sys.stderr)
         return None
     except Exception as exc:  # noqa: BLE001
@@ -547,7 +550,11 @@ def integrations_dispatch(repo: str, token: str, payload: dict[str, Any]) -> boo
             resp.read(1_000_000)
             return True
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")[:300]
+        # Тело ответа GitHub может отражать untrusted-данные и токен:
+        # redact до среза, чтобы секрет на границе не утёк префиксом.
+        body = redact(
+            exc.read().decode("utf-8", "replace"), extra_secrets=[token]
+        )[:300]
         print(
             f"[notify] integrations dispatch failed: {exc.code} {body} (не влияет на цикл)",
             file=sys.stderr,
