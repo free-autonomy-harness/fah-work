@@ -115,3 +115,26 @@ rationale/findings/demoted/ошибки), `out/test-user-browser-findings.json`
 (подтверждённые находки в форме Finding test-user). Начальное задание: CLI
 `--task-text`/`--task-file`, env `TEST_USER_TASK`, `out/task.txt` или
 `out/issue.json`; без задания схема падает fail-closed.
+
+## Проводка в workflow и вердикт (daily-ready)
+
+- Шаг `Browser scheme task (issue title+body)` (до browser-probe, при
+  `browser_steps == 'true'`) запускает `scripts/test_user_task.py`:
+  читает учредительное issue issue-токеном (`steps.issue-token`) и пишет
+  `out/task.txt` (`# title\n\nbody`, run-сводка вырезана) и
+  `out/issue.json` (`{title, body}`). Fail-soft: issue не прочитан/пуст →
+  файлов нет, задание пустое, шаг не падает (секреты в лог не попадают).
+- Browser-probe получает `TEST_USER_TASK_OPTIONAL=1`: при пустом задании
+  схема деградирует — кандидат A (explore) и ассемблер C (verify) идут без
+  цели, goal-кандидат B пропускается (`scheme-report.json:
+  skipped_candidates`). Без флага пустое задание остаётся fail-closed.
+- Шаг `Ingest confirmed browser findings` (после probe, read-only) вызывает
+  `python scripts/test_user.py ... --dry-run --ingest-browser-only`:
+  `confirmed` из `out/test-user-browser-findings.json` вливаются в
+  `out/test-user-findings.json` и `out/verdict.json` как находки
+  `kind: "browser"`, `status: "confirmed"` (считаются в `mismatches`);
+  `unconfirmed` игнорируются; битый/отсутствующий файл — прежний путь.
+  Основной запуск `test_user.py` также вливает confirmed-находки, если файл
+  уже есть в `out/`.
+- `browser_steps` остаётся `false` по умолчанию для ручных запусков;
+  daily-dispatch из core передаёт `browser_steps: "true"`.

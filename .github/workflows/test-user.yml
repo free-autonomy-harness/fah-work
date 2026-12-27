@@ -224,6 +224,23 @@ jobs:
           fi
           python scripts/test_user.py "${ARGS[@]}"
 
+      # Task для Harness² browser-схемы: пишет out/task.txt и out/issue.json
+      # из title+body учредительного issue, чтобы кандидат B (goal) и
+      # ассемблер C знали цель. Fail-soft: issue не прочитан → файлов нет,
+      # задание пустое, схема деградирует (TEST_USER_TASK_OPTIONAL=1:
+      # A explore + C verify без цели, goal-кандидат B пропускается).
+      - name: Browser scheme task (issue title+body)
+        if: github.event.inputs.browser_steps == 'true'
+        env:
+          GH_TOKEN: ${{ steps.issue-token.outputs.token }}
+          ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
+          ISSUE_NUMBER: ${{ github.event.inputs.issue }}
+        run: |
+          python scripts/test_user_task.py \
+            --repo "$ISSUE_REPO_IN" \
+            --issue "$ISSUE_NUMBER" \
+            --out-dir out
+
       # T39: browser-driven multi-step probe (click/scroll/back/stop) — только
       # по явному opt-in, read-only, без GitHub-мутаций. Fail-closed: ошибка
       # шага/модели/провайдера роняет job с машинным классом в артефактах,
@@ -235,13 +252,36 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           LIVE_URL: ${{ github.event.inputs.live_url }}
           # Harness² A/B/C (test_user.harness2 в fah.config.yml): пусто/0 —
-          # прежний одиночный сеанс; 1 — схема (задание в TEST_USER_TASK или
-          # out/task.txt/out/issue.json, иначе fail-closed).
+          # прежний одиночный сеанс; 1 — схема (задание из out/task.txt или
+          # out/issue.json шага выше). Пустое задание — fail-soft деградация
+          # (A explore + C verify без цели, B пропускается).
           TEST_USER_SCHEME: ${{ vars.TEST_USER_SCHEME }}
+          TEST_USER_TASK_OPTIONAL: "1"
         run: |
           python scripts/test_user_browser.py \
             --live-url "$LIVE_URL" \
             --out-dir out
+
+      # Потребление подтверждённых browser-findings в вердикт: тот же
+      # test_user.py (dry-run, read-only): merge confirmed в findings и
+      # перезапись out/test-user-findings.json + out/verdict.json с counts.
+      # Unconfirmed игнорируются; нет файла/битый JSON — прежний путь.
+      - name: Ingest confirmed browser findings
+        if: github.event.inputs.browser_steps == 'true'
+        env:
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          GH_TOKEN: ${{ steps.issue-token.outputs.token }}
+          LIVE_URL: ${{ github.event.inputs.live_url }}
+          ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
+          ISSUE_NUMBER: ${{ github.event.inputs.issue }}
+        run: |
+          python scripts/test_user.py \
+            --live-url "$LIVE_URL" \
+            --issue-repo "$ISSUE_REPO_IN" \
+            --issue "$ISSUE_NUMBER" \
+            --out-dir out \
+            --dry-run \
+            --ingest-browser-only
 
       - name: Upload review artifacts
         if: always()

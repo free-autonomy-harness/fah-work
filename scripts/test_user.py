@@ -653,7 +653,8 @@ def finding_counts(
         "mismatches": sum(
             1
             for item in items
-            if item.status == "confirmed" and item.kind in ("broken", "missing")
+            if item.status == "confirmed"
+            and item.kind in ("broken", "missing", "browser")
         ),
         "tasks_created": sum(1 for item in items if item.status == "created"),
         "would_create": sum(1 for item in items if item.status == "would_create"),
@@ -1717,7 +1718,8 @@ def render_comment(
         if good:
             lines += ["", "### Работает хорошо"] + [f"- {item}" for item in good]
         for kind, title in (("broken", "Сломано/раздражает"),
-                            ("missing", "Не хватает относительно ишью")):
+                            ("missing", "Не хватает относительно ишью"),
+                            ("browser", "Подтверждено браузером")):
             items = [item for item in findings_list if item.kind == kind]
             if items:
                 lines += ["", f"### {title}"]
@@ -3164,6 +3166,237 @@ def requirements_source(
     return spec, f"SPEC.md из {spec_repo}@{spec_ref} (founding issue closed)"
 
 
+BROWSER_FINDINGS_NAME = "test-user-browser-findings.json"
+
+
+def load_browser_findings(
+    out_dir: Path,
+) -> tuple[list[Finding], dict[str, Any]]:
+    """Подтверждённые browser-findings Harness² для вердикта (fail-closed).
+
+    Читает ``out/test-user-browser-findings.json`` (пишет ``test_user_scheme``):
+    принимаются ТОЛЬКО элементы ``confirmed`` (и/или ``findings`` со
+    ``status == "confirmed"``) — ``unconfirmed`` никогда не становится
+    confirmed. Файла нет → ``([], {})``: прежний путь байт-в-байт. Битая
+    форма/JSON/не-объекты → безопасный лог и пустой результат (review не
+    падает). Дубли по нормализованному тексту в пределах вызова и против
+    уже известных ``seen`` не добавляются.
+    """
+    path = Path(out_dir) / BROWSER_FINDINGS_NAME
+    if not path.is_file():
+        return [], {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(
+            redact(f"[test-user] browser findings ignored ({path.name}): {type(exc).__name__}"),
+            file=sys.stderr,
+        )
+        return [], {}
+    if not isinstance(raw, dict):
+        print(
+            redact(f"[test-user] browser findings ignored ({path.name}): not a JSON object"),
+            file=sys.stderr,
+        )
+        return [], {}
+    confirmed_raw = raw.get("confirmed")
+    findings_raw = raw.get("findings")
+    texts: list[str] = []
+    if isinstance(confirmed_raw, list):
+        for item in confirmed_raw:
+            if isinstance(item, str):
+                value = item.strip()
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                value = item["text"].strip()
+            else:
+                value = ""
+            if value:
+                texts.append(value)
+    if isinstance(findings_raw, list):
+        for item in findings_raw:
+            if (
+                isinstance(item, dict)
+                and str(item.get("status") or "") == "confirmed"
+                and isinstance(item.get("text"), str)
+                and item["text"].strip()
+            ):
+                texts.append(item["text"].strip())
+    unique: list[str] = []
+    seen_texts: set[str] = set()
+    for text in texts:
+        key = normalize_text(text)
+        if not key or key in seen_texts:
+            continue
+        seen_texts.add(key)
+        unique.append(text)
+    meta = {
+        "path": BROWSER_FINDINGS_NAME,
+        "confirmed": len(unique),
+        "unconfirmed": (
+            len(raw.get("unconfirmed") or [])
+            if isinstance(raw.get("unconfirmed"), list)
+            else 0
+        ),
+    }
+    return [coerce_browser_finding(text) for text in unique], meta
+
+
+def coerce_browser_finding(text: str) -> Finding:
+    """Подтверждённая browser-находка в форме Finding (kind=browser)."""
+    return Finding(
+        id="",
+        kind="browser",
+        text=text,
+        status="confirmed",
+        reason="browser_verified",
+        witness="",
+        badge=badge_for("confirmed", "browser_verified"),
+    )
+
+
+def merge_browser_findings(
+    findings: list[Finding],
+    browser: Iterable[Finding | Mapping[str, Any]],
+    *,
+    seen: Iterable[str] = (),
+) -> list[Finding]:
+    """Добавить browser-findings без дублей по нормализованному тексту.
+
+    Уже присутствующие в ``findings`` тексты (любой kind/status) и тексты из
+    ``seen`` не дублируются; новые получают стабильный id ``browser-N``.
+    """
+    known = {normalize_text(item.text) for item in findings}
+    known.update(text for text in seen if text)
+    merged = list(findings)
+    for item in browser:
+        finding = _coerce_finding(item)
+        key = normalize_text(finding.text)
+        if not key or key in known:
+            continue
+        known.add(key)
+        number = sum(1 for existing in merged if existing.kind == "browser") + 1
+        merged.append(
+            Finding(
+                id=f"browser-{number}",
+                kind="browser",
+                text=finding.text,
+                status="confirmed",
+                reason=finding.reason or "browser_verified",
+                witness="",
+                badge=badge_for("confirmed", finding.reason or "browser_verified"),
+            )
+        )
+    return merged
+
+
+def ingest_browser_findings(
+    out_dir: Path, findings: list[Finding]
+) -> tuple[list[Finding], dict[str, Any]]:
+    """Merge подтверждённых browser-findings в существующий список находок."""
+    browser, meta = load_browser_findings(out_dir)
+    if not browser:
+        return findings, meta
+    merged = merge_browser_findings(findings, browser)
+    meta = {**meta, "ingested": sum(1 for item in merged if item.kind == "browser")}
+    return merged, meta
+
+
+def ingest_browser_only(args: argparse.Namespace) -> int:
+    """Read-only ingest (шаг workflow после browser probe): тот же test_user.py.
+
+    Читает out/verdict.json, out/test-user-findings.json (если есть) и
+    out/test-user-browser-findings.json; confirmed-browser находки
+    добавляются в findings, счётчики пересчитываются из статусов, оба
+    артефакта перезаписываются идемпотентно. В GitHub ничего не пишется.
+    """
+    out_dir = Path(args.out_dir)
+    verdict: dict[str, Any] = {"verdict": "", "aligned_with_issue": None}
+    verdict_path = out_dir / "verdict.json"
+    if verdict_path.is_file():
+        try:
+            loaded = json.loads(verdict_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                verdict = loaded
+        except (OSError, ValueError) as exc:
+            print(
+                redact(f"[test-user] verdict.json unreadable: {type(exc).__name__}: {exc}"),
+                file=sys.stderr,
+            )
+    findings: list[Finding] = []
+    seen: list[str] = []
+    existing_path = out_dir / "test-user-findings.json"
+    if existing_path.is_file():
+        try:
+            existing = json.loads(existing_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict) and isinstance(existing.get("findings"), list):
+                for item in existing["findings"]:
+                    if isinstance(item, dict):
+                        finding = _coerce_finding(item)
+                        findings.append(finding)
+                seen = [
+                    normalize_text(item.text)
+                    for item in findings
+                    if item.kind == "browser"
+                ]
+        except (OSError, ValueError) as exc:
+            print(
+                redact(
+                    f"[test-user] existing findings unreadable: {type(exc).__name__}: {exc}"
+                ),
+                file=sys.stderr,
+            )
+    browser, meta = load_browser_findings(out_dir)
+    merged = merge_browser_findings(findings, browser, seen=seen)
+    if browser:
+        meta = {**meta, "ingested": sum(1 for item in merged if item.kind == "browser")}
+    counts = finding_counts(merged)
+    verdict["findings"] = [item.as_dict() for item in merged]
+    verdict["counts"] = counts
+    if meta:
+        verdict["browser_findings"] = meta
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if verdict_path.is_file() or not Path(args.out_dir).exists():
+            verdict_path.write_text(
+                json.dumps(verdict, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        findings_path = out_dir / "test-user-findings.json"
+        payload = {
+            "version": 1,
+            "repo": args.issue_repo,
+            "dry_run": True,
+            "reconciled": False,
+            "error": "",
+            "findings": [item.as_dict() for item in merged],
+            "counts": counts,
+        }
+        if meta:
+            payload["browser_findings"] = meta
+        findings_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        print(
+            redact(f"[test-user] browser ingest artifact write failed: {exc}"),
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        json.dumps(
+            {
+                "browser_findings": meta,
+                "counts": counts,
+                "findings": [item.as_dict() for item in merged],
+                "ingested": meta.get("ingested", 0),
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def _write_run_artifacts(
     out_dir: Path,
     *,
@@ -3256,6 +3489,9 @@ def _write_run_artifacts(
                 else finding_counts(findings_list)
             ),
         }
+        browser = [item.text for item in findings_list if item.kind == "browser"]
+        if browser:
+            payload["browser_findings"] = {"confirmed": len(browser)}
         findings_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = findings_path.with_suffix(findings_path.suffix + ".tmp")
         temporary.write_text(
@@ -3297,7 +3533,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="репо-дневник (по умолчанию --issue-repo)")
     parser.add_argument("--diary-issue", type=int, default=0,
                         help="issue-дневник: туда пишем сводку вердикта (A3)")
+    parser.add_argument("--ingest-browser-only", action="store_true",
+                        help="read-only шаг workflow: влить confirmed browser-findings "
+                             "из out/test-user-browser-findings.json в артефакты, "
+                             "без LLM и GitHub-записей")
     args = parser.parse_args(argv)
+    if args.ingest_browser_only:
+        return ingest_browser_only(args)
     # parent_repo нужен reconcile-блоку и записи артефактов (§2.7): объявляем
     # сразу после парсинга, а не после LLM-вызова.
     parent_repo = args.issue_repo
@@ -3569,6 +3811,9 @@ def main(argv: list[str] | None = None) -> int:
         memory_mode=memory_mode,
         repo_related=repo_related_indexes,
     )
+    # Harness² browser-схема (шаг Browser-driven multi-step probe в workflow):
+    # только confirmed-находки; файла нет/битый — пусто, прежний путь.
+    findings, browser_meta = ingest_browser_findings(args.out_dir, findings)
     counts = finding_counts(findings)
     # Подавления кандидатов — в raw-порядке задач, поверх open-duplicate
     # результатов reconcile; тот же источник решений, что и статусы.
@@ -3923,6 +4168,9 @@ def main(argv: list[str] | None = None) -> int:
         ],
     )
 
+    browser_summary = (
+        {"browser_findings": browser_meta} if browser_meta else {}
+    )
     print(json.dumps(
         {"verdict": verdict["verdict"], "queued": queued, "spec": spec_result,
          "facts": final_facts,
@@ -3931,6 +4179,7 @@ def main(argv: list[str] | None = None) -> int:
          "finding_dispositions": dispositions,
          "counts": counts,
          "findings": [item.as_dict() for item in findings],
+         **browser_summary,
          "comment_chars": len(comment), "screenshots": len(shots),
          "ledger": {
              "path": str(ledger_path),
