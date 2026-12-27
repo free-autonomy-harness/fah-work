@@ -66,11 +66,13 @@ def api(method: str, path: str, token: str, data: dict | None = None) -> dict | 
         # so notify never crashes the failure path.
         if exc.code == 404 and method == "DELETE":
             return None
-        err_body = exc.read().decode("utf-8", "replace")[:500]
+        # Тело ответа GitHub может отражать untrusted-данные (issue,
+        # комментарии): печатаем только через redact, как detail.
+        err_body = redact(exc.read().decode("utf-8", "replace")[:500])
         print(f"[notify] api {method} {path} failed: {exc.code} {err_body}", file=sys.stderr)
         return None
     except Exception as exc:  # noqa: BLE001
-        print(f"[notify] api {method} {path} error: {exc}", file=sys.stderr)
+        print(f"[notify] api {method} {path} error: {redact(str(exc))}", file=sys.stderr)
         return None
 
 
@@ -552,7 +554,7 @@ def integrations_dispatch(repo: str, token: str, payload: dict[str, Any]) -> boo
         )
         return False
     except Exception as exc:  # noqa: BLE001
-        print(f"[notify] integrations dispatch error: {exc} (не влияет на цикл)", file=sys.stderr)
+        print(f"[notify] integrations dispatch error: {redact(str(exc))} (не влияет на цикл)", file=sys.stderr)
         return False
 
 
@@ -587,7 +589,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         # Never crash notify: update progress to failed and return 0 so
         # the workflow shows green and core/publish can still be triggered manually.
-        print(f"[notify] fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[notify] fatal: {type(exc).__name__}: {redact(str(exc))}", file=sys.stderr)
         # Best effort to mark agent as failed in issue.
         try:
             event_path = os.environ.get("GITHUB_EVENT_PATH")
