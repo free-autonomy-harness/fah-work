@@ -669,11 +669,36 @@ def finding_counts(
     }
 
 
+def _is_http_url(url: str) -> bool:
+    """Только http(s) с хостом: file://, ftp://, data: и т.п. отвергаются."""
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
+
+
 def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
     """Живая страница; сетевой сбой не роняет прогон: (0, b"") + лог."""
+    if not _is_http_url(url):
+        print(
+            redact(f"[test-user] live URL rejected (http/https only): {url}"),
+            file=sys.stderr,
+        )
+        return 0, b""
     req = urllib.request.Request(url, headers={"User-Agent": "harness-test-user/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl() if hasattr(resp, "geturl") else url
+            if not _is_http_url(final_url):
+                print(
+                    redact(
+                        "[test-user] live URL rejected after redirect "
+                        f"(http/https only): {final_url}"
+                    ),
+                    file=sys.stderr,
+                )
+                return 0, b""
             return resp.status, resp.read(MAX_PAGE_BYTES)
     except urllib.error.HTTPError as exc:  # подкласс URLError — первым
         return exc.code, exc.read(MAX_PAGE_BYTES)
@@ -689,6 +714,14 @@ def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
 
 def collect_screenshots(out_dir: Path, live_url: str) -> list[Path]:
     """Скриншоты живых страниц: desktop + mobile (Playwright, если доступен)."""
+    if not _is_http_url(live_url):
+        print(
+            redact(
+                f"[test-user] screenshots skipped (http/https only): {live_url}"
+            ),
+            file=sys.stderr,
+        )
+        return []
     script = out_dir / "_shoot.py"
     script.write_text(
         f"""
@@ -1457,7 +1490,9 @@ def review_with_fallback(
                 breaker_failures.pop(model, None)
                 break
             if is_valid is not None and not is_valid(content):
-                notes.append(f"unparseable verdict: {content[:150]!r}")
+                notes.append(
+                    f"unparseable verdict: {redact(content)[:150]!r}"
+                )
                 breaker_streak[model] = 0
                 breaker_failures.pop(model, None)
                 break
@@ -1465,7 +1500,7 @@ def review_with_fallback(
         if opened:
             continue
         errors.append(f"{model}: {_summarize_attempts(notes) or 'failed'}")
-        print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+        print(redact(f"[test-user] fallback: {errors[-1]}"), file=sys.stderr)
     # Half-open включается ТОЛЬКО когда все доступные модели реально
     # исчерпаны: каждая retired, открыта breaker'ом или уже пробована.
     # Открытие одной модели при непробованных соседях half-open не запускает.
@@ -1600,13 +1635,19 @@ def parse_verdict(raw: str) -> dict[str, Any]:
                 break
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
-        raise ValueError(f"verdict has no JSON object: {raw[:200]}")
-    data = json.loads(text[start : end + 1])
+        # redact ДО среза: секрет на границе 200 не должен утечь половиной.
+        raise ValueError(
+            f"verdict has no JSON object: {redact(str(raw or ''))[:200]}"
+        )
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"verdict JSON invalid: {redact(str(exc))}") from None
     if not isinstance(data, dict):
         raise ValueError("verdict must be an object")
     verdict = str(data.get("verdict") or "").strip().lower()
     if verdict not in VERDICTS:
-        raise ValueError(f"unknown verdict: {verdict!r}")
+        raise ValueError(f"unknown verdict: {redact(repr(verdict))}")
     data["verdict"] = verdict
     data["tasks"] = [t for t in (data.get("tasks") or []) if isinstance(t, dict) and str(t.get("title") or "").strip()]
     for key in ("good", "broken", "missing"):
@@ -3403,10 +3444,14 @@ def main(argv: list[str] | None = None) -> int:
             preflight=PREFLIGHT_ENABLED,
         )
     except RuntimeError as exc:
+        message = redact(str(exc))
         (args.out_dir / "review-errors.txt").write_text(
-            redact("\n".join(attempt_errors) or str(exc)), encoding="utf-8"
+            redact("\n".join(attempt_errors) or message), encoding="utf-8"
         )
-        raise
+        # Сырой traceback исключения мог бы напечатать секрет из ответа
+        # модели/провайдера: печатаем и пробрасываем только redacted-текст.
+        print(redact(f"[test-user] review failed: {message}"), file=sys.stderr)
+        raise RuntimeError(message) from None
     finally:
         # Артефакты пишутся всегда (даже при исключении LLM): reconcile
         # уже прошёл выше, в finally — предварительная запись, штатная
@@ -3429,7 +3474,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     print(f"[test-user] review model used: {model_used}", file=sys.stderr)
     (args.out_dir / "verdict-raw.txt").write_text(raw, encoding="utf-8")
-    verdict = parse_verdict(raw)
+    try:
+        verdict = parse_verdict(raw)
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(redact(f"[test-user] verdict parse failed: {exc}"), file=sys.stderr)
+        return 1
     (args.out_dir / "verdict.json").write_text(
         json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -3927,4 +3976,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 — CLI: redacted fatal без traceback
+        print(
+            redact(f"[test-user] fatal: {type(exc).__name__}: {exc}"),
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
