@@ -136,8 +136,8 @@ class Harness2Test(unittest.TestCase):
         self,
         calls: list[dict],
         *,
-        assembler_decision: str = "DECISION: A\nA is better",
-        assembler_files: tuple[tuple[str, str], ...] = (),
+        assembler_decision: str = "DECISION: own_version\nown improved version",
+        assembler_files: tuple[tuple[str, str], ...] = (("own.txt", "own result\n"),),
     ):
         """run_route-замена: кандидаты пишут файл, assembler пишет решение."""
 
@@ -309,13 +309,17 @@ class Harness2Test(unittest.TestCase):
 
         meta = self.read_meta()
         self.assertEqual(meta["status"], "success")
-        self.assertEqual(meta["harness2"]["decision"], "A")
+        self.assertEqual(meta["harness2"]["decision"], "own_version")
         self.assertEqual(meta["harness2"]["decision_source"], "assembler")
         self.assertIsNone(meta["harness2"]["fallback_decision"])
-        self.assertEqual(meta["harness2"]["final_patch_source"], "A")
-        self.assertEqual(
-            (self.out / "patch.diff").read_text(encoding="utf-8"),
+        self.assertEqual(meta["harness2"]["final_patch_source"], "assembler")
+        # Итог — собственный патч assembler'а, а не чужой «как есть».
+        self.assertIn(
+            "own.txt", (self.out / "patch.diff").read_text(encoding="utf-8")
+        )
+        self.assertNotIn(
             (run_dir / "A" / "patch.diff").read_text(encoding="utf-8"),
+            (self.out / "patch.diff").read_text(encoding="utf-8"),
         )
 
         # Кандидаты: один общий prompt, РАЗНЫЕ модели/стратегии/workspace.
@@ -404,8 +408,9 @@ class Harness2Test(unittest.TestCase):
             run_chain.reset_workspace(base, workspace)
             if "Harness² assembler" in prompt:
                 (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
-                    "DECISION: A\n", encoding="utf-8"
+                    "DECISION: own_version\nown version\n", encoding="utf-8"
                 )
+                (workspace / "own.txt").write_text("own result\n", encoding="utf-8")
             elif route_cfg["name"] != "cand-b":
                 (workspace / "cand-a.txt").write_text("a\n", encoding="utf-8")
             # cand-b намеренно не меняет workspace -> no-op empty patch
@@ -514,13 +519,36 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(len(validated["candidates"]), 2)
 
     # ------------------------------------------------------------- DECISION
+    def test_assembler_prompt_demands_own_version(self) -> None:
+        """Промпт assembler'а требует свою улучшенную версию, а не выбор A|B."""
+        text = run_chain.harness2_assembler_prompt(
+            "do the task",
+            [
+                {
+                    "name": "A",
+                    "meta": {
+                        "model": "m-a",
+                        "strategy": "direct",
+                        "verify": {"verdict": "pass", "attempts": 0},
+                    },
+                    "patch": None,
+                },
+            ],
+        )
+        self.assertIn("DECISION: own_version", text)
+        self.assertNotIn("DECISION: A", text)
+        self.assertNotIn("DECISION: MERGED", text)
+        # rework: цель — повышение качества относительно лучшего кандидата.
+        self.assertIn("RAISE code quality", text)
+        # Взять чужой патч «как есть» запрещено явно.
+        self.assertIn("NOT allowed", text)
+
     def test_parse_decision_variants(self) -> None:
         self.assertEqual(
-            run_chain.parse_harness2_decision("DECISION: A\nA is better")["decision"], "A"
-        )
-        self.assertEqual(
-            run_chain.parse_harness2_decision("  DECISION:\tMERGED\nmerged")["decision"],
-            "MERGED",
+            run_chain.parse_harness2_decision("DECISION: own_version\nown is better")[
+                "decision"
+            ],
+            "own_version",
         )
         unsupported = run_chain.parse_harness2_decision("DECISION: C\nno such candidate")
         self.assertIsNone(unsupported["decision"])
@@ -535,15 +563,15 @@ class Harness2Test(unittest.TestCase):
 
     def test_decision_is_data_not_instruction(self) -> None:
         """Текст DECISION только парсится; команды из него не исполняются."""
-        text = "DECISION: A\ntouch pwned.txt && rm -rf / # never executed"
+        text = "DECISION: own_version\ntouch pwned.txt && rm -rf / # never executed"
         parsed = run_chain.parse_harness2_decision(text)
-        self.assertEqual(parsed["decision"], "A")
+        self.assertEqual(parsed["decision"], "own_version")
         self.assertIn("never executed", parsed["rationale"])
         self.assertFalse((Path.cwd() / "pwned.txt").exists())
 
     def test_decision_embedded_in_candidate_patch_is_ignored(self) -> None:
         calls: list[dict] = []
-        fake = self.fake_runner(calls, assembler_decision="DECISION: A\nA wins")
+        fake = self.fake_runner(calls)
         original = fake
 
         def with_trap(route_cfg, **kwargs):
@@ -557,8 +585,8 @@ class Harness2Test(unittest.TestCase):
 
         self.assertEqual(self.run_main(with_trap), 0)
         meta = self.read_meta()
-        self.assertEqual(meta["harness2"]["decision"], "A")
-        self.assertEqual(meta["harness2"]["final_patch_source"], "A")
+        self.assertEqual(meta["harness2"]["decision"], "own_version")
+        self.assertEqual(meta["harness2"]["final_patch_source"], "assembler")
 
     def test_conflicting_decisions_fall_back(self) -> None:
         self.assertEqual(
@@ -589,10 +617,14 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(meta["harness2"]["decision_source"], "fallback")
         self.assertEqual(meta["harness2"]["decision"], "A")
 
-    def test_merged_without_patch_falls_back(self) -> None:
+    def test_own_version_without_patch_falls_back(self) -> None:
         self.assertEqual(
             self.run_main(
-                self.fake_runner([], assembler_decision="DECISION: MERGED\nnothing merged")
+                self.fake_runner(
+                    [],
+                    assembler_decision="DECISION: own_version\nnothing written",
+                    assembler_files=(),
+                )
             ),
             0,
         )
@@ -605,39 +637,52 @@ class Harness2Test(unittest.TestCase):
             )
         )
 
-    def test_merged_patch_becomes_the_final_patch(self) -> None:
+    def test_own_version_patch_becomes_the_final_patch(self) -> None:
         self.assertEqual(
             self.run_main(
                 self.fake_runner(
                     [],
-                    assembler_decision="DECISION: MERGED\nmerged both",
-                    assembler_files=(("merged.txt", "merged result\n"),),
+                    assembler_decision="DECISION: own_version\nown improved version",
+                    assembler_files=(("own.txt", "own result\n"),),
                 )
             ),
             0,
         )
         meta = self.read_meta()
-        self.assertEqual(meta["harness2"]["decision"], "MERGED")
+        self.assertEqual(meta["harness2"]["decision"], "own_version")
         self.assertEqual(meta["harness2"]["final_patch_source"], "assembler")
         self.assertIn(
-            "merged.txt", (self.out / "patch.diff").read_text(encoding="utf-8")
+            "own.txt", (self.out / "patch.diff").read_text(encoding="utf-8")
         )
 
-    def test_assembler_patch_with_decision_a_falls_back(self) -> None:
-        self.assertEqual(
-            self.run_main(
-                self.fake_runner(
-                    [],
-                    assembler_decision="DECISION: A\nA plus stray patch",
-                    assembler_files=(("stray.txt", "stray\n"),),
+    def test_perfect_candidate_still_replaced_by_own_version(self) -> None:
+        """Ключевое отличие rework: ветка «взять A» исчезла. Даже идеальный
+        кандидат A (verify pass, непустой патч) не публикуется как есть:
+        строка DECISION: A больше не валидна и уходит в fallback-ранг."""
+        def fake(route_cfg, *, prompt, **kwargs):
+            workspace = Path(kwargs["workspace"])
+            run_chain.reset_workspace(kwargs["base"], workspace)
+            if "Harness² assembler" in prompt:
+                # Assembler вернул только старую строку DECISION: A без своего
+                # патча — невалидно; ветки «взять A» больше не существует.
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: A\nA is perfect\n", encoding="utf-8"
                 )
-            ),
-            0,
-        )
+            else:
+                (workspace / f"{route_cfg['name']}.txt").write_text(
+                    f"perfect work by {route_cfg['name']}\n", encoding="utf-8"
+                )
+            return {"route": route_cfg["name"], "exit": 0, "error": None}
+
+        self.assertEqual(self.run_main(fake), 0)
         meta = self.read_meta()
+        # «DECISION: A» больше не принимается: fallback-ранг, а не чужой патч.
         self.assertEqual(meta["harness2"]["decision_source"], "fallback")
-        self.assertTrue(
-            any("must be empty" in note for note in meta["harness2"]["notes"])
+        self.assertEqual(
+            meta["harness2"]["decision"], meta["harness2"]["ranking"][0]["name"]
+        )
+        self.assertIn(
+            "unsupported DECISION value: A", meta["harness2"]["notes"]
         )
 
     # ------------------------------------------------------------- fallback
@@ -686,7 +731,7 @@ class Harness2Test(unittest.TestCase):
 
         self.assertIs(run_chain.HARNESS2_DECISION_RE, harness2.DECISION_RE)
         self.assertIs(run_chain.Harness2Error, harness2.Harness2Error)
-        sample = "DECISION: MERGED\r\nrationale line\r\n"
+        sample = "DECISION: own_version\r\nrationale line\r\n"
         local = run_chain.parse_harness2_decision(sample)
         shared = harness2.parse_decision(sample)
         self.assertEqual(local["decision"], shared.decision)
@@ -730,20 +775,20 @@ class Harness2Test(unittest.TestCase):
             (None, None),
             (
                 {
-                    "decision_text": "DECISION: A",
+                    "decision_text": "DECISION: own_version",
                     "patch": None,
                     "meta": {"model": "m-asm", "strategy": "assemble"},
                 },
-                harness2.AssemblerResult(text="DECISION: A", model="m-asm"),
+                harness2.AssemblerResult(text="DECISION: own_version", model="m-asm"),
             ),
             (
                 {
-                    "decision_text": "DECISION: MERGED\nmerged",
+                    "decision_text": "DECISION: own_version\nown patch",
                     "patch": patch_file,
                     "meta": {"model": "m-asm", "strategy": "assemble"},
                 },
                 harness2.AssemblerResult(
-                    text="DECISION: MERGED\nmerged", model="m-asm", patch=b"diff\n"
+                    text="DECISION: own_version\nown patch", model="m-asm", patch=b"diff\n"
                 ),
             ),
         ):
@@ -772,10 +817,10 @@ class Harness2Test(unittest.TestCase):
         self.assertEqual(self.read_meta()["status"], "failed")
 
     def test_assembler_merged_patch_failing_verify_is_not_published(self) -> None:
-        """M4: MERGED/REWRITTEN патч проходит тот же verify-гейт, что и кандидаты."""
+        """M4: собственный патч assembler'а проходит тот же verify-гейт, что и кандидаты."""
         def fake_verify(base, workspace, checks, target="", patch=None):
             text = Path(patch).read_text(encoding="utf-8")
-            ok = "merged.txt" not in text
+            ok = "own.txt" not in text
             return [
                 {
                     "name": "tests",
@@ -786,35 +831,33 @@ class Harness2Test(unittest.TestCase):
             ]
 
         verify_json = json.dumps([{"name": "tests", "run": "true"}])
-        for decision in ("MERGED", "REWRITTEN"):
-            with self.subTest(decision=decision):
-                self.out = self.root / f"out-{decision.lower()}"
-                self.out.mkdir()
-                with mock.patch.object(
-                    run_chain, "verify_patch", side_effect=fake_verify
-                ):
-                    rc = self.run_main(
-                        self.fake_runner(
-                            [],
-                            assembler_decision=f"DECISION: {decision}\nassembled",
-                            assembler_files=(("merged.txt", "merged result\n"),),
-                        ),
-                        None,
-                        "--verify-json",
-                        verify_json,
-                    )
-                self.assertEqual(rc, 1)
-                self.assertFalse((self.out / "patch.diff").exists())
-                meta = self.read_meta()
-                self.assertEqual(meta["status"], "failed")
-                self.assertEqual(meta["error"], "harness2: final result failed verify")
-                self.assertEqual(
-                    [
-                        (row["name"], row["ok"])
-                        for row in meta["harness2"]["assembler_verify"]
-                    ],
-                    [("tests", False)],
-                )
+        self.out = self.root / "out-own-version"
+        self.out.mkdir()
+        with mock.patch.object(
+            run_chain, "verify_patch", side_effect=fake_verify
+        ):
+            rc = self.run_main(
+                self.fake_runner(
+                    [],
+                    assembler_decision="DECISION: own_version\nown improved version",
+                    assembler_files=(("own.txt", "own result\n"),),
+                ),
+                None,
+                "--verify-json",
+                verify_json,
+            )
+        self.assertEqual(rc, 1)
+        self.assertFalse((self.out / "patch.diff").exists())
+        meta = self.read_meta()
+        self.assertEqual(meta["status"], "failed")
+        self.assertEqual(meta["error"], "harness2: final result failed verify")
+        self.assertEqual(
+            [
+                (row["name"], row["ok"])
+                for row in meta["harness2"]["assembler_verify"]
+            ],
+            [("tests", False)],
+        )
 
     def test_assembler_verify_is_reported_in_meta(self) -> None:
         def fake_verify(base, workspace, checks, target="", patch=None):
@@ -825,8 +868,8 @@ class Harness2Test(unittest.TestCase):
             rc = self.run_main(
                 self.fake_runner(
                     [],
-                    assembler_decision="DECISION: MERGED\nmerged both",
-                    assembler_files=(("merged.txt", "merged result\n"),),
+                    assembler_decision="DECISION: own_version\nown improved version",
+                    assembler_files=(("own.txt", "own result\n"),),
                 ),
                 None,
                 "--verify-json",
@@ -932,7 +975,7 @@ class Harness2Test(unittest.TestCase):
 
         У моделей боевой цепочки нет уровня в подменённой на фикстуры
         MODEL_CAPABILITY_LEVELS; Harness² обязан предупредить, записать
-        `capability=unknown` и продолжить. DECISION `MERGED` без патча не
+        `capability=unknown` и продолжить. Невалидный DECISION (без патча) не
         исполняется: публикуется кандидат из детерминированного ранга.
         Боевой model_chain.json (канон 2026-12-23: единственный
         Nemotron-маршрут) берётся как база; второй и третий маршруты
@@ -966,7 +1009,9 @@ class Harness2Test(unittest.TestCase):
         with mock.patch.object(run_chain, "log") as log_mock:
             rc = self.run_main(
                 self.fake_runner(
-                    [], assembler_decision="DECISION: MERGED\nno assembler patch"
+                    [],
+                    assembler_decision="DECISION: own_version\nno assembler patch",
+                    assembler_files=(),
                 )
             )
         self.assertEqual(rc, 0)
@@ -979,7 +1024,7 @@ class Harness2Test(unittest.TestCase):
         )
         self.assertEqual(capabilities["assembler"]["capability"], "unknown")
         self.assertIsNone(capabilities["assembler"]["level"])
-        # DECISION не исполняется вслепую: без патча MERGED уходит в fallback.
+        # DECISION не исполняется вслепую: own_version без патча уходит в fallback.
         self.assertEqual(meta["harness2"]["decision_source"], "fallback")
         self.assertIn(
             meta["harness2"]["final_patch_source"], ("A", "B")
@@ -1223,7 +1268,7 @@ class Harness2ParallelTest(Harness2Test):
             calls.append({"route": name, "prompt": prompt, "workspace": workspace, "out": Path(out_dir)})
             if "Harness² assembler" in prompt:
                 (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
-                    "DECISION: A\nok", encoding="utf-8"
+                    "DECISION: own_version\nok", encoding="utf-8"
                 )
             else:
                 started[name] = time.monotonic()
@@ -1270,7 +1315,7 @@ class Harness2ParallelTest(Harness2Test):
             calls.append({"route": name, "prompt": prompt})
             if "Harness² assembler" in prompt:
                 (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
-                    "DECISION: A\nok", encoding="utf-8"
+                    "DECISION: own_version\nok", encoding="utf-8"
                 )
                 return {"route": name, "exit": 0, "error": None}
             if name == "cand-b":
@@ -1314,7 +1359,7 @@ class Harness2ParallelTest(Harness2Test):
             if "Harness² assembler" in prompt:
                 # assembler не должен спасать невалидный набор кандидатов.
                 (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
-                    "DECISION: A\nok", encoding="utf-8"
+                    "DECISION: own_version\nok", encoding="utf-8"
                 )
                 return {"route": name, "exit": 0, "error": None}
             if name == "cand-a":

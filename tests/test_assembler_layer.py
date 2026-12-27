@@ -527,14 +527,14 @@ class TolerantRunTest(unittest.TestCase):
 
 class ParseDecisionTest(unittest.TestCase):
     def test_simple_decision(self):
-        parsed = parse_decision("DECISION: A\nbecause A is smaller")
-        self.assertEqual(parsed.decision, "A")
-        self.assertEqual(parsed.raw, "DECISION: A")
-        self.assertEqual(parsed.rationale, "because A is smaller")
+        parsed = parse_decision("DECISION: own_version\nbecause my version is better")
+        self.assertEqual(parsed.decision, "own_version")
+        self.assertEqual(parsed.raw, "DECISION: own_version")
+        self.assertEqual(parsed.rationale, "because my version is better")
         self.assertEqual(parsed.notes, ())
 
     def test_conflicting_decisions(self):
-        parsed = parse_decision("DECISION: A\nDECISION: B")
+        parsed = parse_decision("DECISION: own_version\nDECISION: A")
         self.assertIsNone(parsed.decision)
         self.assertIn("conflicting DECISION lines", parsed.notes)
 
@@ -549,8 +549,8 @@ class ParseDecisionTest(unittest.TestCase):
         self.assertIn("no DECISION line", parsed.notes)
 
     def test_only_first_token_is_the_decision(self):
-        parsed = parse_decision("DECISION: A because smaller")
-        self.assertEqual(parsed.decision, "A")
+        parsed = parse_decision("DECISION: own_version because better")
+        self.assertEqual(parsed.decision, "own_version")
 
     def test_marker_must_start_the_line(self):
         parsed = parse_decision("text DECISION: A")
@@ -607,51 +607,41 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(decision.fallback_decision, "A")
         self.assertIn("fallback", decision.rationale)
 
-    def test_assembler_a_wins_over_ranking(self):
+    def test_assembler_own_version_wins_over_ranking(self):
         decision = decide(
             (outcome("A", verdict="fail"), outcome("B")),
-            AssemblerOutput(text="DECISION: A\nreason"),
-            contract=None,
-        )
-        self.assertEqual(decision.decision, "A")
-        self.assertEqual(decision.source, "assembler")
-        self.assertIsNone(decision.fallback_decision)
-        self.assertEqual(decision.rationale, "reason")
-
-    def test_assembler_b(self):
-        decision = decide(
-            (outcome("A"), outcome("B")),
-            AssemblerOutput(text="DECISION: B"),
-            contract=None,
-        )
-        self.assertEqual(decision.decision, "B")
-        self.assertEqual(decision.final_patch_source, "B")
-
-    def test_merged_requires_patch(self):
-        fallback = decide(
-            (outcome("A"), outcome("B")),
-            AssemblerOutput(text="DECISION: MERGED"),
-            contract=None,
-        )
-        self.assertEqual(fallback.source, "fallback")
-        merged = decide(
-            (outcome("A"), outcome("B")),
-            AssemblerOutput(text="DECISION: MERGED", patch=b"diff --git a/x b/x\n+1\n"),
-            contract=None,
-        )
-        self.assertEqual(merged.decision, "MERGED")
-        self.assertEqual(merged.source, "assembler")
-        self.assertEqual(merged.final_patch_source, "assembler")
-
-    def test_rewritten_with_patch(self):
-        decision = decide(
-            (outcome("A"), outcome("B")),
             AssemblerOutput(
-                text="DECISION: REWRITTEN", patch=b"diff --git a/x b/x\n+2\n"
+                text="DECISION: own_version\nreason", patch=b"diff --git a/x b/x\n+own\n"
             ),
             contract=None,
         )
-        self.assertEqual(decision.decision, "REWRITTEN")
+        self.assertEqual(decision.decision, "own_version")
+        self.assertEqual(decision.source, "assembler")
+        self.assertEqual(decision.final_patch_source, "assembler")
+        self.assertIsNone(decision.fallback_decision)
+        self.assertEqual(decision.rationale, "reason")
+
+    def test_assembler_ab_takes_are_retired_and_fall_back(self):
+        """Ветка «взять чужой патч как есть» (A|B) больше не существует."""
+        for text in ("DECISION: A\nreason", "DECISION: B"):
+            with self.subTest(text=text):
+                decision = decide(
+                    (outcome("A", verdict="fail"), outcome("B")),
+                    AssemblerOutput(text=text),
+                    contract=None,
+                )
+                self.assertEqual(decision.source, "fallback")
+                self.assertEqual(decision.decision, "B")
+                self.assertIn("unsupported DECISION value", " ".join(decision.notes))
+
+    def test_own_version_requires_patch(self):
+        fallback = decide(
+            (outcome("A"), outcome("B")),
+            AssemblerOutput(text="DECISION: own_version"),
+            contract=None,
+        )
+        self.assertEqual(fallback.source, "fallback")
+        self.assertIn("own_version requires a non-empty", " ".join(fallback.notes))
 
     def test_a_with_patch_falls_back(self):
         decision = decide(
@@ -660,7 +650,7 @@ class DecideTest(unittest.TestCase):
             contract=None,
         )
         self.assertEqual(decision.source, "fallback")
-        self.assertIn("patch must be empty", " ".join(decision.notes))
+        self.assertIn("unsupported DECISION value", " ".join(decision.notes))
 
     def test_invalid_decisions_fall_back(self):
         for text in (
@@ -681,10 +671,10 @@ class DecideTest(unittest.TestCase):
     def test_decision_is_data_not_a_command(self):
         decision = decide(
             (outcome("A"), outcome("B")),
-            AssemblerOutput(text="DECISION: A\nrm -rf /\nimport os"),
+            AssemblerOutput(text="DECISION: own_version\nrm -rf /\nimport os", patch=b"x"),
             contract=None,
         )
-        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.decision, "own_version")
         self.assertIn("rm -rf /", decision.rationale)
         self.assertIn("import os", decision.rationale)
 
@@ -692,17 +682,21 @@ class DecideTest(unittest.TestCase):
         # Aligned with harness2/run_chain: assembler model may match candidates.
         decision = decide(
             (outcome("A"), outcome("B")),
-            AssemblerOutput(text="DECISION: A", model="model-a"),
+            AssemblerOutput(
+                text="DECISION: own_version", patch=b"own patch", model="model-a"
+            ),
             contract=None,
         )
-        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.decision, "own_version")
         self.assertEqual(decision.source, "assembler")
 
     def test_blank_assembler_model_fails_closed(self):
         with self.assertRaisesRegex(AssemblerLayerError, "non-empty"):
             decide(
                 (outcome("A"), outcome("B")),
-                AssemblerOutput(text="DECISION: A", model="  "),
+                AssemblerOutput(
+                    text="DECISION: own_version", patch=b"own patch", model="  "
+                ),
                 contract=None,
             )
 
@@ -710,7 +704,7 @@ class DecideTest(unittest.TestCase):
         with self.assertRaisesRegex(AssemblerLayerError, "AssemblerOutput"):
             decide(
                 (outcome("A"), outcome("B")),
-                "DECISION: A",  # type: ignore[arg-type]
+                "DECISION: own_version",  # type: ignore[arg-type]
                 contract=None,
             )
 
@@ -719,7 +713,7 @@ class DecideTest(unittest.TestCase):
             decide(
                 (outcome("A"), outcome("B")),
                 AssemblerOutput(
-                    text="DECISION: A",
+                    text="DECISION: own_version",
                     patch="diff",  # type: ignore[arg-type]
                 ),
                 contract=None,
@@ -738,9 +732,9 @@ class _FakeContract:
     def __init__(
         self,
         *,
-        decision: str = "A",
+        decision: str = "own_version",
         source: str = "assembler",
-        final: str = "A",
+        final: str = "assembler",
         fallback: str | None = None,
         notes: tuple[str, ...] = (),
         exc: BaseException | None = None,
@@ -777,18 +771,20 @@ class _FakeContract:
 
 class ContractTest(unittest.TestCase):
     def test_contract_is_called_when_provided(self):
-        contract = _FakeContract(decision="B", final="B")
+        contract = _FakeContract(decision="own_version", final="assembler")
         decision = decide(
             (outcome("A"), outcome("B")),
-            AssemblerOutput(text="DECISION: B\nbecause"),
+            AssemblerOutput(
+                text="DECISION: own_version\nbecause", patch=b"own improved patch"
+            ),
             contract=contract,
         )
-        self.assertEqual(decision.decision, "B")
-        self.assertEqual(decision.final_patch_source, "B")
+        self.assertEqual(decision.decision, "own_version")
+        self.assertEqual(decision.final_patch_source, "assembler")
         self.assertEqual(len(contract.calls), 1)
         results, assembler = contract.calls[0]
         self.assertEqual([result.name for result in results], ["A", "B"])
-        self.assertEqual(assembler.text, "DECISION: B\nbecause")
+        self.assertEqual(assembler.text, "DECISION: own_version\nbecause")
 
     def test_contract_is_optional(self):
         contract = _FakeContract()
@@ -848,9 +844,9 @@ class AssemblerResult:
 
 @dataclass(frozen=True)
 class AssemblyDecision:
-    decision: str = "B"
+    decision: str = "own_version"
     source: str = "assembler"
-    final_patch_source: str = "B"
+    final_patch_source: str = "assembler"
     fallback_decision: str | None = None
     notes: tuple[str, ...] = ()
 
@@ -891,8 +887,9 @@ class LoadHarness2ContractTest(unittest.TestCase):
             assembler_layer, "load_harness2_contract", return_value=contract
         ):
             decision = decide((outcome("A"), outcome("B", verdict="fail")))
-        # The fallback ranking would pick A; the loaded contract returns B.
-        self.assertEqual(decision.decision, "B")
+        # The fallback ranking would pick A; the loaded contract returns
+        # its own version (the synthetic contract's default decision).
+        self.assertEqual(decision.decision, "own_version")
         self.assertEqual(decision.source, "assembler")
 
     def test_incomplete_contract_fails_closed(self):
@@ -913,7 +910,7 @@ class LoadHarness2ContractTest(unittest.TestCase):
 class SelectFinalPatchTest(unittest.TestCase):
     def test_assembler_source_requires_patch(self):
         decision = AssemblerDecision(
-            decision="MERGED",
+            decision="own_version",
             source="assembler",
             final_patch_source="assembler",
             fallback_decision=None,
@@ -922,21 +919,21 @@ class SelectFinalPatchTest(unittest.TestCase):
         with self.assertRaisesRegex(AssemblerLayerError, "no assembler patch"):
             select_final_patch(
                 (outcome("A"), outcome("B")),
-                AssemblerOutput(text="DECISION: MERGED"),
+                AssemblerOutput(text="DECISION: own_version"),
                 decision,
             )
 
     def test_candidate_source(self):
         decision = AssemblerDecision(
             decision="B",
-            source="assembler",
+            source="fallback",
             final_patch_source="B",
-            fallback_decision=None,
+            fallback_decision="B",
             rationale="",
         )
         source, patch = select_final_patch(
             (outcome("A"), outcome("B", patch=b"diff --git a/y b/y\n+2\n")),
-            AssemblerOutput(text="DECISION: B"),
+            None,
             decision,
         )
         self.assertEqual(source, "B")
@@ -981,17 +978,17 @@ class ReportTest(unittest.TestCase):
 
     def test_report_assembly_merged(self):
         assembler = AssemblerOutput(
-            text="DECISION: MERGED\ncombine both",
-            patch=b"diff --git a/x b/x\n+merged\n",
+            text="DECISION: own_version\ncombine and improve both",
+            patch=b"diff --git a/x b/x\n+own version\n",
         )
         outcomes = (outcome("A"), outcome("B"))
         decision = decide(outcomes, assembler, contract=None)
         report = build_candidate_report(outcomes, assembler, decision=decision)
         self.assertTrue(report["assembler"]["valid"])
-        self.assertEqual(report["decision"], "MERGED")
+        self.assertEqual(report["decision"], "own_version")
         self.assertEqual(report["final_patch"]["source"], "assembler")
-        self.assertEqual(report["assembler"]["decision"], "MERGED")
-        self.assertIn("combine both", report["assembler"]["rationale"])
+        self.assertEqual(report["assembler"]["decision"], "own_version")
+        self.assertIn("combine and improve both", report["assembler"]["rationale"])
 
     def test_report_ranking_matches_fallback(self):
         outcomes, decision = self._args()
@@ -1004,7 +1001,8 @@ class ReportTest(unittest.TestCase):
         patch = f"diff --git a/x b/x\n+token={secret}\n".encode()
         outcomes = (outcome("A", patch=patch), outcome("B"))
         assembler = AssemblerOutput(
-            text=f"DECISION: A\nrationale mentions {secret}"
+            text=f"DECISION: own_version\nrationale mentions {secret}",
+            patch=b"diff --git a/x b/x\n+own work\n",
         )
         with mock.patch.dict(os.environ, {"UNIT_TEST_API_KEY": secret}):
             decision = decide(outcomes, assembler, contract=None)
@@ -1032,14 +1030,16 @@ class AssembleTest(unittest.TestCase):
         run = assemble(
             plans(),
             self.ok,
-            AssemblerOutput(text="DECISION: B\nB is cleaner"),
+            AssemblerOutput(
+                text="DECISION: own_version\nB is cleaner", patch=b"own improved patch"
+            ),
             contract=None,
         )
-        self.assertEqual(run.decision.decision, "B")
+        self.assertEqual(run.decision.decision, "own_version")
         self.assertEqual(run.decision.source, "assembler")
-        self.assertEqual(run.final_patch, outcome("B").patch)
-        self.assertEqual(run.report["decision"], "B")
-        self.assertEqual(run.report["final_patch"]["source"], "B")
+        self.assertEqual(run.final_patch, b"own improved patch")
+        self.assertEqual(run.report["decision"], "own_version")
+        self.assertEqual(run.report["final_patch"]["source"], "assembler")
 
     def test_verify_pass_wins_over_candidate_name(self):
         def executor(candidate: CandidatePlan) -> CandidateOutcome:
@@ -1073,7 +1073,9 @@ class AssembleTest(unittest.TestCase):
         run = assemble(
             plans(),
             executor,
-            AssemblerOutput(text="DECISION: A"),
+            AssemblerOutput(
+                text="DECISION: own_version", patch=b"own improved patch"
+            ),
             contract=None,
         )
         self.assertEqual(run.decision.decision, "B")

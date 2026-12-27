@@ -130,9 +130,7 @@ def report_view(run_dir: Path) -> tuple[str, str]:
         decision = None
     patch_exists = patch_path.is_file()
     patch_empty = not patch_exists or not patch_path.read_bytes().strip()
-    if decision in ("A", "B") and patch_empty:
-        return decision, decision
-    if decision in ("MERGED", "REWRITTEN") and not patch_empty:
+    if decision == "own_version" and not patch_empty:
         return decision, "assembler"
     return fallback, fallback
 
@@ -290,10 +288,10 @@ class ConfigTest(unittest.TestCase):
 
 class DecisionParseTest(unittest.TestCase):
     def test_decision_line_is_parsed(self) -> None:
-        parsed = harness2.parse_decision("DECISION: A\nbecause A is smaller")
-        self.assertEqual(parsed.decision, "A")
-        self.assertEqual(parsed.raw, "DECISION: A")
-        self.assertEqual(parsed.rationale, "because A is smaller")
+        parsed = harness2.parse_decision("DECISION: own_version\nrationale here")
+        self.assertEqual(parsed.decision, "own_version")
+        self.assertEqual(parsed.raw, "DECISION: own_version")
+        self.assertEqual(parsed.rationale, "rationale here")
         self.assertEqual(parsed.notes, ())
 
     def test_all_supported_values(self) -> None:
@@ -326,8 +324,8 @@ class DecisionParseTest(unittest.TestCase):
         self.assertEqual(parsed.notes, ())
 
     def test_first_token_only(self) -> None:
-        parsed = harness2.parse_decision("DECISION: B # trailing words")
-        self.assertEqual(parsed.decision, "B")
+        parsed = harness2.parse_decision("DECISION: own_version # trailing words")
+        self.assertEqual(parsed.decision, "own_version")
 
 
 class RankingTest(unittest.TestCase):
@@ -505,41 +503,39 @@ class ExitStatusTest(unittest.TestCase):
 
 
 class DecideTest(unittest.TestCase):
-    def test_valid_assembler_ab_wins(self) -> None:
+    def test_valid_own_version_wins(self) -> None:
+        decision = harness2.decide(
+            two_candidates(),
+            harness2.AssemblerResult(
+                text="DECISION: own_version", patch=b"own improved patch"
+            ),
+        )
+        self.assertEqual(decision.decision, "own_version")
+        self.assertEqual(decision.source, "assembler")
+        self.assertEqual(decision.final_patch_source, "assembler")
+        self.assertIsNone(decision.fallback_decision)
+
+    def test_assembler_ab_takes_are_retired_and_fall_back(self) -> None:
+        """Ветка «взять чужой патч как есть» (A|B) больше не существует."""
         for value in ("A", "B"):
             with self.subTest(value=value):
                 decision = harness2.decide(
-                    two_candidates(), harness2.AssemblerResult(text=f"DECISION: {value}")
+                    two_candidates(),
+                    harness2.AssemblerResult(text=f"DECISION: {value}"),
                 )
-                self.assertEqual(decision.decision, value)
-                self.assertEqual(decision.source, "assembler")
-                self.assertEqual(decision.final_patch_source, value)
-                self.assertIsNone(decision.fallback_decision)
+                self.assertEqual(decision.source, "fallback")
+                self.assertEqual(decision.decision, "A")  # A also happens to be rank 1
+                self.assertIn("unsupported DECISION value", " ".join(decision.notes))
 
-    def test_assembler_patch_for_ab_is_invalid(self) -> None:
+    def test_own_version_requires_patch(self) -> None:
         decision = harness2.decide(
             two_candidates(),
-            harness2.AssemblerResult(text="DECISION: A", patch=b"unexpected"),
-        )
-        self.assertEqual(decision.source, "fallback")
-        self.assertEqual(decision.decision, "A")  # A also happens to be rank 1
-
-    def test_merged_requires_patch(self) -> None:
-        decision = harness2.decide(
-            two_candidates(), harness2.AssemblerResult(text="DECISION: MERGED")
+            harness2.AssemblerResult(text="DECISION: own_version"),
         )
         self.assertEqual(decision.source, "fallback")
         self.assertIn(
-            "DECISION MERGED requires a non-empty assembler patch", decision.notes
+            "DECISION own_version requires a non-empty assembler patch", decision.notes
         )
-
-    def test_merged_with_patch_wins(self) -> None:
-        decision = harness2.decide(
-            two_candidates(),
-            harness2.AssemblerResult(text="DECISION: MERGED\nboth", patch=b"merged"),
-        )
-        self.assertEqual(decision.decision, "MERGED")
-        self.assertEqual(decision.final_patch_source, "assembler")
 
     def test_invalid_decision_falls_back_to_rank(self) -> None:
         decision = harness2.decide(
@@ -558,16 +554,20 @@ class DecideTest(unittest.TestCase):
         # Одно-модельная цепь: модель assembler может совпадать.
         decision = harness2.decide(
             two_candidates(),
-            harness2.AssemblerResult(text="DECISION: A", model="model-a"),
+            harness2.AssemblerResult(
+                text="DECISION: own_version", patch=b"own", model="model-a"
+            ),
         )
-        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.decision, "own_version")
 
     def test_assembler_model_collision_after_strip_allowed(self) -> None:
         decision = harness2.decide(
             two_candidates(),
-            harness2.AssemblerResult(text="DECISION: A", model=" model-a\t"),
+            harness2.AssemblerResult(
+                text="DECISION: own_version", patch=b"own", model=" model-a\t"
+            ),
         )
-        self.assertEqual(decision.decision, "A")
+        self.assertEqual(decision.decision, "own_version")
 
     def test_assembler_text_and_patch_types_fail_closed(self) -> None:
         # Wrong types must be Harness2Error, not AttributeError.
@@ -589,10 +589,13 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(
             harness2.select_final_patch(results, None, decision)[0], "A"
         )
-        assembler = harness2.AssemblerResult(text="DECISION: REWRITTEN", patch=b"new")
+        assembler = harness2.AssemblerResult(
+            text="DECISION: own_version", patch=b"own improved"
+        )
         decision = harness2.decide(results, assembler)
         self.assertEqual(
-            harness2.select_final_patch(results, assembler, decision), ("assembler", b"new")
+            harness2.select_final_patch(results, assembler, decision),
+            ("assembler", b"own improved"),
         )
 
 
@@ -601,10 +604,10 @@ class RunDirTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "harness2"
             assembler = harness2.AssemblerResult(
-                text="DECISION: MERGED\nmerged both",
+                text="DECISION: own_version\nmy improved version",
                 model="model-assembler",
                 strategy="assemble",
-                patch=b"merged patch",
+                patch=b"own improved patch",
             )
             decision = harness2.write_run_dir(
                 run_dir, two_candidates(), assembler
@@ -625,7 +628,7 @@ class RunDirTest(unittest.TestCase):
             )
             self.assertEqual((run_dir / "A" / "patch.diff").read_bytes(), b"a" * 100)
             self.assertEqual(
-                (run_dir / "assembler" / "patch.diff").read_bytes(), b"merged patch"
+                (run_dir / "assembler" / "patch.diff").read_bytes(), b"own improved patch"
             )
             meta_asm = json.loads((run_dir / "assembler" / "meta.json").read_text())
             self.assertEqual(meta_asm, {"model": "model-assembler", "strategy": "assemble"})
@@ -641,7 +644,7 @@ class RunDirTest(unittest.TestCase):
                 run_dir,
                 results,
                 harness2.AssemblerResult(
-                    text="DECISION: A",
+                    text="DECISION: own_version",
                     model=" model-assembler ",
                     strategy=" assemble\n",
                 ),
@@ -656,26 +659,52 @@ class RunDirTest(unittest.TestCase):
             self.assertEqual(
                 meta_asm, {"model": "model-assembler", "strategy": "assemble"}
             )
+            # candidate_report отклонит own_version без патча и уйдёт в fallback.
             self.assertEqual(report_view(run_dir), ("A", "A"))
 
-    def test_ab_decision_writes_no_assembler_patch(self) -> None:
+    def test_own_version_writes_assembler_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp) / "harness2"
             harness2.write_run_dir(
                 run_dir,
                 two_candidates(),
-                harness2.AssemblerResult(text="DECISION: B", model="model-assembler"),
+                harness2.AssemblerResult(
+                    text="DECISION: own_version\nbetter than both",
+                    patch=b"own improved patch",
+                    model="model-assembler",
+                ),
             )
-            self.assertFalse((run_dir / "assembler" / "patch.diff").exists())
+            self.assertEqual(
+                (run_dir / "assembler" / "patch.diff").read_bytes(), b"own improved patch"
+            )
+            self.assertTrue((run_dir / "assembler" / "decision.md").exists())
+            self.assertEqual(report_view(run_dir), ("own_version", "assembler"))
+
+    def test_ab_decision_writes_no_assembler_patch(self) -> None:
+        """Старая ветка A|B невалидна: решение отклонено, патч сохраняется."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "harness2"
+            decision = harness2.write_run_dir(
+                run_dir,
+                two_candidates(),
+                harness2.AssemblerResult(
+                    text="DECISION: B", patch=b"stray patch", model="model-assembler"
+                ),
+            )
+            self.assertEqual(decision.source, "fallback")
+            self.assertTrue((run_dir / "assembler" / "patch.diff").exists())
             self.assertTrue((run_dir / "assembler" / "decision.md").exists())
 
     def test_run_dir_semantics_match_candidate_report(self) -> None:
         assembler_cases = [
             None,
+            harness2.AssemblerResult(
+                text="DECISION: own_version", patch=b"own improved"
+            ),
+            harness2.AssemblerResult(text="DECISION: own_version"),
             harness2.AssemblerResult(text="DECISION: A"),
             harness2.AssemblerResult(text="DECISION: B"),
             harness2.AssemblerResult(text="DECISION: MERGED", patch=b"merged"),
-            harness2.AssemblerResult(text="DECISION: MERGED"),
             harness2.AssemblerResult(text="DECISION: REWRITTEN", patch=b"rewritten"),
             harness2.AssemblerResult(text="DECISION: A", patch=b"unexpected"),
             harness2.AssemblerResult(text="DECISION: B", patch=b"unexpected"),
@@ -741,7 +770,9 @@ class RunDirTest(unittest.TestCase):
             harness2.write_run_dir(
                 run_dir,
                 results,
-                harness2.AssemblerResult(text=f"DECISION: A\n{secret}"),
+                harness2.AssemblerResult(
+                    text=f"DECISION: own_version\n{secret}", patch=b"own patch"
+                ),
             )
             for path in (
                 run_dir / "A" / "meta.json",
@@ -762,7 +793,8 @@ class RunDirTest(unittest.TestCase):
                         run_dir,
                         two_candidates(),
                         harness2.AssemblerResult(
-                            text="DECISION: A",
+                            text="DECISION: own_version",
+                            patch=b"own improved patch",
                             model="model-assembler",
                             strategy=strategy,
                         ),
@@ -775,7 +807,7 @@ class RunDirTest(unittest.TestCase):
                     else:
                         self.assertEqual(meta["strategy"], "assemble")
                     # report_view mirrors candidate_report's meta validation.
-                    self.assertEqual(report_view(run_dir), ("A", "A"))
+                    self.assertEqual(report_view(run_dir), ("own_version", "assembler"))
 
         for strategy in ("", "   ", "\t\n", 123):
             with self.subTest(strategy=strategy):
@@ -786,7 +818,7 @@ class RunDirTest(unittest.TestCase):
                             run_dir,
                             two_candidates(),
                             harness2.AssemblerResult(
-                                text="DECISION: A",
+                                text="DECISION: own_version",
                                 model="model-assembler",
                                 strategy=strategy,
                             ),

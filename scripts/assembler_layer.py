@@ -17,7 +17,8 @@ Pure orchestration, no network and no workflow calls:
     concurrently, and results are returned in deterministic A, B order.
   * ``decide``/``AssemblerDecision`` -- assemble the two results (verify
     pass/fail, attempts, patch size, model name) plus an optional assembler
-    verdict into ``A|B|MERGED|REWRITTEN`` with a rationale.
+    verdict into the own-version contract (``DECISION: own_version`` + a
+    non-empty assembler patch) with a rationale.
   * ``build_candidate_report`` -- candidate_report-compatible dict
     (``harness2-candidate-report/v1``) with patch size/sha256 only; every
     string is redacted, so secret values never reach the report.
@@ -45,6 +46,9 @@ truth. The T128/#81 wiring connects this layer to the template.
 ``DECISION:`` lines are parsed strictly as data (the first token of a line,
 mirroring ``harness2.py``/``candidate_report.py``); they are never executed.
 A missing, conflicting or unsupported decision falls back to the ranking.
+Under the own-version contract a valid assembler verdict is
+``DECISION: own_version`` with a non-empty assembler patch: taking a
+candidate patch as is (stale ``DECISION: A|B``) is rejected and falls back.
 """
 from __future__ import annotations
 
@@ -72,7 +76,9 @@ MEMORY_MODES_WITH = ("retrieved", "playbook")
 MEMORY_MODES_WITHOUT = ("baseline", "shadow")
 MEMORY_MODES = MEMORY_MODES_WITH + MEMORY_MODES_WITHOUT
 TASK_KINDS = ("issue", "pr-fix")
-DECISIONS = ("A", "B", "MERGED", "REWRITTEN")
+# The assembler always writes its own improved final version; taking a
+# candidate patch as is (the retired A|B choices) is no longer a decision.
+DECISIONS = ("own_version",)
 VERDICTS = ("pass", "fail")
 REPORT_SCHEMA = "harness2-candidate-report/v1"
 ASSEMBLY_SCHEMA = "harness2-assembly/v1"
@@ -774,23 +780,9 @@ def _decide_fallback(
         notes.extend(parsed.notes)
         rationale = parsed.rationale
         patch = _patch_bytes(assembler.patch, "assembler")
-        if parsed.decision in ("A", "B"):
-            if patch.strip():
-                notes.append("assembler patch must be empty for DECISION A|B")
-            else:
-                return AssemblerDecision(
-                    decision=parsed.decision,
-                    source="assembler",
-                    final_patch_source=parsed.decision,
-                    fallback_decision=None,
-                    rationale=_safe(rationale) or f"assembler chose {parsed.decision}",
-                    notes=tuple(notes),
-                )
-        elif parsed.decision in ("MERGED", "REWRITTEN"):
+        if parsed.decision == "own_version":
             if not patch.strip():
-                notes.append(
-                    f"DECISION {parsed.decision} requires a non-empty assembler patch"
-                )
+                notes.append("DECISION own_version requires a non-empty assembler patch")
             else:
                 return AssemblerDecision(
                     decision=parsed.decision,
@@ -798,7 +790,7 @@ def _decide_fallback(
                     final_patch_source="assembler",
                     fallback_decision=None,
                     rationale=_safe(rationale)
-                    or f"assembler chose {parsed.decision}",
+                    or "assembler wrote its own improved version",
                     notes=tuple(notes),
                 )
         if parsed.decision is None and assembler.text.strip():
