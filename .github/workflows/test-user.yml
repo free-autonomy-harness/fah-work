@@ -50,10 +50,10 @@ on:
         type: boolean
         default: false
       browser_steps:
-        description: "Browser-driven multi-step probe (read-only, артефакты в out/)"
+        description: "Browser-driven multi-step probe (read-only, артефакты в out/); default on, opt-out browser_steps: false"
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -76,9 +76,11 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Худший сценарий: скриншоты 240s + цепочка из 4 моделей по 180s +
-    # live-страница 45s + ожидание merge SPEC PR 240s + GitHub API.
-    # 20 минут этот сценарий не покрывали и job убивался до вердикта.
-    timeout-minutes: 45
+    # live-страница 45s + ожидание merge SPEC PR 240s + GitHub API +
+    # browser-схема A/B/C (до 8 шагов × 120s на кандидата). 20 минут этот
+    # сценарий не покрывали и job убивался до вердикта; 45 не покрывают
+    # browser-шаги, которые теперь идут по умолчанию.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -230,7 +232,7 @@ jobs:
       # задание пустое, схема деградирует (TEST_USER_TASK_OPTIONAL=1:
       # A explore + C verify без цели, goal-кандидат B пропускается).
       - name: Browser scheme task (issue title+body)
-        if: github.event.inputs.browser_steps == 'true'
+        if: github.event.inputs.browser_steps != 'false'
         env:
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
@@ -241,13 +243,17 @@ jobs:
             --issue "$ISSUE_NUMBER" \
             --out-dir out
 
-      # T39: browser-driven multi-step probe (click/scroll/back/stop) — только
-      # по явному opt-in, read-only, без GitHub-мутаций. Fail-closed: ошибка
-      # шага/модели/провайдера роняет job с машинным классом в артефактах,
-      # не превращаясь в тихий skip. Артефакты (trace/manifest/скриншоты)
-      # попадают в тот же upload out/ ниже.
+      # T39: browser-driven multi-step probe (click/scroll/back/stop) --
+      # включён по умолчанию (владелец 2026-12-23): daily dispatch и ручной
+      # запуск без browser_steps идут с default true; opt-out --
+      # browser_steps: false. Read-only, без GitHub-мутаций. Fail-closed:
+      # ошибка шага/модели/провайдера роняет job с машинным классом в
+      # артефактах. Отсутствие browser runtime -- честный skip (fah-work#115:
+      # manifest skipped=true, exit 0), а не тихий пропуск. Allowlist --
+      # base-путь live_url проекта: probe остаётся на его Pages.
+      # Артефакты (trace/manifest/скриншоты) попадают в upload out/ ниже.
       - name: Browser-driven multi-step probe
-        if: github.event.inputs.browser_steps == 'true'
+        if: github.event.inputs.browser_steps != 'false'
         env:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           LIVE_URL: ${{ github.event.inputs.live_url }}
@@ -258,8 +264,13 @@ jobs:
           TEST_USER_SCHEME: ${{ vars.TEST_USER_SCHEME }}
           TEST_USER_TASK_OPTIONAL: "1"
         run: |
+          # Проект может жить не под fain Pages (console, docs, ...): allowlist
+          # строится из base-пути его live_url, чтобы probe не уходил на чужие
+          # страницы и не падал на не-fain проекте. Query/fragment отбрасываются.
+          PREFIX=$(python scripts/live_url_prefix.py "$LIVE_URL")
           python scripts/test_user_browser.py \
             --live-url "$LIVE_URL" \
+            --allow-prefix "$PREFIX" \
             --out-dir out
 
       # Потребление подтверждённых browser-findings в вердикт: тот же
@@ -267,7 +278,7 @@ jobs:
       # перезапись out/test-user-findings.json + out/verdict.json с counts.
       # Unconfirmed игнорируются; нет файла/битый JSON — прежний путь.
       - name: Ingest confirmed browser findings
-        if: github.event.inputs.browser_steps == 'true'
+        if: github.event.inputs.browser_steps != 'false'
         env:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
