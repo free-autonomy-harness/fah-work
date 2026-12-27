@@ -650,13 +650,27 @@ def _public_obs(obs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def decision_prompt(obs: dict[str, Any], prefixes: Sequence[str]) -> str:
+# Варианты промпта сеанса: default — прежний одиночный сеанс (байт-в-байт);
+# explore/goal/verify — роли схемы A/B/C (Harness², test_user_scheme.py).
+PROMPT_STRATEGIES = ("default", "explore", "goal", "verify")
+
+
+def decision_prompt(
+    obs: dict[str, Any],
+    prefixes: Sequence[str],
+    *,
+    strategy: str = "default",
+    task_text: str | None = None,
+    context: str = "",
+) -> str:
+    if strategy not in PROMPT_STRATEGIES:
+        raise BrowserUserError("action", f"unknown prompt strategy {strategy!r}", source="policy")
     pub = _public_obs(obs)
     element_lines = "\n".join(
         f"- {e['tag']}: {e['text']!r}" + (f" -> {e['href']}" if e["href"] else "")
         for e in pub["elements"]
     ) or "(интерактивных элементов не видно)"
-    return (
+    base = (
         "Ты — тестовый пользователь статического сайта (только чтение, "
         "инспекция качества глазами пользователя).\n"
         "Ты видишь текущее состояние страницы (state) и скриншот.\n\n"
@@ -665,7 +679,39 @@ def decision_prompt(obs: dict[str, Any], prefixes: Sequence[str]) -> str:
         f"Scroll: {pub['scroll_y']}/{pub['scroll_max_y']}\n"
         f"Элементы:\n{element_lines}\n\n"
         f"Видимый текст (фрагмент):\n{str(obs.get('digest') or '')[:1200]}\n\n"
-        "Выбери ОДНО следующее действие и верни ТОЛЬКО JSON-объект без markdown:\n"
+    )
+    variant = ""
+    if strategy == "explore":
+        # A («голый»): задание НЕ даётся — свободное осмысленное исследование.
+        variant = (
+            "Режим: свободное исследование без знания задания. "
+            "Осмысленно тыкай, листай, переходи по ссылкам, чтобы понять, "
+            "что это за сайт, что работает, что сломано или непонятно. "
+            "В reason кратко отмечай, что понятно/сломано/неудобно.\n\n"
+        )
+    elif strategy == "goal":
+        # B («знает задание»): целенаправленные действия к цели из задания.
+        variant = (
+            "Начальное задание пользователя (цель):\n"
+            f"{str(task_text or '').strip()}\n\n"
+            "Режим: иди к цели задания осмысленными действиями; в reason "
+            "отмечай, что получается/сломано/непонятно.\n\n"
+        )
+    elif strategy == "verify":
+        # C (ассемблер): проверяет спорные места A и B собственными действиями.
+        variant = (
+            "Начальное задание пользователя (цель):\n"
+            f"{str(task_text or '').strip()}\n\n"
+            "Режим: проверка спорных мест кандидатов A и B. Кликни/пролистай "
+            "сами спорные места, подтверди или опровергни наблюдения; "
+            "в reason фиксируй, что подтверждено, а что нет.\n\n"
+            "Наблюдения кандидатов (для проверки, не принимай на веру):\n"
+            f"{str(context or '').strip()}\n\n"
+        )
+    return (
+        base
+        + variant
+        + "Выбери ОДНО следующее действие и верни ТОЛЬКО JSON-объект без markdown:\n"
         '{"action": "click|scroll|back|stop|goto", '
         '"target": "...", "reason": "краткое обоснование без секретов"}\n'
         "- click: target = селектор элемента из списка выше (CSS или text=...);\n"
@@ -735,7 +781,28 @@ def parse_decision(text: str) -> dict[str, str]:
 class DecisionModel:
     """Модель-мозг цикла: по observation возвращает сырой ответ с решением."""
 
+    def __init__(
+        self,
+        *,
+        prompt_strategy: str = "default",
+        task_text: str | None = None,
+        context: str = "",
+    ) -> None:
+        if prompt_strategy not in PROMPT_STRATEGIES:
+            raise BrowserUserError(
+                "action",
+                f"unknown prompt strategy {prompt_strategy!r} (allowed: {', '.join(PROMPT_STRATEGIES)})",
+                source="policy",
+            )
+        self.prompt_strategy = prompt_strategy
+        self.task_text = task_text
+        self.context = context
+
     def decide(self, observation: dict[str, Any], screenshot_png: bytes | None) -> str:
+        raise NotImplementedError  # pragma: no cover - интерфейс
+
+    def finalize(self, prompt: str) -> str:
+        """Текстовый вызов модели (итог ассемблера C); только для схемы."""
         raise NotImplementedError  # pragma: no cover - интерфейс
 
 
@@ -755,12 +822,18 @@ class NvidiaDecisionModel(DecisionModel):
         timeout: int = 120,
         stream: bool = True,
         allowed_prefixes: Sequence[str] = DEFAULT_ALLOWED_PREFIXES,
+        prompt_strategy: str = "default",
+        task_text: str | None = None,
+        context: str = "",
     ) -> None:
         if not api_key:
             raise BrowserUserError(
                 "transport", "provider unavailable: NVIDIA_API_KEY is not set",
                 source="provider",
             )
+        super().__init__(
+            prompt_strategy=prompt_strategy, task_text=task_text, context=context
+        )
         self.api_key = api_key
         self.model = model
         self.timeout = timeout
@@ -768,25 +841,17 @@ class NvidiaDecisionModel(DecisionModel):
         self.prefixes = [normalize_prefix(p) for p in allowed_prefixes]
         self._vision = ".vl" in model.lower() or "vl-" in model.lower()
 
-    def decide(self, observation: dict[str, Any], screenshot_png: bytes | None) -> str:
-        content: list[dict[str, Any]] = [
-            {"type": "text", "text": decision_prompt(observation, self.prefixes)}
-        ]
-        if screenshot_png and self._vision:
-            data_url = "data:image/png;base64," + base64.b64encode(screenshot_png).decode(
-                "ascii"
-            )
-            if len(data_url) <= MAX_SCREENSHOT_DATA_URL:
-                content.append({"type": "image_url", "image_url": {"url": data_url}})
-            else:
-                content[0]["text"] += "\n\n(скриншот слишком тяжёлый — оценивай по state)"
-        payload = {
+    def _payload(self, content: Any, *, max_tokens: int) -> dict[str, Any]:
+        return {
             "model": self.model,
             "messages": [{"role": "user", "content": content}],
             "temperature": 0.2,
-            "max_tokens": MAX_DECISION_TOKENS,
+            "max_tokens": max_tokens,
             "stream": self.stream,
         }
+
+    def _request(self, payload: dict[str, Any]) -> str:
+        """HTTP-вызов провайдера с машинной классификацией ошибок."""
         req = urllib.request.Request(
             NVIDIA_URL,
             data=json.dumps(payload).encode("utf-8"),
@@ -830,6 +895,37 @@ class NvidiaDecisionModel(DecisionModel):
             raise BrowserUserError(
                 "non_stream", f"provider response is not JSON: {exc}", source="provider"
             ) from exc
+
+    def finalize(self, prompt: str) -> str:
+        """Текстовый (без скриншота) вызов модели для итога ассемблера C."""
+        payload = self._payload(
+            [{"type": "text", "text": prompt}], max_tokens=max(MAX_DECISION_TOKENS, 2048)
+        )
+        return self._request(payload)
+
+    def decide(self, observation: dict[str, Any], screenshot_png: bytes | None) -> str:
+        content: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": decision_prompt(
+                    observation,
+                    self.prefixes,
+                    strategy=self.prompt_strategy,
+                    task_text=self.task_text,
+                    context=self.context,
+                ),
+            }
+        ]
+        if screenshot_png and self._vision:
+            data_url = "data:image/png;base64," + base64.b64encode(screenshot_png).decode(
+                "ascii"
+            )
+            if len(data_url) <= MAX_SCREENSHOT_DATA_URL:
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+            else:
+                content[0]["text"] += "\n\n(скриншот слишком тяжёлый — оценивай по state)"
+        payload = self._payload(content, max_tokens=MAX_DECISION_TOKENS)
+        return self._request(payload)
 
     def _read_stream(self, resp: Any) -> str:
         finish: str | None = None
@@ -1322,6 +1418,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--timeout", type=int, default=120, help="Таймаут вызова модели, с")
     parser.add_argument("--no-stream", action="store_true", help="Не использовать streaming")
+    parser.add_argument(
+        "--task-text",
+        default=None,
+        help="Начальное задание для схемы Harness² (иначе env TEST_USER_TASK / файл)",
+    )
+    parser.add_argument(
+        "--task-file",
+        default=None,
+        help="Файл с начальным заданием для схемы Harness² (иначе env/out-dir)",
+    )
+    parser.add_argument(
+        "--scheme-config",
+        default=None,
+        help="Путь к fah.config.yml для test_user.harness2 (иначе env / репо)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1365,6 +1476,101 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[test-user-browser] cannot write manifest: {exc}", file=sys.stderr)
         print(f"[test-user-browser] failed: {err}", file=sys.stderr)
         return 2
+
+    # Harness²-схема A/B/C: выбирается конфигом test_user.harness2 (или env
+    # TEST_USER_SCHEME). Выключенная/отсутствующая секция = прежний одиночный
+    # сеанс байт-в-байт. Мусор конфига — fail-closed, не тихий дефолт.
+    scheme_config = None
+    try:
+        import test_user_scheme as tus
+
+        scheme_config = tus.load_config(args.scheme_config)
+    except Exception as exc:  # noqa: BLE001 — включая SchemeError и ImportError
+        err = (
+            exc.to_dict()
+            if hasattr(exc, "to_dict")
+            else {"class": "action", "source": "config", "message": scrub(str(exc))[:400]}
+        )
+        return fail_manifest(err)
+
+    if scheme_config is not None and scheme_config.enabled:
+
+        def _read_task() -> str:
+            if args.task_text is not None:
+                return str(args.task_text)
+            if args.task_file:
+                try:
+                    return Path(args.task_file).read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise tus.SchemeError(
+                        "action", f"cannot read task file: {exc}", source="config"
+                    ) from exc
+            env_task = os.environ.get("TEST_USER_TASK", "")
+            if env_task.strip():
+                return env_task
+            for candidate in (out_dir / "task.txt", out_dir / "issue.json"):
+                if not candidate.is_file():
+                    continue
+                if candidate.name == "issue.json":
+                    try:
+                        data = json.loads(candidate.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(data, dict):
+                        title = str(data.get("title") or "").strip()
+                        body = str(data.get("body") or "").strip()
+                        if title or body:
+                            return (f"# {title}\n\n{body}" if title else body).strip()
+                else:
+                    try:
+                        return candidate.read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+            return ""
+
+        api_key = os.environ.get("NVIDIA_API_KEY", "")
+
+        def _model_factory(spec: Any) -> DecisionModel:
+            return NvidiaDecisionModel(
+                api_key,
+                model=spec.model,
+                timeout=args.timeout,
+                stream=not args.no_stream,
+                allowed_prefixes=prefixes,
+                prompt_strategy=spec.strategy,
+                task_text=spec.task_text,
+                context=spec.context,
+            )
+
+        try:
+            task_text = _read_task()
+            report = tus.run_scheme(
+                live_url=args.live_url,
+                allowed_prefixes=prefixes,
+                task_text=task_text,
+                config=scheme_config,
+                out_dir=out_dir,
+                driver_factory=PlaywrightDriver,
+                model_factory=_model_factory,
+            )
+        except tus.SchemeError as exc:
+            return fail_manifest(exc.to_dict())
+        print(
+            json.dumps(
+                {
+                    "ok": report["ok"],
+                    "skipped": report.get("skipped", False),
+                    "stopped_reason": report["stopped_reason"],
+                    "steps": report["total_steps"],
+                    "error": report["error"],
+                    "scheme": "harness2",
+                    "confirmed": len(report.get("confirmed") or []),
+                    "unconfirmed": len(report.get("unconfirmed") or []),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0 if report["ok"] else 2
 
     try:
         model = NvidiaDecisionModel(

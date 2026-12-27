@@ -234,6 +234,10 @@ jobs:
         env:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           LIVE_URL: ${{ github.event.inputs.live_url }}
+          # Harness² A/B/C (test_user.harness2 в fah.config.yml): пусто/0 —
+          # прежний одиночный сеанс; 1 — схема (задание в TEST_USER_TASK или
+          # out/task.txt/out/issue.json, иначе fail-closed).
+          TEST_USER_SCHEME: ${{ vars.TEST_USER_SCHEME }}
         run: |
           python scripts/test_user_browser.py \
             --live-url "$LIVE_URL" \
