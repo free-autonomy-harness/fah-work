@@ -35,7 +35,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.subagent_protocol import (  # noqa: E402
-    QUEUE_DIR,
     RoleError,
     SelfCallError,
     SubagentRequest,
@@ -43,6 +42,7 @@ from scripts.subagent_protocol import (  # noqa: E402
     clear_request,
     invalid_requests,
     pending_requests,
+    quarantine_request,
     read_request,
     role_models,
     write_response,
@@ -652,12 +652,7 @@ class SubagentMonitor:
         Ответить на такой запрос нельзя: write_response требует валидный id.
         Переименовываем файл, чтобы poll-цикл не повторял ошибку бесконечно.
         """
-        path = workspace / QUEUE_DIR / request_id / "request.json"
-        try:
-            path.replace(path.with_name("request.json.invalid"))
-        except OSError:
-            return False
-        return True
+        return quarantine_request(workspace, request_id)
 
     def _reject_invalid(self, workspace: Path) -> None:
         """Fail-closed на невалидные запросы (например, неизвестный тег роли).

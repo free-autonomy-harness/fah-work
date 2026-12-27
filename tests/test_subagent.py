@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,8 @@ from scripts.subagent_monitor import SubagentMonitor, load_chain_models  # noqa:
 from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,
     SubagentResponse,
+    invalid_requests,
+    quarantine_request,
     validate_request,
     validate_response,
     write_request,
@@ -180,6 +183,148 @@ class SubagentProtocolTest(unittest.TestCase):
         self.assertIn("HARNESS_WORKSPACE", SUBAGENT_HELPER_PY)
         self.assertIn(".harness-subagents", SUBAGENT_HELPER_PY)
         self.assertIn("response.json", SUBAGENT_HELPER_PY)
+
+
+class QueueSymlinkContainmentTest(unittest.TestCase):
+    """P2 №11: symlink в .harness-subagents не уводит запись/чтение наружу."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.workspace = self.root / "ws"
+        self.workspace.mkdir()
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self.queue = self.workspace / ".harness-subagents"
+        self.queue.mkdir()
+
+    def _outside_request(self) -> None:
+        (self.outside / "request.json").write_text(
+            json.dumps({
+                "id": "req-evil",
+                "type": "general",
+                "task": "secret-task-from-outside",
+                "route_id": "outside-route",
+            }),
+            encoding="utf-8",
+        )
+
+    def _evil_link(self) -> Path:
+        link = self.queue / "req-evil"
+        link.symlink_to(self.outside, target_is_directory=True)
+        return link
+
+    def test_write_response_does_not_follow_request_dir_symlink(self) -> None:
+        self._evil_link()
+        response = SubagentResponse(
+            id="req-evil", status="completed", result="written", route_id="r1"
+        )
+        with self.assertRaises(ValueError):
+            write_response(self.workspace, response)
+        self.assertFalse((self.outside / "response.json").exists())
+        self.assertFalse(list(self.outside.iterdir()))
+
+    def test_pending_requests_ignores_external_request_json(self) -> None:
+        self._evil_link()
+        self._outside_request()
+        self.assertEqual(pending_requests(self.workspace), [])
+        self.assertIsNone(read_request(self.workspace, "req-evil"))
+        self.assertIsNone(read_request(self.workspace))
+        self.assertEqual(invalid_requests(self.workspace), [])
+
+    def test_read_response_ignores_external_response_json(self) -> None:
+        self._evil_link()
+        (self.outside / "response.json").write_text(
+            json.dumps({"id": "req-evil", "status": "completed", "result": "secret"}),
+            encoding="utf-8",
+        )
+        self.assertIsNone(read_response(self.workspace, "req-evil"))
+        self.assertIsNone(read_response(self.workspace))
+
+    def test_write_request_does_not_follow_symlink(self) -> None:
+        self._evil_link()
+        request = SubagentRequest.create("general", "task")
+        # id фиксируем, чтобы попасть в symlink-каталог req-evil.
+        request.id = "req-evil"
+        with self.assertRaises(ValueError):
+            write_request(self.workspace, request)
+        self.assertFalse((self.outside / "request.json").exists())
+
+    def test_request_json_file_symlink_is_not_read_or_written_through(self) -> None:
+        folder = self.queue / "req-filelink"
+        folder.mkdir()
+        victim = self.outside / "victim.json"
+        victim.write_text("ORIGINAL", encoding="utf-8")
+        (folder / "request.json").symlink_to(victim)
+        (folder / "response.json").symlink_to(victim)
+        self.assertEqual(pending_requests(self.workspace), [])
+        broken = invalid_requests(self.workspace)
+        self.assertEqual([entry[0] for entry in broken], ["req-filelink"])
+        self.assertIsNone(read_request(self.workspace, "req-filelink"))
+        self.assertIsNone(read_response(self.workspace, "req-filelink"))
+        write_request(self.workspace, SubagentRequest(
+            id="req-filelink", type="general", task="normal",
+        ))
+        self.assertFalse((folder / "request.json").is_symlink())
+        self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL")
+        self.assertEqual(read_request(self.workspace, "req-filelink").task, "normal")
+
+    def test_root_queue_symlink_is_not_followed(self) -> None:
+        shutil.rmtree(self.queue)
+        self.queue.symlink_to(self.outside, target_is_directory=True)
+        self._outside_request()
+        self.assertEqual(pending_requests(self.workspace), [])
+        self.assertEqual(invalid_requests(self.workspace), [])
+        self.assertIsNone(read_request(self.workspace))
+        self.assertIsNone(read_response(self.workspace))
+        with self.assertRaises(ValueError):
+            write_response(self.workspace, SubagentResponse(
+                id="req-new", status="completed", result="x",
+            ))
+        with self.assertRaises(ValueError):
+            write_request(self.workspace, SubagentRequest.create("general", "t"))
+        self.assertFalse((self.outside / "response.json").exists())
+        self.assertEqual(
+            sorted(p.name for p in self.outside.iterdir()), ["request.json"]
+        )
+
+    def test_clear_and_quarantine_do_not_unlink_outside(self) -> None:
+        self._evil_link()
+        victim = self.outside / "request.json"
+        self._outside_request()
+        clear_request(self.workspace, "req-evil")
+        clear_response(self.workspace, "req-evil")
+        self.assertFalse(quarantine_request(self.workspace, "req-evil"))
+        self.assertTrue(victim.exists())
+        self.assertFalse((self.outside / "request.json.invalid").exists())
+
+    def test_normal_queue_files_still_work(self) -> None:
+        request = SubagentRequest.create("explore", "Find files", "ctx")
+        write_request(self.workspace, request)
+        self.assertEqual([r.id for r in pending_requests(self.workspace)], [request.id])
+        self.assertEqual(read_request(self.workspace, request.id).task, "Find files")
+        write_response(self.workspace, SubagentResponse(
+            id=request.id, status="completed", result="done", route_id="r1",
+        ))
+        self.assertEqual(read_response(self.workspace, request.id).result, "done")
+        clear_request(self.workspace, request.id)
+        clear_response(self.workspace, request.id)
+        self.assertEqual(pending_requests(self.workspace), [])
+        self.assertIsNone(read_response(self.workspace, request.id))
+
+    def test_monitor_run_once_ignores_symlinked_queue_entry(self) -> None:
+        self._evil_link()
+        self._outside_request()
+        monitor = SubagentMonitor(
+            workspace=self.workspace, api_key="k" * 12, models=["m/one"],
+            stats_file=None,
+        )
+        with mock.patch.object(monitor, "_call_nvidia") as call:
+            self.assertFalse(monitor.run_once())
+        call.assert_not_called()
+        self.assertFalse((self.outside / "response.json").exists())
+        self.assertTrue((self.outside / "request.json").exists())
 
 
 class SubagentStatsTest(unittest.TestCase):

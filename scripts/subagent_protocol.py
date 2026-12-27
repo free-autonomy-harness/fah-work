@@ -2,14 +2,16 @@
 """Atomic Hermes↔Harness subagent queue with route/deadline isolation."""
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 import re
+import stat
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 try:  # imported as ``scripts.subagent_protocol`` from the repo root
     from scripts.redact import redact
@@ -299,74 +301,293 @@ def validate_response(d: dict) -> None:
     _validate_response(d)
 
 
-def invalid_requests(workspace: Path) -> list[tuple[str, str, str]]:
-    """Запросы, не прошедшие валидацию: (id, route_id, ошибка).
-
-    Используется монитором, чтобы fail-closed запрос (например, с неизвестным
-    тегом роли) не молчал, а получил явный failed-ответ.
-    """
-    root = _queue(workspace)
-    if not root.exists():
-        return []
-    broken: list[tuple[str, str, str]] = []
-    for path in sorted(root.glob("req-*/request.json")):
-        request_id = path.parent.name
-        route_id = ""
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                route_id = str(raw.get("route_id") or "")
-                if raw.get("id") != request_id:
-                    # request.json должен лежать в каталоге своего id: иначе
-                    # ответ уходит в чужой каталог, а исходный запрос вечно
-                    # обрабатывается заново.
-                    raise ValueError(
-                        f"request id {raw.get('id')!r} does not match directory {request_id!r}"
-                    )
-            _validate_request(raw)
-        except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-            broken.append((request_id, route_id, str(exc)))
-    return broken
+class QueuePathError(ValueError):
+    """Очередь .harness-subagents содержит symlink/не-каталог: fail-closed."""
 
 
 def _queue(workspace: Path) -> Path:
     return workspace / QUEUE_DIR
 
 
-def _atomic_json(path: Path, payload: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(payload + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+_QUEUE_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+_SYMLINK_ERRNOS = (errno.ELOOP, errno.ENOTDIR)
+
+
+def _open_queue(workspace: Path, *, create: bool = False) -> Optional[int]:
+    """Открыть каталог очереди O_NOFOLLOW|O_DIRECTORY относительно workspace.
+
+    Symlink-корень .harness-subagents (или не-каталог) не разыменовывается:
+    при чтении возвращается None (очередь пуста), при записи — QueuePathError.
+    """
+    try:
+        ws_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if not create:
+            return None
+        os.makedirs(workspace, exist_ok=True)
+        ws_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+    except OSError:
+        if not create:
+            return None
+        raise
+    try:
+        try:
+            return os.open(QUEUE_DIR, _QUEUE_OPEN_FLAGS, dir_fd=ws_fd)
+        except FileNotFoundError:
+            if not create:
+                return None
+        except OSError as exc:
+            if create and exc.errno in _SYMLINK_ERRNOS:
+                raise QueuePathError(
+                    f"queue directory is a symlink or not a directory: {QUEUE_DIR!r}"
+                ) from None
+            if not create:
+                return None
+            raise
+        try:
+            os.mkdir(QUEUE_DIR, 0o755, dir_fd=ws_fd)
+        except FileExistsError:
+            pass
+        try:
+            return os.open(QUEUE_DIR, _QUEUE_OPEN_FLAGS, dir_fd=ws_fd)
+        except OSError as exc:
+            if exc.errno in _SYMLINK_ERRNOS:
+                raise QueuePathError(
+                    f"queue directory is a symlink or not a directory: {QUEUE_DIR!r}"
+                ) from None
+            raise
+    finally:
+        os.close(ws_fd)
+
+
+def _open_request_dir(queue_fd: int, request_id: str, *, create: bool) -> Optional[int]:
+    """Открыть req-каталог O_NOFOLLOW|O_DIRECTORY; symlink не разыменовывается."""
+    try:
+        return os.open(request_id, _QUEUE_OPEN_FLAGS, dir_fd=queue_fd)
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            os.mkdir(request_id, 0o755, dir_fd=queue_fd)
+        except FileExistsError:
+            pass
+        try:
+            return os.open(request_id, _QUEUE_OPEN_FLAGS, dir_fd=queue_fd)
+        except OSError as exc:
+            if exc.errno in _SYMLINK_ERRNOS:
+                raise QueuePathError(
+                    f"queue entry is a symlink or not a directory: {request_id!r}"
+                ) from None
+            raise
+    except OSError as exc:
+        if exc.errno in _SYMLINK_ERRNOS:
+            if create:
+                raise QueuePathError(
+                    f"queue entry is a symlink or not a directory: {request_id!r}"
+                ) from None
+            return None
+        raise
+
+
+def _read_json_at(dir_fd: int, name: str) -> Any:
+    """Прочитать JSON из name относительно dir_fd без разыменования symlink."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {name}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def _atomic_json_at(dir_fd: int, name: str, payload: str) -> None:
+    """tmp+replace через dir_fd: O_NOFOLLOW на tmp, replace не следует symlink."""
+    stem, _ext = os.path.splitext(name)
+    tmp = f"{stem}.tmp"
+    data = (payload + "\n").encode("utf-8")
+    fd = os.open(
+        tmp,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o644,
+        dir_fd=dir_fd,
+    )
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "short write")
+            view = view[written:]
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
+def _iter_request_ids(queue_fd: int) -> list[str]:
+    try:
+        names = sorted(os.listdir(queue_fd))
+    except OSError:
+        return []
+    return [name for name in names if name.startswith("req-")]
+
+
+def invalid_requests(workspace: Path) -> list[tuple[str, str, str]]:
+    """Запросы, не прошедшие валидацию: (id, route_id, ошибка).
+
+    Используется монитором, чтобы fail-closed запрос (например, с неизвестным
+    тегом роли) не молчал, а получил явный failed-ответ.
+    """
+    try:
+        queue_fd = _open_queue(workspace)
+    except OSError:
+        return []
+    if queue_fd is None:
+        return []
+    broken: list[tuple[str, str, str]] = []
+    try:
+        for request_id in _iter_request_ids(queue_fd):
+            try:
+                dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+            except OSError:
+                continue
+            if dir_fd is None:
+                continue
+            route_id = ""
+            try:
+                try:
+                    raw = _read_json_at(dir_fd, "request.json")
+                except FileNotFoundError:
+                    continue
+                if isinstance(raw, dict):
+                    route_id = str(raw.get("route_id") or "")
+                    if raw.get("id") != request_id:
+                        # request.json должен лежать в каталоге своего id: иначе
+                        # ответ уходит в чужой каталог, а исходный запрос вечно
+                        # обрабатывается заново.
+                        raise ValueError(
+                            f"request id {raw.get('id')!r} does not match directory {request_id!r}"
+                        )
+                _validate_request(raw)
+            except (OSError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+                broken.append((request_id, route_id, str(exc)))
+            finally:
+                os.close(dir_fd)
+    finally:
+        os.close(queue_fd)
+    return broken
+
+
+def quarantine_request(workspace: Path, request_id: str) -> bool:
+    """Переименовать request.json -> request.json.invalid через dir_fd.
+
+    Не следует symlink-компонентам: symlink-каталог/подменённый родитель
+    дают False, цель ссылки не затрагивается.
+    """
+    try:
+        queue_fd = _open_queue(workspace)
+    except OSError:
+        return False
+    if queue_fd is None:
+        return False
+    try:
+        dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+    except OSError:
+        dir_fd = None
+    finally:
+        os.close(queue_fd)
+    if dir_fd is None:
+        return False
+    try:
+        os.replace(
+            "request.json", "request.json.invalid",
+            src_dir_fd=dir_fd, dst_dir_fd=dir_fd,
+        )
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
+    return True
 
 
 def write_request(workspace: Path, request: SubagentRequest) -> None:
     _validate_id(request.id)
-    _atomic_json(_queue(workspace) / request.id / "request.json", request.to_json())
+    queue_fd = _open_queue(workspace, create=True)
+    if queue_fd is None:
+        raise QueuePathError(f"cannot create queue directory: {QUEUE_DIR!r}")
+    try:
+        dir_fd = _open_request_dir(queue_fd, request.id, create=True)
+        if dir_fd is None:
+            raise QueuePathError(f"cannot create queue entry: {request.id!r}")
+        try:
+            _atomic_json_at(dir_fd, "request.json", request.to_json())
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(queue_fd)
 
 
 def pending_requests(workspace: Path) -> list[SubagentRequest]:
-    root = _queue(workspace)
-    if not root.exists():
+    try:
+        queue_fd = _open_queue(workspace)
+    except OSError:
+        return []
+    if queue_fd is None:
         return []
     requests = []
-    for path in sorted(root.glob("req-*/request.json")):
-        try:
-            requests.append(_validate_request(json.loads(path.read_text(encoding="utf-8"))))
-        except (OSError, json.JSONDecodeError, ValueError, RecursionError):
-            continue
+    try:
+        for request_id in _iter_request_ids(queue_fd):
+            try:
+                dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+            except OSError:
+                continue
+            if dir_fd is None:
+                continue
+            try:
+                requests.append(_validate_request(_read_json_at(dir_fd, "request.json")))
+            except (OSError, json.JSONDecodeError, ValueError, RecursionError):
+                continue
+            finally:
+                os.close(dir_fd)
+    finally:
+        os.close(queue_fd)
     return requests
 
 
 def read_request(workspace: Path, request_id: str = "") -> Optional[SubagentRequest]:
     if request_id:
-        path = _queue(workspace) / _validate_id(request_id) / "request.json"
-        if not path.exists():
+        _validate_id(request_id)
+        try:
+            queue_fd = _open_queue(workspace)
+        except OSError:
+            return None
+        if queue_fd is None:
             return None
         try:
-            return _validate_request(json.loads(path.read_text(encoding="utf-8")))
+            dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+        except OSError:
+            dir_fd = None
+        finally:
+            os.close(queue_fd)
+        if dir_fd is None:
+            return None
+        try:
+            return _validate_request(_read_json_at(dir_fd, "request.json"))
         except (OSError, json.JSONDecodeError, ValueError, RecursionError):
             return None
+        finally:
+            os.close(dir_fd)
     pending = pending_requests(workspace)
     return pending[0] if pending else None
 
@@ -382,27 +603,96 @@ def write_response(workspace: Path, response: SubagentResponse) -> None:
     _validate_id(response.id)
     if response.error:
         response.error = redact(response.error)
-    _atomic_json(_queue(workspace) / response.id / "response.json", response.to_json())
+    queue_fd = _open_queue(workspace, create=True)
+    if queue_fd is None:
+        raise QueuePathError(f"cannot create queue directory: {QUEUE_DIR!r}")
+    try:
+        dir_fd = _open_request_dir(queue_fd, response.id, create=True)
+        if dir_fd is None:
+            raise QueuePathError(f"cannot create queue entry: {response.id!r}")
+        try:
+            _atomic_json_at(dir_fd, "response.json", response.to_json())
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(queue_fd)
 
 
 def read_response(workspace: Path, request_id: str = "") -> Optional[SubagentResponse]:
-    paths = (
-        [_queue(workspace) / _validate_id(request_id) / "response.json"]
-        if request_id else sorted(_queue(workspace).glob("req-*/response.json"))
-    )
-    for path in reversed(paths):
-        if not path.exists():
-            continue
+    if request_id:
+        _validate_id(request_id)
         try:
-            return _validate_response(json.loads(path.read_text(encoding="utf-8")))
+            queue_fd = _open_queue(workspace)
+        except OSError:
+            return None
+        if queue_fd is None:
+            return None
+        try:
+            dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+        except OSError:
+            dir_fd = None
+        finally:
+            os.close(queue_fd)
+        if dir_fd is None:
+            return None
+        try:
+            return _validate_response(_read_json_at(dir_fd, "response.json"))
         except (OSError, json.JSONDecodeError, ValueError, RecursionError):
-            continue
+            return None
+        finally:
+            os.close(dir_fd)
+    try:
+        queue_fd = _open_queue(workspace)
+    except OSError:
+        return None
+    if queue_fd is None:
+        return None
+    try:
+        for request_id in reversed(_iter_request_ids(queue_fd)):
+            try:
+                dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+            except OSError:
+                continue
+            if dir_fd is None:
+                continue
+            try:
+                return _validate_response(_read_json_at(dir_fd, "response.json"))
+            except (OSError, json.JSONDecodeError, ValueError, RecursionError):
+                continue
+            finally:
+                os.close(dir_fd)
+    finally:
+        os.close(queue_fd)
     return None
+
+
+def _unlink_in_request(workspace: Path, request_id: str, name: str) -> None:
+    try:
+        queue_fd = _open_queue(workspace)
+    except OSError:
+        return
+    if queue_fd is None:
+        return
+    try:
+        dir_fd = _open_request_dir(queue_fd, request_id, create=False)
+    except OSError:
+        dir_fd = None
+    finally:
+        os.close(queue_fd)
+    if dir_fd is None:
+        return
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 def clear_request(workspace: Path, request_id: str = "") -> None:
     if request_id:
-        (_queue(workspace) / _validate_id(request_id) / "request.json").unlink(missing_ok=True)
+        _validate_id(request_id)
+        _unlink_in_request(workspace, request_id, "request.json")
         return
     request = read_request(workspace)
     if request:
@@ -411,7 +701,8 @@ def clear_request(workspace: Path, request_id: str = "") -> None:
 
 def clear_response(workspace: Path, request_id: str = "") -> None:
     if request_id:
-        (_queue(workspace) / _validate_id(request_id) / "response.json").unlink(missing_ok=True)
+        _validate_id(request_id)
+        _unlink_in_request(workspace, request_id, "response.json")
         return
     response = read_response(workspace)
     if response:
