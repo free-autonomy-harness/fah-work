@@ -57,11 +57,21 @@ import os
 import sys
 
 args = sys.argv[1:]
+# P3: токен не должен быть в argv curl -- тест сверяет записанный argv.
+argv_log = os.environ.get("FAKE_CURL_ARGV")
+if argv_log:
+    with open(argv_log, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(args) + "\\n")
 out = None
 url = None
 index = 0
 while index < len(args):
     arg = args[index]
+    if arg == "-K":
+        # Конфиг заголовков идёт stdin'ом (-K -): вычитываем его, как curl.
+        sys.stdin.read()
+        index += 2
+        continue
     if arg == "-o":
         out = args[index + 1]
         index += 2
@@ -134,6 +144,7 @@ class PushGateE2E(unittest.TestCase):
         curl.write_text(FAKE_CURL, encoding="utf-8")
         curl.chmod(0o755)
 
+        self.curl_argv_log = self.root / "curl-argv.jsonl"
         self.default_env = {
             "PATH": f"{self.fakebin}:{os.environ['PATH']}",
             "RUNNER_TEMP": str(self.runner_temp),
@@ -147,6 +158,7 @@ class PushGateE2E(unittest.TestCase):
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.file://{self.remote}.insteadOf",
             "GIT_CONFIG_VALUE_0": f"https://github.com/{REPO}.git",
+            "FAKE_CURL_ARGV": str(self.curl_argv_log),
             "FAKE_PR_JSON": json.dumps(
                 {"state": "open", "head": {"sha": self.old_head, "ref": BRANCH}}
             ),
@@ -199,6 +211,13 @@ class PushGateE2E(unittest.TestCase):
         verify = self.run_step("Verify push target ref")
         self.assertEqual(verify.returncode, 0, verify.stderr)
         self.assertIn("push ref verified", verify.stdout)
+        # P3: TASK_TOKEN не попадает в argv ни одного вызова curl (ранний и
+        # финальный verify) -- только в stdin конфига (-K -).
+        argv_lines = self.curl_argv_log.read_text(encoding="utf-8").splitlines()
+        self.assertGreaterEqual(len(argv_lines), 4)
+        for line in argv_lines:
+            self.assertNotIn(TOKEN, line)
+            self.assertIn("-K", json.loads(line))
 
         push = self.run_step("Push new head (PR kinds)")
         self.assertEqual(push.returncode, 0, push.stderr)
