@@ -3316,6 +3316,163 @@ class ChainTest(unittest.TestCase):
             self.assertNotIn(key, body)
             self.assertIn("***", body)
 
+    def test_write_route_outputs_does_not_follow_symlink(self) -> None:
+        """P1: out_dir доступен недоверенному контейнеру (/out).
+
+        Симлинк route-r.log -> victim не должен привести к записи в цель:
+        цель остаётся нетронутой, а на месте записи появляется обычный файл
+        с логом маршрута (та же защита, что у hermes-logs #145).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            victim = root / "victim"
+            victim.write_text("ORIG\n", encoding="utf-8")
+            (out / "route-r.log").symlink_to(victim)
+            summary = run_chain.write_route_outputs(
+                out, "r",
+                stdout="the final answer",
+                stderr="err text",
+                events=[],
+                secrets=[],
+            )
+            self.assertIn("the final answer", summary)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIG\n")
+            self.assertFalse((out / "route-r.log").is_symlink())
+            log_text = (out / "route-r.log").read_text(encoding="utf-8")
+            self.assertIn("err text", log_text)
+            self.assertIn("the final answer", log_text)
+
+    def test_write_route_outputs_all_names_do_not_follow_symlinks(self) -> None:
+        """jsonl/answer/log: все три файла маршрута пишутся без симлинков."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            victim = root / "victim"
+            victim.write_text("ORIG\n", encoding="utf-8")
+            for name in ("route-r.jsonl", "route-r-answer.md", "route-r.log"):
+                (out / name).symlink_to(victim)
+            run_chain.write_route_outputs(
+                out, "r",
+                stdout=json.dumps({"type": "result", "text": "done"}),
+                stderr="",
+                events=[{"type": "result", "text": "done"}],
+                secrets=[],
+            )
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIG\n")
+            for name in ("route-r.jsonl", "route-r-answer.md", "route-r.log"):
+                self.assertFalse((out / name).is_symlink(), name)
+            self.assertIn("done", (out / "route-r-answer.md").read_text(encoding="utf-8"))
+
+    def test_write_route_outputs_replaces_fifo_without_hanging(self) -> None:
+        """FIFO на месте лога не вешает open() и не остаётся в артефакте."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            os.mkfifo(out / "route-r.log")
+            run_chain.write_route_outputs(
+                out, "r", stdout="", stderr="err", events=[], secrets=[],
+            )
+            self.assertFalse(stat.S_ISFIFO((out / "route-r.log").lstat().st_mode))
+            self.assertIn("err", (out / "route-r.log").read_text(encoding="utf-8"))
+
+    def test_handoff_decision_meta_orchestrator_do_not_follow_symlinks(self) -> None:
+        """handoff.json/decision.md/meta.json/orchestrator.json не следуют ссылке."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            run_chain.reset_workspace(base, workspace)
+            (workspace / "README.md").write_text("changed\n", encoding="utf-8")
+            victim = root / "victim"
+            victim.write_text("ORIG\n", encoding="utf-8")
+            names = ("handoff.json", "decision.md", "meta.json", "orchestrator.json")
+            for name in names:
+                (out / name).symlink_to(victim)
+            handoff = run_chain.build_handoff(
+                base, workspace, out,
+                [{"kind": "route", "route": "x", "model": "m", "exit": 1}],
+            )
+            self.assertTrue(handoff["changed_files"])
+            run_chain.record_orchestrator(out, {"type": "review", "status": "completed"})
+            run_chain._write_out_text(out / "decision.md", "DECISION: own_version\n")
+            run_chain._harness2_write_json(out / "meta.json", {"status": "success"})
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIG\n")
+            for name in names:
+                self.assertFalse((out / name).is_symlink(), name)
+                self.assertTrue((out / name).is_file(), name)
+            self.assertIn("DECISION", (out / "decision.md").read_text(encoding="utf-8"))
+            self.assertEqual(
+                json.loads((out / "meta.json").read_text(encoding="utf-8"))["status"],
+                "success",
+            )
+            self.assertEqual(
+                json.loads((out / "orchestrator.json").read_text(encoding="utf-8"))[-1]["type"],
+                "review",
+            )
+
+    def test_main_fatal_meta_does_not_follow_symlink(self) -> None:
+        """main() на fatal-ветке пишет meta.json безопасно (без симлинка)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            victim = root / "victim"
+            victim.write_text("ORIG\n", encoding="utf-8")
+            (out / "meta.json").symlink_to(victim)
+            # Неверный --chain валит _main до вызовов моделей.
+            bad_chain = root / "chain.json"
+            bad_chain.write_text("[]", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = run_chain.main([
+                    "--chain", str(bad_chain), "--prompt", "p",
+                    "--base", str(root), "--workspace", str(root / "ws"),
+                    "--out", str(out), "--target", "sandbox",
+                    "--issue", "1", "--base-sha", "a" * 40,
+                ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIG\n")
+            self.assertFalse((out / "meta.json").is_symlink())
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "failed")
+
+    def test_copy_out_file_refuses_symlink_source(self) -> None:
+        """Копирование usage/patch из out_dir не читает симлинк на файл хоста."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            victim = root / "victim"
+            victim.write_text("secret host content\n", encoding="utf-8")
+            source = out / "usage-r.json"
+            source.symlink_to(victim)
+            with self.assertRaises(OSError):
+                run_chain._copy_out_file(source, out / "usage.json")
+            self.assertFalse((out / "usage.json").exists())
+
+    def test_write_out_bytes_replaces_regular_file_atomically(self) -> None:
+        """Нормальная запись: обычный файл перезаписывается, tmp не остаётся."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            target = out / "meta.json"
+            target.write_text("old", encoding="utf-8")
+            run_chain._write_out_text(target, "new\n")
+            self.assertEqual(target.read_text(encoding="utf-8"), "new\n")
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["meta.json"])
+
     def test_partial_disabled_routes(self) -> None:
         # Test that partial disabled routes still work
         chain = [
