@@ -23,6 +23,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+try:  # imported as ``scripts.select_lesson_run`` from the repo root
+    from scripts.redact import redact
+except ImportError:  # pragma: no cover - direct script execution
+    from redact import redact
+
 GITHUB_API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 DEFAULT_WORKFLOW = "agent.yml"
@@ -52,7 +57,11 @@ class GitHubAPI:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")[:300]
+            # Тело ответа GitHub внешнее (может отражать untrusted-данные или
+            # значение токена) — в сообщение только через redact().
+            # redact ДО усечения: секрет на границе 300-го символа не должен
+            # оставить сырой префикс в сообщении.
+            body = redact(exc.read().decode("utf-8", "replace"))[:300]
             raise SelectionError(
                 f"GitHub API GET {path} failed: HTTP {exc.code}: {body}"
             ) from exc
