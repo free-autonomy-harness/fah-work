@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -147,7 +148,7 @@ def _read_error_detail(exc: urllib.error.HTTPError) -> str:
                 break
             chunks.append(chunk)
             total += len(chunk)
-    except OSError:
+    except (OSError, http.client.HTTPException):
         pass
     return b"".join(chunks).decode("utf-8", "replace")
 

@@ -661,6 +661,11 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
                 fetch_issue.api_get("/repos/o/r/issues/1", secret)
         message = str(ctx.exception)
         self.assertNotIn(secret, message)
+        # Срез 300 режет секрет на offset 290: при redact ПОСЛЕ среза в
+        # сообщении останется «ghp_wwwwww» без полного секрета и без «***».
+        # Поэтому проверяем и маркер, и отсутствие префикса секрета.
+        self.assertIn("***", message)
+        self.assertNotIn(secret[:12], message)
 
     def test_urlerror_reason_redacted(self) -> None:
         secret = "ghp_" + "e" * 36
