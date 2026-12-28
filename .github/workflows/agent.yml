@@ -352,8 +352,9 @@ jobs:
         with:
           repository: ${{ format('{0}/fah-shell', github.repository_owner) }}
           # Закреплённый SHA fah-shell main: candidate_report.py + его
-          # зависимость scripts/ab_support.py. Обновлять вместе с fah-shell.
-          ref: 46101fd3e98fa296dd964e2201c874a1229c5d3d
+          # зависимость scripts/ab_support.py. Контракт решений —
+          # DECISIONS = ("own_version",). Обновлять вместе с fah-shell.
+          ref: c46220ee1a94cb3619acda31d0e5c3885c96545d
           token: ${{ steps.shell-token.outputs.token }}
           path: fah-shell
           persist-credentials: false

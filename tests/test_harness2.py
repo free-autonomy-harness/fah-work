@@ -327,6 +327,26 @@ class DecisionParseTest(unittest.TestCase):
         parsed = harness2.parse_decision("DECISION: own_version # trailing words")
         self.assertEqual(parsed.decision, "own_version")
 
+    def test_declared_contract_is_own_version_only(self) -> None:
+        # The agent workflow pins fah-shell candidate_report.py to a commit
+        # whose DECISIONS contract is ("own_version",). The work-side mirror
+        # must match so the bench never rejects the assembler contract, and
+        # the retired A|B|MERGED|REWRITTEN values stay unsupported data.
+        self.assertEqual(harness2.DECISIONS, ("own_version",))
+        for stale in ("A", "B", "MERGED", "REWRITTEN"):
+            with self.subTest(stale=stale):
+                parsed = harness2.parse_decision(f"DECISION: {stale}")
+                self.assertIsNone(parsed.decision)
+                self.assertTrue(
+                    any(
+                        note.startswith(
+                            f"unsupported DECISION value: {stale}"
+                        )
+                        for note in parsed.notes
+                    ),
+                    parsed.notes,
+                )
+
 
 class RankingTest(unittest.TestCase):
     def test_verify_pass_beats_fail(self) -> None:
