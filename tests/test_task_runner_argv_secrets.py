@@ -35,6 +35,7 @@ FAKE_PYTHON = '''\
 import json
 import os
 import sys
+import time
 
 if len(sys.argv) > 1 and sys.argv[1] == "-":
     program = sys.stdin.read()
@@ -44,11 +45,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "-":
             "monitor_api_key": os.environ.get("MONITOR_API_KEY"),
             "program_has_api_key_substitution": "--api-key" in program,
         }) + "\\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     # Обёртка монитора реально живёт весь poll-цикл до SIGTERM от
-    # cleanup_monitor EXIT. Без ожидания быстрый run_chain (no-op здесь)
-    # позволял шагу завершиться и убить обёртку до записи py.log — флаки.
+    # cleanup_monitor EXIT. Ждём SIGTERM, как настоящий монитор: шаг не
+    # может завершиться и убить обёртку раньше записи py.log (раньше здесь
+    # была гонка с мгновенным выходом -> FileNotFoundError: py.log).
     import signal
-    import time
 
     stop = {"flag": False}
 
@@ -56,16 +59,23 @@ if len(sys.argv) > 1 and sys.argv[1] == "-":
         stop["flag"] = True
 
     signal.signal(signal.SIGTERM, _stop)
-    deadline = time.monotonic() + 5.0
-    while not stop["flag"] and time.monotonic() < deadline:
+    while not stop["flag"]:
         time.sleep(0.02)
+    sys.exit(0)
 else:
-    # run_chain.py в реальности работает долго; мгновенный no-op позволял
-    # шагу завершиться и trap cleanup_monitor EXIT убить фоновую обёртку
-    # раньше, чем она запишет py.log. Короткая пауза убирает гонку.
-    import time
-
-    time.sleep(0.5)
+    # run_chain.py (no-op заглушка): монитор стартует в фоне, поэтому ждём,
+    # пока в py.log появится полная строка (flush/fsync в обёртке), с
+    # ограниченным таймаутом — без фиксированной паузы-гонки.
+    log_path = os.environ["FAKE_PY_LOG"]
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        try:
+            with open(log_path, "rb") as handle:
+                if b"\\n" in handle.read():
+                    break
+        except FileNotFoundError:
+            pass
+        time.sleep(0.01)
 sys.exit(0)
 '''
 
@@ -218,6 +228,7 @@ class MonitorStepFunctionalTest(unittest.TestCase):
             text=True,
             env=merged,
             check=False,
+            timeout=30,
         )
 
     def logged(self) -> list[dict]:
