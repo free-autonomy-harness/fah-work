@@ -91,6 +91,12 @@ MAX_EXTRACTED_FILE_BYTES = 16 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 32 * 1024 * 1024
 MAX_EXTRACTED_FILES = 300
 
+# Капы HTTP-ответов (не-raw GitHub JSON, NIM JSON и тела ошибок): сервер не
+# может заставить клиент материализовать в памяти произвольный объём.
+MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
+MAX_NIM_BODY_BYTES = 4_000_000
+MAX_HTTP_ERROR_BYTES = 64 * 1024
+
 # Высоконадёжные маркеры секретов (те же, что в core/scripts/common.py):
 # env-независимые — секрет мог прийти из чужого лога и не быть в окружении.
 SECRET_VALUE_RES = (
@@ -123,7 +129,7 @@ def _truncate(text: str, limit: int) -> str:
 
 
 # ------------------------------------------------------------------- zip caps
-def _read_limited(resp: Any, limit: int) -> bytes:
+def _read_limited(resp: Any, limit: int, *, what: str = "artifact zip") -> bytes:
     """Прочитать ответ потоком не больше ``limit`` байт (fail-closed).
 
     Content-Length проверяется до чтения (если заголовок есть), затем тело
@@ -138,7 +144,7 @@ def _read_limited(resp: Any, limit: int) -> bytes:
             declared_int = None
         if declared_int is not None and declared_int > limit:
             raise ExtractError(
-                f"artifact zip declares {declared_int} bytes (limit {limit})"
+                f"{what} declares {declared_int} bytes (limit {limit})"
             )
     chunks: list[bytes] = []
     total = 0
@@ -148,9 +154,27 @@ def _read_limited(resp: Any, limit: int) -> bytes:
             break
         total += len(chunk)
         if total > limit:
-            raise ExtractError(f"artifact zip exceeds {limit} bytes")
+            raise ExtractError(f"{what} exceeds {limit} bytes")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _read_error_detail(exc: urllib.error.HTTPError) -> str:
+    """Тело HTTP-ошибки: не больше ``MAX_HTTP_ERROR_BYTES`` байт.
+    Ошибка чтения/кап не должны прятать сам HTTP-статус (fail-closed detail).
+    """
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < MAX_HTTP_ERROR_BYTES:
+            chunk = exc.read(min(1 << 15, MAX_HTTP_ERROR_BYTES - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except Exception:  # noqa: BLE001 — диагностика не важнее статуса ошибки
+        pass
+    return b"".join(chunks).decode("utf-8", "replace")
 
 
 def _is_symlink_entry(info: zipfile.ZipInfo) -> bool:
@@ -266,13 +290,19 @@ class GitHubAPI:
                 payload = (
                     _read_limited(resp, MAX_ARTIFACT_ZIP_BYTES)
                     if raw
-                    else resp.read()
+                    else _read_limited(
+                        resp, MAX_HTTP_BODY_BYTES, what="GitHub API response"
+                    )
                 )
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
-            raise ExtractError(f"GitHub API {exc.code} for {url}: {detail[:300]}") from exc
+            detail = _read_error_detail(exc)
+            raise ExtractError(
+                f"GitHub API {exc.code} for {url}: {redact_text(detail)[:300]}"
+            ) from exc
         except urllib.error.URLError as exc:
-            raise ExtractError(f"GitHub API unavailable for {url}: {exc.reason}") from exc
+            raise ExtractError(
+                f"GitHub API unavailable for {url}: {redact_text(str(exc.reason))}"
+            ) from exc
         if raw:
             return payload
         if not payload:
@@ -280,7 +310,9 @@ class GitHubAPI:
         try:
             return json.loads(payload)
         except json.JSONDecodeError as exc:
-            raise ExtractError(f"invalid JSON from {url}: {payload[:200]!r}") from exc
+            raise ExtractError(
+                f"invalid JSON from {url}: {redact_text(repr(payload[:200]))}"
+            ) from exc
 
     def get_run(self, repo: str, run_id: str) -> dict[str, Any]:
         run = self._request("GET", f"/repos/{repo}/actions/runs/{run_id}")
@@ -595,12 +627,18 @@ def post_json(
     )
     try:
         with _opener.open(req, timeout=timeout) as resp:
-            data = json.loads(resp.read(4_000_000))
+            data = json.loads(
+                _read_limited(resp, MAX_NIM_BODY_BYTES, what="NVIDIA API response")
+            )
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
-        raise ExtractError(f"NVIDIA API {exc.code}: {detail}") from exc
+        detail = _read_error_detail(exc)
+        raise ExtractError(
+            f"NVIDIA API {exc.code}: {redact_text(detail)[:300]}"
+        ) from exc
     except urllib.error.URLError as exc:
-        raise ExtractError(f"NVIDIA API unavailable: {exc.reason}") from exc
+        raise ExtractError(
+            f"NVIDIA API unavailable: {redact_text(str(exc.reason))}"
+        ) from exc
     except json.JSONDecodeError as exc:
         raise ExtractError(f"NVIDIA API returned invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
@@ -1071,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
             structured_memory_dir=args.structured_memory_dir,
         )
     except ExtractError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact_text(str(exc))}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
