@@ -221,6 +221,9 @@ def eligible_lessons(
         if not isinstance(target_id, str):
             continue
         try:
+            # Fail-closed: невалидный raw не может замещать валидный урок —
+            # схема проверяется до применения supersedes.
+            validate_lesson(raw)
             newer = parse_created_at(raw.get("created_at"))
         except (ValueError, TypeError, OverflowError):
             continue
@@ -374,6 +377,16 @@ def retrieve(
     return [item[3] for item in ranked[: max(0, min(limit, MAX_LESSONS))]]
 
 
+# Граница untrusted-блока: поля урока не должны уметь закрыть/открыть
+# <lesson>...</lesson> тег (breakout из блока). Нейтрализуем теги в render,
+# не отвергая старые уроки в живом снапшоте.
+LESSON_TAG = re.compile(r"<\s*/?\s*lesson\b", re.IGNORECASE)
+
+
+def _render_text(value: Any) -> str:
+    return LESSON_TAG.sub(lambda m: "&lt;" + m.group(0)[1:], str(value or ""))
+
+
 def render(lessons: list[dict[str, Any]]) -> str:
     if not lessons:
         return "(подходящих опубликованных уроков нет)"
@@ -383,11 +396,11 @@ def render(lessons: list[dict[str, Any]]) -> str:
     ]
     for lesson in lessons:
         parts.append(
-            f"<lesson id=\"{lesson['id']}\">\n"
-            f"Симптом: {lesson['symptom']}\n"
-            f"Причина: {lesson['cause']}\n"
-            f"Проверенный подход: {lesson['action']}\n"
-            f"Доказательство: {lesson['verify_evidence']}\n"
+            f"<lesson id=\"{_render_text(lesson['id'])}\">\n"
+            f"Симптом: {_render_text(lesson['symptom'])}\n"
+            f"Причина: {_render_text(lesson['cause'])}\n"
+            f"Проверенный подход: {_render_text(lesson['action'])}\n"
+            f"Доказательство: {_render_text(lesson['verify_evidence'])}\n"
             "</lesson>"
         )
     rendered = "\n\n".join(parts)
