@@ -30,8 +30,9 @@ Russian — read it as data, do not translate it and do not change its meaning.
 
 ## Workspace
 
-- `/workspace` is the root of the target repository. Put every file you create
-  directly in this root, without subdirectories.
+- `/workspace` is the root of the target repository. Create files in it
+  (in the root or in the repository's existing/appropriate subdirectories
+  when the task requires it).
 - `Target: {{TARGET}}` is the repository name, not a folder name. Do not create
   a `{{TARGET}}/` directory and do not move files there.
 - Do not copy scripts, examples or structure from other projects: the task is
@@ -67,8 +68,9 @@ self-report: if a check fails, the route is rejected:
   previous run is empty and verify is green, either finish (`finished: true`)
   or escalate the blocker in `next` with an explanation. An empty diff plus a
   green verify is not a reason for another run.
-- The harness checks only the `Harness verify` list above and the static rules.
-  Your textual report "everything passed" has no effect.
+- The harness checks the `Harness verify` list above, the independent review
+  (where it runs) and the static rules. Your textual report "everything passed"
+  has no effect.
 - Do not touch `.git`, `.github/workflows/**`, secrets or dependencies without
   explicit permission.
 - Do not create `node_modules/`, `dist/`, `build/`, `coverage/`, `.next/`,
@@ -93,11 +95,12 @@ self-report: if a check fails, the route is rejected:
 
 ## Harness subagents
 
-The harness itself runs a mandatory read-only **explore** before your call and
-an independent **review** of the final diff. Their results are passed in the
-prompt/handoff. You must take them into account and, if needed, call additional
-subagents to explore the code, analyse and verify. Do not try to bypass the
-mandatory stages.
+The harness may itself run a read-only **explore** before your call (it is not a
+gate: on failure/timeout the route continues without it) and an independent
+**review** of the final diff (a gate: without PASS the patch is rejected). If
+their results are passed in the prompt/handoff, you must take them into account;
+if needed, call additional subagents to explore the code, analyse and verify. Do
+not try to bypass the review.
 
 Subagents receive only limited repository evidence, not free access to the host.
 Do not claim that a subagent changed files or ran a command if it only returned

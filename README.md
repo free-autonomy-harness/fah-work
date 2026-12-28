@@ -17,7 +17,9 @@
    ставит `harness:active`, запускает `work / agent` в `fah-work`.
 3. **Agent** (`work / agent`, **здесь**) — модель в Docker читает issue и
    накопленный state, пишет код, собирает патч в артефакт `harness-output`.
-   Обязательные read-only explore и independent review до и после изменений.
+   Read-only explore до вызова (не гейт: при сбое маршрут идёт без него) и
+   independent review итогового diff после изменений (в обычном контуре —
+   обязательный гейт PASS).
 4. **Publish** (`fah-core / publish`) — применяет патч к чистому clone на
    `base_sha`, прогоняет guard + verify, создаёт PR в target-репо.
 5. **Checks / merge / deploy** — `harness/verify`, `external/verify` (из
@@ -71,9 +73,10 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   чужим. Явный allowlist секретов вместо дампа `secrets` (A-37, work#141):
   `task-runner.yml` принимает `NVIDIA_API_KEY` + нечётные `_1.._15` (Q1) и
   `SUBQ_API_KEY` + `_2.._16`, в логи/outputs идёт только имя ключа.
-  `review-fix` резолвит слот как task-режим `agent.yml` (work#156):
+  `review-fix` резолвит слот сам (work#156, зеркало прежнего `agent.yml`):
   `NVIDIA_API_KEY_<slot>` (slot 1, `HARNESS_KEY_SLOTS`), legacy одиночный
-  ключ — только при `slots=1`.
+  ключ — только при `slots=1`; task-режим `agent.yml` с work#148 выбирает
+  ключ Q1-селектором (`needs.plan.outputs.nvidia_key_secret`).
 - **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
   mistral для FreeLLMAPI-роутера и provider-smoke); прямой провайдер mistral
   поддержан в `run_chain.py`, но в боевой цепочке маршрута нет.
@@ -171,7 +174,7 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 | `scripts/structured_memory.py`, `memory/playbook.md` | память агента (shadow / playbook / retrieved) |
 | `.github/workflows/agent.yml` | `work / agent` (issue-режим; task-режим делегирует в `task-runner.yml`) |
 | `.github/workflows/task-runner.yml` | общий reusable-прогон по JSON task-spec: checkout exact head, prompt, цепочка, gitleaks, push только PR-head; allowlist ключей A-37, Harness² env |
-| `.github/workflows/review-fix.yml` | review-fix по `repository_dispatch` от merger'а: режимы validate/run, прогон делегирует в `task-runner.yml` (слот ключа work#156) |
+| `.github/workflows/review-fix.yml` | review-fix по `repository_dispatch` от merger'а: режимы validate/run, прогон делегирует в `task-runner.yml` (слот ключа work#156: `NVIDIA_API_KEY_<slot>`) |
 | `.github/workflows/lessons-extract.yml` | урок из артефакта успешного `work / agent` (Q2-ключ) → `draft.json`/`facts.json`, dispatch `lessons-extract-ready` в `fah-shell / memory-publish` |
 | `.github/workflows/check-models.yml` | smoke маршрутов `scripts/model_chain*.json` (`preflight`/`full`) |
 | `.github/workflows/cost-report.yml`, `scripts/cost_report.py` | пересчёт стоимости прогона в issue (операционно; основной путь — `notify`) |
