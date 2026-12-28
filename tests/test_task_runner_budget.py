@@ -94,13 +94,16 @@ class TaskRunnerChainBudgetTest(unittest.TestCase):
         # единственного места старта subagent_monitor. Explore/subagent
         # запросы никто не обрабатывал, все review-fix умирали по deadline.
         script = self.steps["chain_noissue"]["run"]
-        self.assertIn("subagent_monitor.py", script)
+        # P2 №12: монитор запускается обёрткой `python3 -` через heredoc-stdin
+        # (ключ из env, --api-key внутри интерпретатора), а не прямым путём
+        # к subagent_monitor.py с ключом в argv.
+        self.assertIn("from scripts import subagent_monitor", script)
         self.assertIn("--workspace", script)
         self.assertIn("trap cleanup_monitor EXIT", script)
         self.assertIn("python3 work/scripts/run_chain.py", script)
         # Монитор стартует строго до run_chain.
         self.assertLess(
-            script.index("subagent_monitor.py"),
+            script.index("from scripts import subagent_monitor"),
             script.index("python3 work/scripts/run_chain.py"),
         )
 

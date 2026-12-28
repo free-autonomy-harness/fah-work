@@ -451,13 +451,17 @@ jobs:
           api_base="https://api.github.com/repos/${REPO}"
           pr_json="${RUNNER_TEMP}/pr-${PR}-early.json"
           repo_json="${RUNNER_TEMP}/repo-early.json"
-          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+          # P3: токен не в argv curl (виден в /proc/<pid>/cmdline) -- конфиг
+          # заголовка идёт через stdin (-K -), в argv только несекретный URL.
+          if ! printf 'header = "Authorization: Bearer %s"\n' "${TASK_TOKEN}" | \
+              curl -fsS -K - \
               -H "Accept: application/vnd.github+json" \
               "${api_base}/pulls/${PR}" -o "$pr_json"; then
             echo "::error::cannot read PR #${PR} in ${REPO} with TASK_TOKEN (pull_requests: read is required to verify the push ref)" >&2
             exit 1
           fi
-          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+          if ! printf 'header = "Authorization: Bearer %s"\n' "${TASK_TOKEN}" | \
+              curl -fsS -K - \
               -H "Accept: application/vnd.github+json" \
               "${api_base}" -o "$repo_json"; then
             echo "::error::cannot read repository ${REPO} with TASK_TOKEN" >&2
@@ -663,9 +667,25 @@ jobs:
           # subagent. Стартуем здесь тем же набором, что run_agent.sh.
           MONITOR_PID=""
           if [ -n "${NVIDIA_API_KEY:-}" ]; then
-            python3 work/scripts/subagent_monitor.py \
-              --workspace "$PWD/workspace" \
-              --api-key "${NVIDIA_API_KEY}" \
+            # P2 №12: ключ не должен попадать в argv монитора (виден любому
+            # локальному процессу в /proc/<pid>/cmdline весь poll-цикл).
+            # Обёртка `python3 -` читает программу из heredoc-stdin (код тоже
+            # не в argv) и подставляет --api-key в sys.argv уже внутри
+            # интерпретатора из MONITOR_API_KEY (env) -- та же схема, что
+            # run_agent.sh (аудит №1 P2, #157).
+            monitor_workspace_args=(--workspace "$PWD/workspace")
+            # Harness²: кандидаты и assembler работают в отдельных workspace
+            # (<workspace>-harness2-A/B/assembler, run_chain.py); без них их
+            # subagent-запросы не обслуживаются. Как в run_agent.sh.
+            if [ -n "${HARNESS2_ENABLED:-}" ] && [ "${HARNESS2_ENABLED}" != "0" ]; then
+              monitor_workspace_args+=(
+                --workspace "$PWD/workspace-harness2-A"
+                --workspace "$PWD/workspace-harness2-B"
+                --workspace "$PWD/workspace-harness2-assembler"
+              )
+            fi
+            MONITOR_SCRIPT_DIR="$PWD/work/scripts" MONITOR_API_KEY="${NVIDIA_API_KEY}" python3 - \
+              "${monitor_workspace_args[@]}" \
               --chain work/scripts/model_chain.json \
               --max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL:-4}" \
               --poll-interval 0.5 \
@@ -673,7 +693,18 @@ jobs:
               --usage-dir "$PWD/out" \
               --base-repo "$PWD/target" \
               --base-sha "$BASE_SHA" \
-              --artifact-dir "$PWD/out" &
+              --artifact-dir "$PWD/out" <<'PY' &
+          import os
+          import sys
+
+          repo_root = os.path.dirname(os.environ["MONITOR_SCRIPT_DIR"])
+          if repo_root not in sys.path:
+              sys.path.insert(0, repo_root)
+          from scripts import subagent_monitor  # noqa: E402
+
+          argv = ["--api-key", os.environ["MONITOR_API_KEY"]] + sys.argv[1:]
+          sys.exit(subagent_monitor.main(argv))
+          PY
             MONITOR_PID=$!
             echo "subagent monitor started (PID: ${MONITOR_PID})"
           else
@@ -749,13 +780,17 @@ jobs:
           api_base="https://api.github.com/repos/${REPO}"
           pr_json="${RUNNER_TEMP}/pr-${PR}.json"
           repo_json="${RUNNER_TEMP}/repo.json"
-          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+          # P3: токен не в argv curl (виден в /proc/<pid>/cmdline) -- конфиг
+          # заголовка идёт через stdin (-K -), в argv только несекретный URL.
+          if ! printf 'header = "Authorization: Bearer %s"\n' "${TASK_TOKEN}" | \
+              curl -fsS -K - \
               -H "Accept: application/vnd.github+json" \
               "${api_base}/pulls/${PR}" -o "$pr_json"; then
             echo "::error::cannot read PR #${PR} in ${REPO} with TASK_TOKEN (pull_requests: read is required to verify the push ref)" >&2
             exit 1
           fi
-          if ! curl -fsS -H "Authorization: Bearer ${TASK_TOKEN}" \
+          if ! printf 'header = "Authorization: Bearer %s"\n' "${TASK_TOKEN}" | \
+              curl -fsS -K - \
               -H "Accept: application/vnd.github+json" \
               "${api_base}" -o "$repo_json"; then
             echo "::error::cannot read repository ${REPO} with TASK_TOKEN" >&2
