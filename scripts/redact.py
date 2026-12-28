@@ -23,6 +23,23 @@ _SECRET_ENV_TAIL_RE = re.compile(
     rf"(?:{_SECRET_ENV_SUFFIX_ALTERNATION})(?:_[0-9]+)+\Z"
 )
 
+# High-confidence secret shapes, independent of os.environ (a token may leak
+# into logs/artifacts from external sources). Mirrors review_fix_spec/task_spec
+# FORBIDDEN_PATTERNS and core SECRET_VALUE_RES without a cross-repo import.
+# Leading word boundaries keep ordinary hyphenated words from matching.
+SECRET_VALUE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    ),
+)
+
 
 def _is_secret_env_name(name: str) -> bool:
     """Return True if env name ends with a secret suffix or _<ASCII_DIGITS> slot(s).
@@ -46,6 +63,8 @@ def redact(text: str | None, *, extra_secrets: Iterable[Any] | None = None) -> s
     1. Environment variables ending in _TOKEN, _KEY, _SECRET, _PRIVATE_KEY,
        with one or more trailing _<N> ASCII-digit slot suffixes (len >= 8)
     2. Any extra secrets provided explicitly (len >= 4)
+    3. High-confidence token shapes (ghp_/gho_/ghs_/ghu_/ghr_/github_pat_,
+       nvapi-, sk-, xox*, AKIA..., JWT eyJ..., PRIVATE KEY header)
 
     Secrets are deduplicated and applied longest-first so a shorter prefix/substring
     cannot leave the tail of a longer secret unredacted.
@@ -69,6 +88,8 @@ def redact(text: str | None, *, extra_secrets: Iterable[Any] | None = None) -> s
     result = text
     for secret in sorted(secrets, key=len, reverse=True):
         result = result.replace(secret, "***")
+    for rx in SECRET_VALUE_RES:
+        result = rx.sub("***", result)
     return result
 
 
