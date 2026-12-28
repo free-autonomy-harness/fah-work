@@ -96,6 +96,10 @@ ENV_ASSEMBLER_TIMEOUT = "TEST_USER_SCHEME_ASSEMBLER_TIMEOUT_SECONDS"
 ENV_CANDIDATE_MAX_STEPS = "TEST_USER_SCHEME_MAX_STEPS"
 ENV_ASSEMBLER_MAX_STEPS = "TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS"
 ENV_MIN_EVIDENCE_STEPS = "TEST_USER_SCHEME_MIN_EVIDENCE_STEPS"
+# Fail-soft деградация при пустом задании (issue не прочитан): A explore + C
+# verify без цели, goal-кандидат B пропускается. По умолчанию выключено —
+# пустое задание остаётся fail-closed ошибкой конфига.
+ENV_TASK_OPTIONAL = "TEST_USER_TASK_OPTIONAL"
 
 TRUE_VALUES = ("1", "true", "yes", "on")
 FALSE_VALUES = ("0", "false", "no", "off")
@@ -541,8 +545,10 @@ def summarize_session(out_dir: Path, manifest: Mapping[str, Any] | None = None) 
     }
 
 
-def render_session_summary(label: str, summary: Mapping[str, Any]) -> str:
+def render_session_summary(label: str, summary: Mapping[str, Any] | None) -> str:
     """Текстовая сводка сеанса для контекста ассемблера C."""
+    if summary is None:
+        return f"{label}: сводка отсутствует (сеанс не запускался)"
     lines = [
         f"{label}: ok={bool(summary.get('ok'))} stopped={summary.get('stopped_reason')} "
         f"steps={summary.get('steps')} evidence_steps={summary.get('evidence_steps')} "
@@ -593,12 +599,16 @@ def consolidation_prompt(
     min_evidence_steps: int,
 ) -> str:
     """Промпт финального вывода ассемблера C (JSON confirmed/unconfirmed)."""
+    goal_block = (task_text or "").strip() or (
+        "(задание не передано — goal-кандидат B пропущен; "
+        "проверяй только наблюдения A и свой сеанс C)"
+    )
     prompt = (
         "Ты — ассемблер C в схеме test-user Harness² (A/B/C).\n"
         "A — голый сеанс без знания задания (свободное исследование).\n"
         "B — сеанс, знающий начальное задание (цель).\n"
         "Ты уже провёл СВОЙ браузерный сеанс проверки спорных мест (сводка ниже).\n\n"
-        f"Начальное задание пользователя (цель):\n{task_text}\n\n"
+        f"Начальное задание пользователя (цель):\n{goal_block}\n\n"
         f"Сводка сеанса A:\n{render_session_summary('A', a_summary)}\n\n"
         f"Сводка сеанса B:\n{render_session_summary('B', b_summary)}\n\n"
         f"Сводка ТВОЕГО сеанса проверки C:\n{render_session_summary('C', c_summary)}\n\n"
@@ -798,12 +808,18 @@ def run_scheme(
     out_dir: Path,
     driver_factory: Callable[[], Any],
     model_factory: Callable[[ModelSpec], DecisionModel],
+    task_optional: bool = False,
 ) -> dict[str, Any]:
     """Выполнить A/B/C и вернуть (и записать) scheme-report.
 
     Исключения наружу не выпускаются для штатных сбоев: ошибка попадает в
     report["error"], confirmed остаётся пустым (fail-closed). Нет браузера —
     явный skip (ok=True, skipped=True, stopped_reason="skipped").
+
+    ``task_optional=True`` (env ``TEST_USER_TASK_OPTIONAL`` в CLI): пустое
+    задание не ошибка — goal-кандидат, знающий задание, пропускается
+    (``report["skipped_candidates"]``), explore-кандидат A и ассемблер C
+    идут без цели; B-сводка в контексте C помечается как отсутствующая.
     """
     out_dir = Path(out_dir)
     scheme_root = out_dir / SCHEME_DIR
@@ -820,6 +836,7 @@ def run_scheme(
         "task_chars": len((task_text or "").strip()),
         "config": _config_view(config),
         "candidates": {},
+        "skipped_candidates": [],
         "assembler": None,
         "confirmed": [],
         "unconfirmed": [],
@@ -882,18 +899,39 @@ def run_scheme(
         task = (task_text or "").strip()
         for spec in config.candidates:
             if spec.knows_task and not task:
+                if task_optional:
+                    report["skipped_candidates"].append(
+                        {"name": spec.name, "reason": "initial task text is empty"}
+                    )
+                    report["candidates"][spec.name] = {
+                        "name": spec.name,
+                        "strategy": spec.strategy,
+                        "knows_task": spec.knows_task,
+                        "out_dir": f"{SCHEME_DIR}/{spec.name}",
+                        "manifest": None,
+                        "trace": None,
+                        "ok": False,
+                        "skipped": True,
+                        "skip_reason": "initial task text is empty",
+                        "stopped_reason": "skipped",
+                        "steps": 0,
+                        "evidence_steps": 0,
+                        "error": None,
+                    }
+                    continue
                 raise SchemeError(
                     "action",
                     f"candidate {spec.name} knows_task=true requires initial task text",
                     source="config",
                 )
-        if config.assembler.knows_task and not task:
+        if config.assembler.knows_task and not task and not task_optional:
             raise SchemeError(
                 "action", "assembler knows_task=true requires initial task text", source="config"
             )
-
         candidate_specs: list[ModelSpec] = []
         for spec in config.candidates:
+            if spec.knows_task and not task:
+                continue
             candidate_specs.append(
                 ModelSpec(
                     role=spec.name,
@@ -967,14 +1005,16 @@ def run_scheme(
             summaries[spec.role] = summarize_session(spec.out_dir, manifest)
         report["total_steps"] = sum(int(entry.get("steps") or 0) for entry in report["candidates"].values())
 
-        ok_candidates = [name for name in CANDIDATE_NAMES if candidate_manifests.get(name) and candidate_manifests[name].get("ok")]
+        ran_candidates = [spec.role for spec in candidate_specs]
+        ok_candidates = [name for name in ran_candidates if candidate_manifests.get(name) and candidate_manifests[name].get("ok")]
         if not ok_candidates:
             details = []
-            for name in CANDIDATE_NAMES:
+            for name in ran_candidates:
                 entry = report["candidates"][name]
                 details.append(f"{name}: {json.dumps(entry.get('error'), ensure_ascii=False)}")
+            label = "all candidates failed" if report["skipped_candidates"] else "both candidates failed"
             raise SchemeError(
-                "model", "both candidates failed: " + "; ".join(details), source="scheme"
+                "model", label + ": " + "; ".join(details), source="scheme"
             )
 
         context = build_assembler_context(summaries)
@@ -1053,8 +1093,8 @@ def run_scheme(
         c_summary = summarize_session(c_spec.out_dir, c_manifest)
         prompt = consolidation_prompt(
             task_text=task,
-            a_summary=summaries["A"],
-            b_summary=summaries["B"],
+            a_summary=summaries.get("A"),
+            b_summary=summaries.get("B"),
             c_summary=c_summary,
             min_evidence_steps=config.confirmation.min_evidence_steps,
         )

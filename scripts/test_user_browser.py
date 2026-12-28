@@ -1544,6 +1544,11 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             task_text = _read_task()
+            # Fail-soft деградация из workflow: issue не прочитан → task пуст
+            # → goal-кандидат B пропускается, A explore + C verify без цели.
+            task_optional = os.environ.get(
+                tus.ENV_TASK_OPTIONAL, ""
+            ).strip().lower() in ("1", "true", "yes", "on")
             report = tus.run_scheme(
                 live_url=args.live_url,
                 allowed_prefixes=prefixes,
@@ -1552,6 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=out_dir,
                 driver_factory=PlaywrightDriver,
                 model_factory=_model_factory,
+                task_optional=task_optional,
             )
         except tus.SchemeError as exc:
             return fail_manifest(exc.to_dict())
@@ -1566,6 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
                     "scheme": "harness2",
                     "confirmed": len(report.get("confirmed") or []),
                     "unconfirmed": len(report.get("unconfirmed") or []),
+                    "skipped_candidates": report.get("skipped_candidates") or [],
                 },
                 ensure_ascii=False,
             )
