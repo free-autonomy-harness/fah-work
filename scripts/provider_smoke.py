@@ -27,6 +27,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -136,9 +137,46 @@ PROVIDERS: dict[str, ProviderProbe] = {
 }
 
 
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: auth-заголовки не утекают.
+
+    urllib по умолчанию переносит Authorization/x-api-key на новый URL при
+    302, включая чужой хост. Возврат None превращает cross-origin редирект в
+    HTTPError (fail-closed), same-origin редиректы работают как раньше.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_SAME_ORIGIN_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
 def http_open(request: urllib.request.Request, timeout: int) -> Any:
     """Точка подмены в тестах; сами запросы — один вызов, без retry."""
-    return urllib.request.urlopen(request, timeout=timeout)
+    return _SAME_ORIGIN_OPENER.open(request, timeout=timeout)
 
 
 def build_request(probe: ProviderProbe, key: str) -> urllib.request.Request:
@@ -232,6 +270,13 @@ def _result_base(probe: ProviderProbe, endpoint: str | None = None) -> dict[str,
     return base
 
 
+def _redact_model_ids(model_ids: list[str] | None, key: str) -> list[str] | None:
+    """Провайдерский ответ внешний: id моделей тоже прогоняются через redact."""
+    if model_ids is None:
+        return None
+    return [redact(str(model_id), extra_secrets=[key]) for model_id in model_ids]
+
+
 def _result_shell(
     probe: ProviderProbe,
     *,
@@ -249,6 +294,7 @@ def _result_shell(
         model_ids, parse_error = extract_model_ids(raw)
     else:
         model_ids, parse_error = None, False
+    model_ids = _redact_model_ids(model_ids, key)
     return {
         **_result_base(probe, endpoint=endpoint),
         "status": status,
@@ -369,6 +415,7 @@ def check_provider(
 
     def result(status: int | None, category: str, ok: bool, error: str | None, raw: bytes = b"") -> dict[str, Any]:
         model_ids, parse_error = (extract_model_ids(raw) if probe.probe == PROBE_MODELS else (None, False))
+        model_ids = _redact_model_ids(model_ids, key)
         return {
             **_result_base(probe),
             "status": status,

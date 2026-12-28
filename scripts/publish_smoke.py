@@ -19,6 +19,16 @@ from typing import Any
 
 VAR_NAME = "HERMES_DISABLED_ROUTES"
 API = "https://api.github.com"
+# Капы чтения: ответ GitHub API и файл результата smoke (artifact).
+RESPONSE_READ_LIMIT = 262_144
+RESULT_FILE_LIMIT = 262_144
+
+
+def _read_limited(stream, limit: int, what: str) -> bytes:
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{what} exceeds {limit} bytes")
+    return data
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -28,6 +38,43 @@ if str(ROOT) not in sys.path:
 # диспатчит объединение, и пропавший результат дополнительной цепочки
 # (freellmapi и т.п.) не должен остаться незамеченным.
 from scripts.model_chains import route_names  # noqa: E402
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: App-токен не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def _open(req: urllib.request.Request, timeout: int):
+    """Opener для GitHub API; тесты могут патчить эту точку."""
+    return _OPENER.open(req, timeout=timeout)
 
 
 def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) -> Any:
@@ -42,11 +89,11 @@ def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) 
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(API + path, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = resp.read()
+        with _open(req, timeout=30) as resp:
+            payload = _read_limited(resp, RESPONSE_READ_LIMIT, "GitHub API response")
             return json.loads(payload) if payload else None
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"GitHub API {exc.code} for {path}: {exc.read().decode('utf-8', 'replace')[:400]}") from exc
+        raise RuntimeError(f"GitHub API {exc.code} for {path}: {exc.read(4096).decode('utf-8', 'replace')[:400]}") from exc
 
 
 def set_variable(repo: str, token: str, value: str) -> None:
@@ -92,12 +139,21 @@ def main(argv: list[str] | None = None) -> int:
             all_ok = False
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            raw = path.read_bytes()
+            if len(raw) > RESULT_FILE_LIMIT:
+                raise ValueError(f"result file exceeds {RESULT_FILE_LIMIT} bytes")
+            data = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
             print(f"[gate] failed: {route}: unreadable result ({exc})")
             all_ok = False
             continue
-        if data.get("exit") != 0:
+        if not isinstance(data, dict):
+            print(f"[gate] failed: {route}: result must be a JSON object")
+            all_ok = False
+            continue
+        exit_code = data.get("exit")
+        # Строго: bool не int (False == 0), "0"/0.0 — не код выхода.
+        if not (isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code == 0):
             print(f"[gate] failed: {route}: {str(data.get('error'))[:200]}")
             all_ok = False
         else:

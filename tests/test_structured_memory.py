@@ -42,6 +42,17 @@ class StructuredMemoryTest(unittest.TestCase):
             self.assertEqual(len(digest), 64)
             self.assertEqual(lessons[0]["id"], "pages-source-only")
 
+    def test_load_snapshot_rejects_oversized_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            path.write_text(
+                json.dumps({"version": "2026-12-02.1", "lessons": [lesson()]})
+                + " " * (1_048_576 + 1),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                memory.load_snapshot(path)
+
     def test_load_snapshot_is_fail_closed_by_default(self) -> None:
         # Битый урок по умолчанию отвергает снапшот целиком (прежний контракт).
         raw = {
@@ -384,10 +395,6 @@ class EvidenceContrastTest(unittest.TestCase):
         self.assertTrue(all(item["id"] for item in found))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StrictValidationTest(unittest.TestCase):
     """Publish-путь (strict=True) ловит «голые» токены без KEY=-префикса;
     retrieval (strict по умолчанию False) живой снапшот не ломает."""
@@ -486,3 +493,7 @@ class ProvenanceTest(unittest.TestCase):
                 memory.validate_lesson(lesson(ttl_days=value))
         validated = memory.validate_lesson(lesson(ttl_days=3))
         self.assertEqual(validated["ttl_days"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

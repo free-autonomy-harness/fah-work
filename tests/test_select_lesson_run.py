@@ -9,8 +9,10 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -310,7 +312,7 @@ class SelectLessonRunTest(unittest.TestCase):
             "https://api.github.com/x", 422, "Unprocessable Entity", {}, io.BytesIO(body)
         )
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(sel, "_open_github", side_effect=error):
             with self.assertRaises(sel.SelectionError) as ctx:
                 sel.GitHubAPI("tok").get_json("/repos/o/r")
         message = str(ctx.exception)
@@ -332,7 +334,7 @@ class SelectLessonRunTest(unittest.TestCase):
             "https://api.github.com/x", 500, "Server Error", {}, io.BytesIO(body)
         )
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(sel, "_open_github", side_effect=error):
             with self.assertRaises(sel.SelectionError) as ctx:
                 sel.GitHubAPI("tok").get_json("/repos/o/r")
         message = str(ctx.exception)
@@ -349,12 +351,92 @@ class SelectLessonRunTest(unittest.TestCase):
             "https://api.github.com/x", 403, "Forbidden", {}, io.BytesIO(body)
         )
         with mock.patch.dict(os.environ, {"GH_TOKEN": "x" * 12}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(sel, "_open_github", side_effect=error):
             with self.assertRaises(sel.SelectionError) as ctx:
                 sel.GitHubAPI("tok").get_json("/repos/o/r")
         message = str(ctx.exception)
         self.assertIn("HTTP 403", message)
         self.assertIn("Resource not accessible by integration", message)
+
+    def test_cross_origin_redirect_does_not_leak_bearer(self) -> None:
+        seen: list[str | None] = []
+
+        class Target(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                return
+
+        class Redirector(BaseHTTPRequestHandler):
+            target_url = ""
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", self.target_url)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        target = HTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+        Redirector.target_url = f"http://127.0.0.1:{target.server_port}/repos/o/r"
+        redirector = HTTPServer(("127.0.0.1", 0), Redirector)
+        threading.Thread(target=redirector.serve_forever, daemon=True).start()
+        self.addCleanup(redirector.server_close)
+        self.addCleanup(redirector.shutdown)
+        gh = sel.GitHubAPI("ghp_secret_token_123456", api=f"http://127.0.0.1:{redirector.server_port}")
+        with self.assertRaises(sel.SelectionError) as ctx:
+            gh.get_json("/repos/o/r")
+        self.assertIn("HTTP 302", str(ctx.exception))
+        self.assertEqual(seen, [], "Bearer не должен уходить на чужой origin")
+        self.assertNotIn("ghp_secret_token_123456", str(ctx.exception))
+
+    def test_same_origin_redirect_still_works(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/repos/o/r":
+                    self.send_response(302)
+                    self.send_header("Location", "/final")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+            def log_message(self, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        gh = sel.GitHubAPI("tok", api=f"http://127.0.0.1:{server.server_port}")
+        self.assertEqual(gh.get_json("/repos/o/r"), {"ok": True})
+
+    def test_get_json_reads_bounded_body(self) -> None:
+        limits: list[int] = []
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+            def read(self, limit=-1):
+                limits.append(limit)
+                return b'{"id": 1}'
+
+        with mock.patch.object(sel, "_open_github", return_value=Resp()):
+            self.assertEqual(sel.GitHubAPI("tok").get_json("/x"), {"id": 1})
+        self.assertEqual(limits, [sel.RESPONSE_READ_LIMIT])
 
     def test_validate_run_rejects_foreign_workflow(self) -> None:
         gh = FakeGH(

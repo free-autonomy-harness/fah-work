@@ -298,7 +298,14 @@ def load_snapshot(
     (если report передан). Digest в обоих режимах считается по сырому
     содержимому файла, поэтому не зависит от числа пропущенных уроков.
     """
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    # Ограниченное чтение: снапшот — внешний файл, гигантский размер не
+    # должен материализоваться в памяти целиком.
+    limit = 1_048_576  # 1 MiB
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"memory snapshot exceeds {limit} bytes")
+    raw = json.loads(data.decode("utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("lessons"), list):
         raise ValueError("memory snapshot must contain lessons list")
     version = str(raw.get("version") or "").strip()

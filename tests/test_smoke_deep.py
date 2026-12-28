@@ -58,6 +58,29 @@ class DeepSmokeTest(unittest.TestCase):
             self.assertFalse(result["deep_smoke"]["ok"])
             self.assertIn("deep smoke failed", result["error"])
 
+    def test_deep_smoke_rejects_symlink_to_host_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            host_secret = root / "host-secret.txt"
+            host_secret.write_text(smoke_model.DEEP_SMOKE_MARKER + "\nHOST-SECRET\n", encoding="utf-8")
+            (workspace / smoke_model.DEEP_SMOKE_FILE).symlink_to(host_secret)
+            check = smoke_model.deep_smoke_check(workspace)
+            self.assertFalse(check["ok"])
+            self.assertNotIn("HOST-SECRET", json.dumps(check))
+            self.assertNotIn(smoke_model.DEEP_SMOKE_MARKER, json.dumps(check))
+
+    def test_deep_smoke_rejects_oversized_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            (workspace / smoke_model.DEEP_SMOKE_FILE).write_bytes(
+                b"x" * (smoke_model.DEEP_SMOKE_MAX_BYTES + 1)
+            )
+            check = smoke_model.deep_smoke_check(workspace)
+            self.assertFalse(check["ok"])
+            self.assertIn("cannot read", check["detail"])
+
     def test_deep_smoke_and_preflight_are_mutually_exclusive(self) -> None:
         with self.assertRaises(SystemExit) as raised:
             smoke_model.main(["--route", "nemotron-super-vl-nvidia", "--deep", "--preflight"])
