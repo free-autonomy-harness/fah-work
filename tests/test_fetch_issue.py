@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -565,6 +566,216 @@ class FetchIssueSummaryBlockTest(unittest.TestCase):
                 (first[2] / "prompt.txt").read_bytes(),
                 (second[2] / "prompt.txt").read_bytes(),
             )
+
+
+class _CountingBody(io.BytesIO):
+    """Тело со счётчиком прочитанных байт (проверка капа чтения)."""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.bytes_read = 0
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = super().read(n)
+        self.bytes_read += len(chunk)
+        return chunk
+
+
+class _FakeResponse:
+    """Потоковый ответ: помнит максимальный read() и отдаёт тело порциями."""
+
+    def __init__(self, body: bytes, *, content_length: int | None = None) -> None:
+        self._body = io.BytesIO(body)
+        self.headers: dict[str, str] = {}
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+        self.max_read_request: int | None = None
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            self.max_read_request = -1
+        else:
+            self.max_read_request = max(self.max_read_request or 0, n)
+        return self._body.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class FetchIssueHttpCapsRedactTest(unittest.TestCase):
+    """P4 аудит: api_get не читает тело без лимита, а HTTP-ошибки/URLError
+    и ошибки memory.json идут в сообщение только через redact()."""
+
+    def test_http_error_body_token_redacted_and_bounded(self) -> None:
+        secret = "ghp_" + "y" * 36
+        stream = _CountingBody(
+            json.dumps({"message": f"Bad credentials {secret}"}).encode("utf-8")
+        )
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 401, "Unauthorized", {}, stream
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", secret)
+        message = str(ctx.exception)
+        self.assertIn("HTTP 401", message)
+        self.assertIn("***", message)
+        self.assertNotIn(secret, message)
+        self.assertLessEqual(stream.bytes_read, fetch_issue.MAX_HTTP_ERROR_BYTES)
+
+    def test_http_error_huge_body_is_capped_before_redact(self) -> None:
+        secret = "ghp_" + "q" * 36
+        body = (
+            b"a" * 100
+            + secret.encode()
+            + b"b" * (fetch_issue.MAX_HTTP_ERROR_BYTES * 4)
+        )
+        stream = _CountingBody(body)
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 500, "Server Error", {}, stream
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", secret)
+        message = str(ctx.exception)
+        self.assertIn("HTTP 500", message)
+        self.assertIn("***", message)
+        self.assertNotIn(secret, message)
+        self.assertLessEqual(stream.bytes_read, fetch_issue.MAX_HTTP_ERROR_BYTES)
+        self.assertLessEqual(len(message), 400)
+
+    def test_http_error_secret_at_300_boundary_redacted(self) -> None:
+        secret = "ghp_" + "w" * 36
+        stream = _CountingBody(("a" * 290 + secret + "tail").encode("utf-8"))
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 502, "Bad Gateway", {}, stream
+        )
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", secret)
+        message = str(ctx.exception)
+        self.assertNotIn(secret, message)
+        # Срез 300 режет секрет на offset 290: при redact ПОСЛЕ среза в
+        # сообщении останется «ghp_wwwwww» без полного секрета и без «***».
+        # Поэтому проверяем и маркер, и отсутствие префикса секрета.
+        self.assertIn("***", message)
+        self.assertNotIn(secret[:12], message)
+
+    def test_urlerror_reason_redacted(self) -> None:
+        secret = "ghp_" + "e" * 36
+        error = urllib.error.URLError(f"proxy fb {secret}")
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", side_effect=error):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", secret)
+        message = str(ctx.exception)
+        self.assertIn("failed:", message)
+        self.assertNotIn(secret, message)
+        self.assertIn("***", message)
+
+    def test_invalid_json_redacted(self) -> None:
+        secret = "ghp_" + "r" * 36
+        resp = _FakeResponse(f'{{"bad": {secret}}}'.encode("utf-8"))
+        with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
+                mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", secret)
+        message = str(ctx.exception)
+        self.assertIn("invalid JSON", message)
+        self.assertNotIn(secret, message)
+
+    def test_response_declared_too_large_fails_closed(self) -> None:
+        resp = _FakeResponse(b"{}", content_length=fetch_issue.MAX_HTTP_BODY_BYTES + 1)
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", "tok")
+        self.assertIn("declares", str(ctx.exception))
+        self.assertEqual(resp._body.tell(), 0)
+
+    def test_response_stream_over_cap_fails_closed_without_unbounded_read(self) -> None:
+        resp = _FakeResponse(b"x" * (fetch_issue.MAX_HTTP_BODY_BYTES + 1024))
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
+                fetch_issue.api_get("/repos/o/r/issues/1", "tok")
+        self.assertIn("exceeds", str(ctx.exception))
+        self.assertIsNotNone(resp.max_read_request)
+        self.assertGreater(resp.max_read_request, 0)
+        self.assertLessEqual(resp.max_read_request, 1 << 20)
+
+    def test_normal_json_response_still_parsed(self) -> None:
+        resp = _FakeResponse(json.dumps({"number": 7}).encode("utf-8"))
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            data = fetch_issue.api_get("/repos/o/r/issues/7", "tok")
+        self.assertEqual(data, {"number": 7})
+
+    def test_main_http_error_redacted_exit_1(self) -> None:
+        secret = "ghp_" + "m" * 36
+        stream = _CountingBody(f"boom {secret}".encode("utf-8"))
+        error = urllib.error.HTTPError(
+            "https://api.github.com/x", 401, "Unauthorized", {}, stream
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "prompt.md"
+            template.write_text("TITLE={{TITLE}}\n", encoding="utf-8")
+            out_dir = root / "out"
+            stderr = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"GH_TOKEN": secret, "HARNESS_MEMORY_ENABLED": "false"},
+                clear=False,
+            ), mock.patch("urllib.request.urlopen", side_effect=error), \
+                    contextlib.redirect_stderr(stderr):
+                code = fetch_issue.main(
+                    [
+                        "--repo", "org/harness-core",
+                        "--issue", "7",
+                        "--target", "sandbox",
+                        "--base-sha", "abc",
+                        "--template", str(template),
+                        "--out-dir", str(out_dir),
+                    ]
+                )
+        err = stderr.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("GitHub API GET", err)
+        self.assertNotIn(secret, err)
+        self.assertIn("***", err)
+
+    def test_memory_report_error_redacted(self) -> None:
+        secret = "ghp_" + "t" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"version": "v1", "lessons": []}))
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HARNESS_MEMORY_ENABLED": "true",
+                    "HARNESS_MEMORY_SHADOW": "false",
+                    "HARNESS_MEMORY_PLAYBOOK": "false",
+                    "HARNESS_MEMORY_STRICT": "false",
+                    "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
+                    "GH_TOKEN": secret,
+                },
+                clear=False,
+            ), mock.patch.object(
+                fetch_issue.structured_memory,
+                "load_snapshot",
+                side_effect=ValueError(f"bad snapshot {secret}"),
+            ):
+                section, report = fetch_issue.memory_context(
+                    target="sandbox", issue=11, title="t", body="b"
+                )
+        self.assertEqual(section, "")
+        self.assertNotIn(secret, str(report["error"]))
+        self.assertIn("***", str(report["error"]))
 
 
 if __name__ == "__main__":

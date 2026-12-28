@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -21,6 +22,12 @@ from subagent_protocol import roles_prompt
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
 PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / "memory" / "playbook.md"
+
+# Капы HTTP-ответов GitHub API (P4 аудит): тело не читается в память без
+# лимита; тело ошибки читается ограниченно и идёт в сообщение только через
+# redact() (и до среза).
+MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
+MAX_HTTP_ERROR_BYTES = 64 * 1024
 
 # P5.5: задача и инструкции — на английском, ответ агента — на русском.
 # Флаг по умолчанию выключен: baseline-промпт остаётся байт-в-байт прежним.
@@ -95,6 +102,57 @@ def load_playbook(path: Path) -> tuple[str, str]:
     return hashlib.sha256(raw).hexdigest(), text
 
 
+class FetchIssueError(RuntimeError):
+    """Ошибка GitHub API: fail-closed, тело ответа уже прошло redact."""
+
+
+def _read_limited(resp, limit: int, *, what: str = "GitHub API response") -> bytes:
+    """Прочитать ответ потоком не больше ``limit`` байт (fail-closed).
+
+    Content-Length проверяется до чтения (если заголовок есть), затем тело
+    читается чанками: гигантский ответ не материализуется в памяти целиком.
+    """
+    headers = getattr(resp, "headers", None)
+    declared = headers.get("Content-Length") if headers is not None else None
+    if declared is not None:
+        try:
+            declared_int = int(declared)
+        except (TypeError, ValueError):
+            declared_int = None
+        if declared_int is not None and declared_int > limit:
+            raise FetchIssueError(f"{what} declares {declared_int} bytes (limit {limit})")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(1 << 20, limit + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise FetchIssueError(f"{what} exceeds {limit} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_error_detail(exc: urllib.error.HTTPError) -> str:
+    """Тело HTTP-ошибки: не больше ``MAX_HTTP_ERROR_BYTES`` байт.
+
+    Ошибка чтения/кап не должны прятать сам HTTP-статус (fail-closed detail).
+    """
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < MAX_HTTP_ERROR_BYTES:
+            chunk = exc.read(min(1 << 15, MAX_HTTP_ERROR_BYTES - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+    except (OSError, http.client.HTTPException):
+        pass
+    return b"".join(chunks).decode("utf-8", "replace")
+
+
 def api_get(path: str, token: str) -> dict:
     req = urllib.request.Request(
         f"https://api.github.com{path}",
@@ -105,8 +163,31 @@ def api_get(path: str, token: str) -> dict:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = _read_limited(resp, MAX_HTTP_BODY_BYTES)
+    except urllib.error.HTTPError as exc:
+        # Тело ответа GitHub внешнее (может отражать untrusted-данные или
+        # значение токена) — в сообщение только через redact() и ДО среза.
+        detail = redact(_read_error_detail(exc))[:300]
+        code = exc.code
+        try:
+            exc.close()
+        except OSError:
+            pass
+        raise FetchIssueError(
+            f"GitHub API GET {path} failed: HTTP {code}: {detail}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise FetchIssueError(
+            f"GitHub API GET {path} failed: {redact(str(exc.reason))[:200]}"
+        ) from exc
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise FetchIssueError(
+            f"GitHub API GET {path}: invalid JSON: {redact(str(exc))[:200]}"
+        ) from exc
 
 
 def render(template: str, values: dict[str, object]) -> str:
@@ -329,7 +410,7 @@ def memory_context(
             if enabled or not shadow:
                 sections.append("\n\n" + playbook_title + "\n\n" + text + "\n")
         except (OSError, ValueError) as exc:
-            report["error"] = f"{type(exc).__name__}: {exc}"
+            report["error"] = redact(f"{type(exc).__name__}: {exc}")
             if strict:
                 raise
 
@@ -361,7 +442,7 @@ def memory_context(
                     + "\n"
                 )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
-            message = f"{type(exc).__name__}: {exc}"
+            message = redact(f"{type(exc).__name__}: {exc}")
             previous = report["error"]
             report["error"] = f"{previous}; {message}" if previous else message
             if strict:
@@ -400,7 +481,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {redact(str(exc))}", file=sys.stderr)
         return 1
 
-    issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
+    try:
+        issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
+    except FetchIssueError as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 1
     raw_body = str(issue.get("body") or "")
     # Сводка прошлого прогона (блок между harness-summary маркерами, который
     # core дописывает в тело issue) — это состояние прогона, а не постановка
@@ -445,7 +530,11 @@ def main(argv: list[str] | None = None) -> int:
     memory_report["en_prompt_ru_response"] = lang == LANG_EN
     # GET /user недоступен installation token GitHub App (403).
     bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
-    state = load_state(token, args.repo, args.issue, bot_login=bot_login)
+    try:
+        state = load_state(token, args.repo, args.issue, bot_login=bot_login)
+    except FetchIssueError as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 1
     try:
         iteration = int(state.get("iteration", 0) or 1) + 1 if state else 1
     except (TypeError, ValueError):
