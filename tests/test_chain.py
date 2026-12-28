@@ -3753,3 +3753,566 @@ class Harness2ParallelContractTest(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(set(results.keys()), {"A", "B"})
             self.assertTrue(all(r[0]["ok"] for r in results.values()))
+
+
+class RunchainP2SymlinkAndRedactTest(unittest.TestCase):
+    """P2 work-аудита run_chain.py: symlink-чтение из workspace/out и сырой
+    redact в summary/review/harness2/fatal.
+
+    Секреты — значение env *_KEY/_TOKEN (redact сканирует os.environ), в
+    фикстурах только runtime-сборка ghp_-подобной строки (gitleaks не
+    должен видеть литерал).
+    """
+
+    def _secret(self) -> str:
+        return "ghp_" + "A1b2C3d4E5f6G7h8I9j0" + "KLMNOP"
+
+    # ------------------------------------------------------- symlink reads
+    def test_repository_context_skips_symlink_file_and_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            workspace.mkdir()
+            base.mkdir()
+            host_secret = root / "host-secret.txt"
+            host_secret.write_text("HOST_SECRET_VALUE\n", encoding="utf-8")
+            (workspace / "README.md").write_text("normal readme\n", encoding="utf-8")
+            (workspace / "leak.md").symlink_to(host_secret)
+            host_dir = root / "hostdir"
+            host_dir.mkdir()
+            (host_dir / "hidden.md").write_text("DIR_HOST_SECRET\n", encoding="utf-8")
+            (workspace / "linked").symlink_to(host_dir, target_is_directory=True)
+            context = run_chain.repository_context(base, workspace, "task")
+            self.assertIn("normal readme", context)
+            self.assertNotIn("HOST_SECRET_VALUE", context)
+            self.assertNotIn("DIR_HOST_SECRET", context)
+
+    def test_repository_context_skips_priority_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            workspace.mkdir()
+            base.mkdir()
+            host_secret = root / "host-secret.txt"
+            host_secret.write_text("PRIORITY_HOST_SECRET\n", encoding="utf-8")
+            (workspace / "README.md").symlink_to(host_secret)
+            (workspace / "app.js").write_text("console.log('ok')\n", encoding="utf-8")
+            context = run_chain.repository_context(base, workspace, "task")
+            self.assertNotIn("PRIORITY_HOST_SECRET", context)
+            self.assertIn("console.log('ok')", context)
+
+    def test_build_handoff_does_not_read_symlink_state_or_route_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            run_chain.reset_workspace(base, workspace)
+            (workspace / "README.md").write_text("changed\n", encoding="utf-8")
+            victim = root / "victim.txt"
+            victim.write_text("VICTIM_HOST_STATE\n", encoding="utf-8")
+            (workspace / "harness-state.json").symlink_to(victim)
+            victim_log = root / "victim.log"
+            victim_log.write_text("VICTIM_ROUTE_LOG\n", encoding="utf-8")
+            (out / "route-x.log").symlink_to(victim_log)
+            handoff = run_chain.build_handoff(
+                base, workspace, out,
+                [{"kind": "route", "route": "x", "model": "m", "exit": 1}],
+            )
+            self.assertNotIn("VICTIM_HOST_STATE", json.dumps(handoff))
+            self.assertNotIn("VICTIM_ROUTE_LOG", json.dumps(handoff))
+            self.assertEqual(handoff["state"], "")
+            self.assertEqual(handoff["log_tail"], "")
+
+    def test_read_helpers_refuse_symlink_and_non_regular(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim"
+            victim.write_text("ORIG", encoding="utf-8")
+            link = root / "link"
+            link.symlink_to(victim)
+            with self.assertRaises(OSError):
+                run_chain._read_text_no_follow(link)
+            dir_link = root / "dirlink"
+            (root / "realdir").mkdir()
+            (root / "realdir" / "f").write_text("x", encoding="utf-8")
+            dir_link.symlink_to(root / "realdir", target_is_directory=True)
+            with self.assertRaises(OSError):
+                run_chain._read_text_no_follow(dir_link / "f")
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(OSError):
+                run_chain._read_text_no_follow(fifo)
+            self.assertEqual(run_chain._read_text_no_follow(root / "realdir" / "f"), "x")
+
+    # ------------------------------------------------------- summary redact
+    def test_write_route_outputs_redacts_summary_and_transcript(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            events = [
+                {"type": "system", "subtype": "init", "model": "m", "session_id": f"s {secret}"},
+                {"type": "tool_result", "name": "terminal", "is_error": True,
+                 "output": f"tool failed with {secret}"},
+                {"type": "result", "exit_code": 1,
+                 "error": f"result error {secret}",
+                 "text": f"final answer {secret}"},
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False):
+                summary = run_chain.write_route_outputs(
+                    out, "r", stdout="raw stdout " + secret, stderr="stderr " + secret,
+                    events=events, secrets=[secret],
+                )
+            log_text = (out / "route-r.log").read_text(encoding="utf-8")
+            for text in (summary, log_text):
+                self.assertNotIn(secret, text)
+                self.assertIn("***", text)
+            self.assertIn("final answer", summary)
+            self.assertIn("tool failed", summary)
+            self.assertIn("***", (out / "route-r.jsonl").read_text(encoding="utf-8"))
+            self.assertNotIn(secret, (out / "route-r.jsonl").read_text(encoding="utf-8"))
+
+    def test_summary_redacts_before_slice_boundary(self) -> None:
+        """Секрет на границе срезов [:300]/[:500]/[:4000] не оставляет префикс."""
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            events = [
+                {"type": "tool_result", "name": "terminal", "is_error": True,
+                 "output": "a" * 290 + secret + "tail"},
+                {"type": "result", "exit_code": 1,
+                 "error": "b" * 490 + secret + "tail",
+                 "text": "c" * 3990 + secret + "tail"},
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False):
+                summary = run_chain.write_route_outputs(
+                    out, "r", stdout="", stderr="", events=events, secrets=[secret],
+                )
+            self.assertNotIn("ghp_", summary)
+            self.assertNotIn(secret[:12], summary)
+            self.assertIn("***", summary)
+            self.assertNotIn("ghp_", (out / "route-r.log").read_text(encoding="utf-8"))
+
+    def test_write_route_outputs_redacts_extra_secret_not_in_env(self) -> None:
+        """extra_secrets (секрет маршрута не из env) тоже маскируется в summary."""
+        secret = "route-extra-secret-123456"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            events = [
+                {"type": "result", "exit_code": 1,
+                 "error": f"failed with {secret}", "text": f"answer {secret}"},
+            ]
+            with mock.patch.dict(os.environ, {}, clear=True):
+                summary = run_chain.write_route_outputs(
+                    out, "r", stdout="", stderr="", events=events, secrets=[secret],
+                )
+            self.assertNotIn(secret, summary)
+            self.assertIn("***", summary)
+            self.assertNotIn(secret, (out / "route-r.log").read_text(encoding="utf-8"))
+
+    def test_write_route_outputs_normal_summary_unchanged(self) -> None:
+        events = [
+            {"type": "system", "subtype": "init", "model": "m", "session_id": "s1"},
+            {"type": "tool_use", "name": "write_file"},
+            {"type": "result", "exit_code": 0, "text": "done normally"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            summary = run_chain.write_route_outputs(
+                out, "r", stdout="", stderr="noise line", events=events, secrets=[],
+            )
+            expected = run_chain.summarize_transcript(events)
+            self.assertEqual(summary, expected)
+            log_text = (out / "route-r.log").read_text(encoding="utf-8")
+            self.assertEqual(log_text, "noise line\n" + expected)
+
+    # ------------------------------------------------ review reject redact
+    def test_review_reject_error_redacted_before_slice(self) -> None:
+        """attempt["error"]/log/meta: секрет на границе [:500] -> ***, не ghp_."""
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+
+            def fake_run_route(route, **kwargs):
+                run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("work\n", encoding="utf-8")
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            def subagent(*args, **kwargs):
+                if kwargs["kind"] == "review":
+                    return {
+                        "status": "completed",
+                        "result": "x" * 490 + secret + " tail",
+                    }
+                return {"status": "completed", "result": "explore done"}
+
+            def fake_make_patch(base_path, ws, patch_path):
+                patch_path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+                return patch_path, ["README.md"]
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "14", "--base-sha", "a" * 40,
+            ]
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent), \
+                    mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
+                    mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch), \
+                    contextlib.redirect_stdout(stdout):
+                self.assertEqual(run_chain._main(argv), 1)
+            meta_text = (out / "meta.json").read_text(encoding="utf-8")
+            meta = json.loads(meta_text)
+            route_attempt = next(a for a in meta["attempts"] if a.get("kind") == "route")
+            self.assertIn("independent review rejected", route_attempt["error"])
+            self.assertNotIn(secret, meta_text)
+            self.assertNotIn("ghp_", route_attempt["error"])
+            self.assertIn("***", route_attempt["error"])
+            self.assertNotIn(secret, stdout.getvalue())
+            self.assertNotIn("ghp_", stdout.getvalue())
+
+    def test_review_result_error_redacted_in_attempt(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_NEMOTRON,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+
+            def fake_run_route(route, **kwargs):
+                run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("work\n", encoding="utf-8")
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            def subagent(*args, **kwargs):
+                if kwargs["kind"] == "review":
+                    return {"status": "failed", "result": "", "error": f"review crashed {secret}"}
+                return {"status": "completed", "result": "explore done"}
+
+            def fake_make_patch(base_path, ws, patch_path):
+                patch_path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
+                return patch_path, ["README.md"]
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "15", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                    mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent), \
+                    mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
+                    mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch):
+                self.assertEqual(run_chain._main(argv), 1)
+            meta_text = (out / "meta.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, meta_text)
+            self.assertIn("***", meta_text)
+
+    # -------------------------------------------------- harness2 redact
+    def test_run_harness2_report_stderr_redacted_before_slice(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "report.py"
+            script.write_text(
+                "import sys\n"
+                f"sys.stderr.write('r' * 10 + {secret!r} + 'tail\\n')\n"
+                "sys.exit(3)\n",
+                encoding="utf-8",
+            )
+            stdout = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_REPORT_ENV: str(script),
+                             "NVIDIA_API_KEY": secret}, clear=False
+            ), contextlib.redirect_stdout(stdout):
+                with self.assertRaises(run_chain.Harness2Error) as caught:
+                    run_chain.run_harness2_report(root / "run", root / "out")
+            message = str(caught.exception)
+            self.assertNotIn(secret, message)
+            self.assertNotIn("ghp_", message)
+            self.assertIn("***", message)
+            self.assertNotIn(secret, stdout.getvalue())
+            self.assertIn("***", stdout.getvalue())
+
+    def test_run_harness2_report_stderr_boundary_redacted(self) -> None:
+        """Секрет на границе [-1000:] маскируется ДО среза."""
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "report.py"
+            script.write_text(
+                "import sys\n"
+                f"sys.stderr.write('p' * 990 + {secret!r} + 'tail')\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_REPORT_ENV: str(script),
+                             "NVIDIA_API_KEY": secret}, clear=False
+            ), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(run_chain.Harness2Error) as caught:
+                    run_chain.run_harness2_report(root / "run", root / "out")
+            message = str(caught.exception)
+            self.assertNotIn("ghp_", message)
+            self.assertNotIn(secret, message)
+            self.assertIn("***", message)
+
+    def test_harness2_failed_closed_log_and_meta_redacted(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            args = type("A", (), {"timeout": 60, "image": "img", "target": "sandbox"})()
+            meta = {"attempts": []}
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(
+                        run_chain, "harness2_plan",
+                        side_effect=run_chain.Harness2Error(f"bad plan {secret}"),
+                    ), contextlib.redirect_stdout(stdout):
+                rc = run_chain.run_harness2(
+                    args=args, prompt="p", base=root / "base",
+                    workspace=root / "ws", out_dir=out, verify_checks=[],
+                    seed=None, meta=meta, available_routes=[],
+                )
+            self.assertEqual(rc, 2)
+            meta_text = (out / "meta.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, meta_text)
+            self.assertNotIn("ghp_", meta_text)
+            self.assertIn("***", meta_text)
+            self.assertNotIn(secret, stdout.getvalue())
+            self.assertIn("harness2 failed closed", stdout.getvalue())
+
+    def test_harness2_bench_warning_redacted(self) -> None:
+        """WARNING bench report + meta.harness2.report.error: redact ДО записи."""
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            args = type("A", (), {"timeout": 60, "image": "img", "target": "sandbox"})()
+            meta = {"attempts": []}
+            candidate = {
+                "name": "A",
+                "route": "r1",
+                "model": "m1",
+                "strategy": "s1",
+                "verify": {"verdict": "pass", "attempts": 1},
+                "files": [],
+            }
+            plan = {
+                "candidates": [{"name": "A", "route": {"name": "r1", "model": "m1", "timeout_seconds": 10}, "strategy": "s1"}],
+                "assembler": {"name": "assembler", "route": {"name": "ra", "model": "ma", "timeout_seconds": 10}, "strategy": "assemble"},
+                "capabilities": {},
+            }
+            result = {
+                "name": "A", "dir": str(out / "harness2" / "A"),
+                "patch": None,
+                "meta": {"route": "r1", "model": "m1", "strategy": "s1", "verify": {"verdict": "pass", "attempts": 1}, "files": []},
+                "attempt": {"exit": 0, "error": None},
+            }
+            assembler_result = {
+                "dir": str(out / "harness2" / "assembler"),
+                "patch": None,
+                "meta": {"route": "ra", "model": "ma", "strategy": "assemble", "files": []},
+                "decision_text": "",
+                "attempt": {"exit": 0, "error": None},
+            }
+            selection = {
+                "decision": "A", "decision_source": "fallback",
+                "fallback_decision": "A", "decision_raw": "", "rationale": "",
+                "notes": [], "ranking": [], "final_patch_source": "A",
+            }
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(run_chain, "CHAIN_BUDGET_SECONDS", 0), \
+                    mock.patch.object(run_chain, "harness2_plan", return_value=plan), \
+                    mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0}), \
+                    mock.patch.object(run_chain, "run_harness2_candidate", return_value=result), \
+                    mock.patch.object(run_chain, "run_harness2_assembler", return_value=assembler_result), \
+                    mock.patch.object(run_chain, "harness2_cost_metrics", return_value={}), \
+                    mock.patch.object(run_chain, "validate_harness2_run", return_value={"candidates": [candidate]}), \
+                    mock.patch.object(run_chain, "select_harness2_final", return_value=selection), \
+                    mock.patch.object(
+                        run_chain, "run_harness2_report",
+                        side_effect=run_chain.Harness2Error(f"report failed {secret}"),
+                    ), \
+                    contextlib.redirect_stdout(stdout):
+                run_chain.run_harness2(
+                    args=args, prompt="p", base=root / "base",
+                    workspace=root / "ws", out_dir=out, verify_checks=[],
+                    seed=None, meta=meta, available_routes=[],
+                )
+            meta_text = (out / "meta.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, meta_text)
+            self.assertNotIn("ghp_", meta_text)
+            self.assertIn("***", meta_text)
+            self.assertIn("WARNING: harness2 bench report failed", stdout.getvalue())
+            self.assertNotIn(secret, stdout.getvalue())
+
+    def test_run_harness2_candidate_chain_error_attempt_redacted(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "cand"
+            candidate = {
+                "name": "cand-a",
+                "route": {
+                    "name": "only", "provider": "nvidia",
+                    "model": run_chain.NVIDIA_NEMOTRON, "key_env": "NVIDIA_API_KEY",
+                },
+                "strategy": "direct",
+            }
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(
+                        run_chain, "run_route",
+                        side_effect=run_chain.ChainError(f"rsync err {secret}"),
+                    ):
+                result = run_chain.run_harness2_candidate(
+                    candidate, prompt="p", base=root / "base",
+                    workspace=root / "ws", out_dir=out_dir,
+                    timeout=10, image="img", deadline=None, seed=None,
+                    verify_checks=[], target="sandbox",
+                )
+            self.assertNotIn(secret, result["attempt"]["error"])
+            self.assertIn("***", result["attempt"]["error"])
+
+    def test_main_fatal_redacted_in_meta_and_stderr(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            bad_chain = root / "chain.json"
+            bad_chain.write_text("[]", encoding="utf-8")
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(
+                        run_chain, "_main",
+                        side_effect=RuntimeError(f"boom {secret}"),
+                    ), contextlib.redirect_stderr(stderr):
+                rc = run_chain.main([
+                    "--chain", str(bad_chain), "--prompt", "p",
+                    "--base", str(root), "--workspace", str(root / "ws"),
+                    "--out", str(out), "--target", "sandbox",
+                    "--issue", "1", "--base-sha", "a" * 40,
+                ])
+            self.assertEqual(rc, 1)
+            meta_text = (out / "meta.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, meta_text)
+            self.assertNotIn("ghp_", meta_text)
+            self.assertIn("***", meta_text)
+            self.assertNotIn(secret, stderr.getvalue())
+            self.assertNotIn("ghp_", stderr.getvalue())
+            self.assertIn("fatal:", stderr.getvalue())
+
+    def test_orchestrator_result_redacted_before_slice(self) -> None:
+        """response.result модели-субагента: redact ДО среза и записи."""
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "ws"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            from scripts import subagent_protocol as sp
+
+            holder: dict[str, object] = {}
+
+            def fake_write(ws, request):
+                holder["request"] = request
+
+            def fake_read(ws, request_id=""):
+                req = holder["request"]
+                return sp.SubagentResponse(
+                    id=req.id,
+                    status="completed",
+                    result="r" * 10 + secret + " tail",
+                    route_id=req.route_id,
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+                    mock.patch.object(run_chain, "write_request", side_effect=fake_write), \
+                    mock.patch.object(run_chain, "read_response", side_effect=fake_read):
+                result = run_chain.call_orchestrated_subagent(
+                    workspace, out, kind="review", task="t", context="c",
+                    route_id="rid", deadline=time.monotonic() + 5,
+                )
+            self.assertNotIn(secret, result["result"])
+            self.assertNotIn("ghp_", result["result"])
+            self.assertIn("***", result["result"])
+            stored = (out / "orchestrator.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, stored)
+            self.assertNotIn("ghp_", stored)
+
+    def test_per_candidate_prompt_symlink_not_read(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "harness2"
+            cand_dir = run_dir / "A"
+            cand_dir.mkdir(parents=True)
+            victim = root / "victim.txt"
+            victim.write_text(f"HOST_VICTIM {secret}\n", encoding="utf-8")
+            (cand_dir / "prompt.txt").symlink_to(victim)
+            (cand_dir / "memory.json").symlink_to(victim)
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False):
+                prompt, info = run_chain._harness2_candidate_prompt(
+                    run_dir, "A", "fallback prompt",
+                    {"modes": {"A": "baseline", "B": "baseline"}, "override": None},
+                    target="sandbox",
+                )
+            self.assertNotIn("HOST_VICTIM", prompt)
+            self.assertNotIn(secret, prompt)
+            self.assertIn("fallback prompt", prompt)
+            self.assertEqual(info, {})
