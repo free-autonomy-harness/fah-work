@@ -628,12 +628,14 @@ class SubagentMonitor:
                 self.stats["by_role"] = self.stats.get("by_role", {})
                 self.stats["by_role"][role] = int(self.stats["by_role"].get(role, 0)) + 1
             self.stats["requests"].append({
-                "id": request.id,
+                # id (имя каталога очереди) и route_id приходят из запроса:
+                # redact, чтобы env-секрет не попал в stats_file.
+                "id": redact(str(request.id)),
                 "type": kind,
                 "role": request.role or None,
                 "status": response.status,
                 "model": self.last_model or None,
-                "route_id": request.route_id,
+                "route_id": redact(str(request.route_id)),
                 "duration_s": round(time.monotonic() - started, 2),
             })
         self._write_stats()

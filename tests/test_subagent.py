@@ -876,6 +876,59 @@ class SubagentMonitorStderrRedactTest(unittest.TestCase):
             self.assertNotIn(self.SECRET, err)
 
 
+class SubagentStatsRedactTest(unittest.TestCase):
+    """stats_file (subagents.json) не пишет сырые request_id/route_id с секретом."""
+
+    SECRET = "abcdefghijklmnop"
+
+    def test_stats_redacts_secret_in_request_id_and_route_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stats = root / "out" / "subagents.json"
+            monitor = SubagentMonitor(
+                workspace=root, api_key="k" * 12, models=["m/one"],
+                stats_file=stats,
+            )
+            request = SubagentRequest.create(
+                "general", "t", route_id=f"route-{self.SECRET}",
+            )
+            request.id = f"req-{self.SECRET}"
+            response = SubagentResponse(
+                id=request.id, status="completed", route_id=request.route_id,
+                result="ok",
+            )
+            with mock.patch.dict(
+                os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False
+            ):
+                monitor._record(request, response, time.monotonic())
+            raw = stats.read_text(encoding="utf-8")
+            self.assertNotIn(self.SECRET, raw)
+            data = json.loads(raw)
+            self.assertEqual(data["requests"][0]["id"], "req-***")
+            self.assertEqual(data["requests"][0]["route_id"], "route-***")
+
+    def test_stats_keeps_normal_request_id_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stats = root / "out" / "subagents.json"
+            monitor = SubagentMonitor(
+                workspace=root, api_key="k" * 12, models=["m/one"],
+                stats_file=stats,
+            )
+            request = SubagentRequest.create("general", "t", route_id="r1")
+            request.id = "req-1234567890ab"
+            response = SubagentResponse(
+                id=request.id, status="completed", route_id="r1", result="ok",
+            )
+            with mock.patch.dict(
+                os.environ, {"HARNESS_TEST_TOKEN": self.SECRET}, clear=False
+            ):
+                monitor._record(request, response, time.monotonic())
+            data = json.loads(stats.read_text(encoding="utf-8"))
+            self.assertEqual(data["requests"][0]["id"], "req-1234567890ab")
+            self.assertEqual(data["requests"][0]["route_id"], "r1")
+
+
 class RunAgentShTest(unittest.TestCase):
     """run_agent.sh: router-ветка монитора и fail-fast для относительного chain."""
 
