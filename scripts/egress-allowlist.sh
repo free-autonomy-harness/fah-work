@@ -66,7 +66,8 @@ egress_collect_base_url() {
     local bu_host="" bu_port=""
     read -r bu_host bu_port <<< "$(egress_parse_base_url "$HERMES_BASE_URL")"
     if egress_is_loopback_host "$bu_host"; then
-        log "HERMES_BASE_URL=$HERMES_BASE_URL указывает на loopback; из контейнера хост доступен как host.docker.internal"
+        # Не логируем полный HERMES_BASE_URL: в нём могут быть путь/креды.
+        log "HERMES_BASE_URL host $bu_host:$bu_port указывает на loopback; из контейнера хост доступен как host.docker.internal"
         return 0
     fi
     local bu_ips="" ip=""
@@ -123,10 +124,24 @@ egress_apply_iptables() {
     # IPv6 не должен обходить OUTPUT DROP: если демен включил IPv6, политика
     # iptables не распространяется на ip6tables.
     if command -v ip6tables >/dev/null 2>&1; then
-      ip6tables -F OUTPUT 2>/dev/null || true
-      ip6tables -P OUTPUT DROP 2>/dev/null || true
-      ip6tables -A OUTPUT -o lo -j ACCEPT 2>/dev/null || true
-      ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+      # Ошибка ip6tables не должна молча оставлять IPv6 открытым: только
+      # подтверждённые DROP-политика/правила, иначе fail-closed.
+      if ! ip6tables -F OUTPUT; then
+        log "ERROR: ip6tables -F OUTPUT failed; refusing to start with unrestricted IPv6"
+        return 1
+      fi
+      if ! ip6tables -P OUTPUT DROP; then
+        log "ERROR: ip6tables -P OUTPUT DROP failed; refusing to start with unrestricted IPv6"
+        return 1
+      fi
+      if ! ip6tables -A OUTPUT -o lo -j ACCEPT; then
+        log "ERROR: ip6tables loopback rule failed; refusing to start"
+        return 1
+      fi
+      if ! ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; then
+        log "ERROR: ip6tables conntrack rule failed; refusing to start"
+        return 1
+      fi
       log "IPv6 OUTPUT default DROP configured"
     else
       log "WARNING: ip6tables missing, IPv6 egress is not restricted"

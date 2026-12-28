@@ -51,12 +51,14 @@ jobs:
           if [ -n "$ROUTE" ]; then
             # Whitelist строго по списку, а не regex: канонические имена
             # содержат точку (minimax-m3.1-flash-nvidia), и regex [a-z0-9-]
-            # отвергал их (живой run 47694259248). Подстановка в fromJSON
-            # безопасна: имя обязано совпасть с кавычками внутри ALL.
-            case "$ALL" in
-              *"\"$ROUTE\""*) ;;
-              *) echo "unknown route: $ROUTE" >&2; exit 1;;
-            esac
+            # отвергал их (живой run 47694259248). Точное членство через
+            # json.loads: подстрочная проверка пропускала бы ROUTE вида
+            # 'route-a", "route-b'. Подстановка в fromJSON безопасна: имя
+            # обязано быть ровно одним элементом списка ALL.
+            if ! python3 -c 'import json, sys; sys.exit(0 if sys.argv[2] in json.loads(sys.argv[1]) else 1)' "$ALL" "$ROUTE"; then
+              echo "unknown route: $ROUTE" >&2
+              exit 1
+            fi
             echo "matrix=[\"$ROUTE\"]" >> "$GITHUB_OUTPUT"
           else
             echo "matrix=$ALL" >> "$GITHUB_OUTPUT"

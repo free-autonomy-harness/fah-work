@@ -134,6 +134,22 @@ class CheckModelsRoutesTest(unittest.TestCase):
                 self.assertNotEqual(code, 0, f"инъекция принята: {route!r}")
                 self.assertNotIn("matrix=", output)
 
+    def test_quoted_pair_substring_is_not_whitelisted(self) -> None:
+        """Подстрочная проверка `case *"\"$ROUTE\""*` пропускала ROUTE,
+        составленный из двух легальных имён: `route-a", "route-b`."""
+        route_a, route_b = self.routes[0], self.routes[1]
+        for route in (
+            f'{route_a}", "{route_b}',
+            f'{route_a}"',
+            f'"{route_a}',
+            f'{route_a}", "x',
+        ):
+            with self.subTest(route=route):
+                code, output, err = _run(self.script, route)
+                self.assertNotEqual(code, 0, f"обход whitelist принят: {route!r}")
+                self.assertIn("unknown route", err)
+                self.assertNotIn("matrix=", output)
+
     def test_empty_route_expands_to_all(self) -> None:
         code, output, err = _run(self.script, "")
         self.assertEqual(code, 0, err)

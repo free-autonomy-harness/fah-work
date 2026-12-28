@@ -35,6 +35,7 @@ from scripts.assembler_layer import (
     parse_decision,
     rank_candidates,
     run_candidates,
+    run_parallel_ordered,
     run_candidates_tolerant,
     select_final_patch,
     validate_candidates,
@@ -352,6 +353,21 @@ class RunCandidatesTest(unittest.TestCase):
 
         with self.assertRaisesRegex(AssemblerLayerError, "candidate A executor failed"):
             run_candidates(plans(), executor)
+
+    def test_executor_error_redacts_secret(self):
+        secret = "sk-very-secret-value-123456"
+
+        def executor(candidate: CandidatePlan) -> CandidateOutcome:
+            if candidate.name == "A":
+                raise RuntimeError(f"failed with {secret}")
+            return outcome("B")
+
+        with mock.patch.dict(os.environ, {"FAKE_API_KEY": secret}, clear=False):
+            with self.assertRaises(AssemblerLayerError) as ctx:
+                run_parallel_ordered(["A"], lambda item: executor(plan("A")))
+        message = str(ctx.exception)
+        self.assertNotIn(secret, message)
+        self.assertIn("***", message)
 
     def test_executor_must_be_callable(self):
         with self.assertRaisesRegex(AssemblerLayerError, "must be callable"):

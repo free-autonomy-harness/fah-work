@@ -109,6 +109,84 @@ class PublishSmokeTest(unittest.TestCase):
         self.assertEqual(code, 1)
         set_variable.assert_not_called()
 
+    def test_bool_false_exit_is_not_success(self) -> None:
+        """exit=false — bool, а False == 0: старый `!= 0` пропускал fail-open."""
+        self.write_all()
+        self.write(ROUTES[0], {"route": ROUTES[0], "exit": False})
+        code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_non_int_exit_codes_are_rejected(self) -> None:
+        for bad in (True, "0", 0.0, None):
+            with self.subTest(exit=bad):
+                self.write_all()
+                self.write(ROUTES[0], {"route": ROUTES[0], "exit": bad})
+                code, set_variable = self.run_main()
+                self.assertEqual(code, 1, f"exit={bad!r} accepted")
+                set_variable.assert_not_called()
+
+    def test_non_object_result_is_rejected(self) -> None:
+        self.write_all()
+        self.write(ROUTES[0], ["exit", 0])
+        code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_oversized_result_file_is_rejected(self) -> None:
+        self.write_all()
+        (self.results / f"result-{ROUTES[0]}.json").write_text(
+            " " * (publish_smoke.RESULT_FILE_LIMIT + 1), encoding="utf-8"
+        )
+        code, set_variable = self.run_main()
+        self.assertEqual(code, 1)
+        set_variable.assert_not_called()
+
+    def test_cross_origin_redirect_does_not_leak_token(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        seen: list[str | None] = []
+
+        class Target(BaseHTTPRequestHandler):
+            def do_PATCH(self):  # noqa: N802
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                return
+
+        class Redirector(BaseHTTPRequestHandler):
+            target_url = ""
+
+            def do_PATCH(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", self.target_url)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        target = HTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=target.serve_forever, daemon=True).start()
+        self.addCleanup(target.server_close)
+        self.addCleanup(target.shutdown)
+        Redirector.target_url = f"http://127.0.0.1:{target.server_port}/steal"
+        redirector = HTTPServer(("127.0.0.1", 0), Redirector)
+        threading.Thread(target=redirector.serve_forever, daemon=True).start()
+        self.addCleanup(redirector.server_close)
+        self.addCleanup(redirector.shutdown)
+        old_api = publish_smoke.API
+        publish_smoke.API = f"http://127.0.0.1:{redirector.server_port}"
+        self.addCleanup(setattr, publish_smoke, "API", old_api)
+        with self.assertRaises(RuntimeError) as ctx:
+            publish_smoke.api("PATCH", "/repos/o/r/actions/variables/X", "ghp_secret_token_123456", {"value": "none"})
+        self.assertIn("302", str(ctx.exception))
+        self.assertEqual(seen, [])
+        self.assertNotIn("ghp_secret_token_123456", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

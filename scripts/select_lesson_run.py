@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,53 @@ GITHUB_API = "https://api.github.com"
 USER_AGENT = "free-autonomy-harness"
 DEFAULT_WORKFLOW = "agent.yml"
 DEFAULT_ARTIFACT = "harness-output"
+# Лимит чтения JSON-ответа GitHub API (как RESPONSE_READ_LIMIT в provider_smoke).
+RESPONSE_READ_LIMIT = 262_144
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост.
+
+    urllib по умолчанию переносит Authorization на новый URL при 302.
+    Возврат None превращает cross-origin редирект в HTTPError (fail-closed).
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_GITHUB_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def _open_github(req: urllib.request.Request, timeout: int):
+    """Opener для GitHub API; тесты могут патчить эту точку."""
+    return _GITHUB_OPENER.open(req, timeout=timeout)
+
+
+def _read_limited(resp, limit: int = RESPONSE_READ_LIMIT) -> bytes:
+    return resp.read(limit)
 
 
 class SelectionError(RuntimeError):
@@ -54,8 +102,8 @@ class GitHubAPI:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            with _open_github(req, timeout=30) as resp:
+                return json.loads(_read_limited(resp).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             # Тело ответа GitHub внешнее (может отражать untrusted-данные или
             # значение токена) — в сообщение только через redact().

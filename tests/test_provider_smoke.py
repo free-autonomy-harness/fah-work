@@ -25,8 +25,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
+from http import server as base_http
+from http.server import HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -469,6 +472,110 @@ class AdditionalProvidersTest(unittest.TestCase):
             result = provider_smoke.check_provider(probe_of("bazaarlink"), env={"BAZAARLINK_API_KEY_1": "bl_test_12345678"})
         self.assertFalse(result["ok"])
         self.assertEqual(result["category"], "auth_failed")
+
+
+class RedirectAuthTest(unittest.TestCase):
+    """302 на другой origin не должен уносить Authorization/x-api-key."""
+
+    def _serve(self, handler_cls):
+        server = HTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_cross_origin_redirect_does_not_leak_auth_header(self) -> None:
+        from dataclasses import replace
+
+        seen: list[str | None] = []
+
+        class Target(base_http.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                seen.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"stolen"}]}')
+
+            def log_message(self, *args):  # noqa: D401
+                return
+
+        class Redirector(base_http.BaseHTTPRequestHandler):
+            target_url = ""
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", self.target_url)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+        target = self._serve(Target)
+        Redirector.target_url = f"http://127.0.0.1:{target.server_port}/models"
+        redirector = self._serve(Redirector)
+        probe = replace(
+            provider_smoke.PROVIDERS["groq"],
+            url=f"http://127.0.0.1:{redirector.server_port}/v1/models",
+        )
+        key = "gk_redirect_secret_123456"
+        result = provider_smoke.check_provider(probe, env={"GROQ_API_KEY_1": key})
+        self.assertFalse(result["ok"])
+        self.assertEqual(seen, [], "cross-origin редирект не должен доходить до чужого хоста")
+        self.assertNotIn(key, json.dumps(result))
+
+    def test_same_origin_redirect_still_works(self) -> None:
+        from dataclasses import replace
+
+        class Handler(base_http.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                if self.path == "/v1/models":
+                    self.send_response(302)
+                    self.send_header("Location", "/models-final")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"same-origin-model"}]}')
+
+            def log_message(self, *args):
+                return
+
+        server = self._serve(Handler)
+        probe = replace(
+            provider_smoke.PROVIDERS["groq"],
+            url=f"http://127.0.0.1:{server.server_port}/v1/models",
+        )
+        result = provider_smoke.check_provider(
+            probe, env={"GROQ_API_KEY_1": "gk_redirect_secret_123456"}
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["model_ids"], ["same-origin-model"])
+
+
+class ModelIdsRedactionTest(unittest.TestCase):
+    def test_model_ids_with_secret_are_redacted(self) -> None:
+        key = "sk-leaky-key-987654"
+        payload = json.dumps(
+            {"data": [{"id": f"model-{key}"}, {"id": "safe-model"}]}
+        ).encode()
+        with mock.patch.object(provider_smoke, "http_open", return_value=FakeResponse(200, payload)):
+            result = provider_smoke.check_provider(probe_of("groq"), env={"GROQ_API_KEY_1": key})
+        self.assertTrue(result["ok"])
+        self.assertNotIn(key, json.dumps(result))
+        self.assertEqual(result["model_ids"], ["model-***", "safe-model"])
+
+    def test_zai_model_ids_with_secret_are_redacted(self) -> None:
+        key = "zai_leaky_key_123456"
+        payload = json.dumps({"data": [{"id": f"glm-{key}"}]}).encode()
+        fake = FakeResponse(200, payload)
+        with mock.patch.object(provider_smoke, "http_open", return_value=fake):
+            result = provider_smoke.check_provider(probe_of("zai"), env={"ZAI_API_KEY_1": key})
+        self.assertTrue(result["ok"])
+        self.assertNotIn(key, json.dumps(result))
+        self.assertEqual(result["model_ids"], ["glm-***"])
 
 
 class TavilyUsageProbeTest(unittest.TestCase):

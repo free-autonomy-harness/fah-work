@@ -533,6 +533,76 @@ class EgressAllowlistTest(unittest.TestCase):
                 self.assertIn("iptables -P OUTPUT DROP", rules)
                 self.assertEqual(self._accept_destinations(rules), set())
 
+    def test_loopback_log_does_not_include_full_base_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = Path(tmp) / "bin"
+            stub_dir.mkdir()
+            log_path = Path(tmp) / "iptables.log"
+            for name in ("iptables", "ip6tables"):
+                stub = stub_dir / name
+                stub.write_text(
+                    "#!/usr/bin/env bash\n"
+                    f"printf '{name} %s\\n' \"$*\" >> \"$EGRESS_STUB_LOG\"\n",
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+            env["EGRESS_STUB_LOG"] = str(log_path)
+            env["HERMES_BASE_URL"] = "http://localhost:3001/v1?token=LOOPBACK-SECRET"
+            body = (
+                f"source {shlex.quote(str(EGRESS_SCRIPT))}\n"
+                "egress_collect_base_url\n"
+            )
+            proc = subprocess.run(
+                ["bash", "-c", body], env=env, text=True, capture_output=True, check=False
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("localhost:3001", proc.stderr)
+            self.assertNotIn("LOOPBACK-SECRET", proc.stderr)
+            self.assertNotIn("/v1", proc.stderr)
+
+    def test_ip6tables_failure_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = Path(tmp) / "bin"
+            stub_dir.mkdir()
+            log_path = Path(tmp) / "iptables.log"
+            iptables = stub_dir / "iptables"
+            iptables.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf 'iptables %s\\n' \"$*\" >> \"$EGRESS_STUB_LOG\"\n",
+                encoding="utf-8",
+            )
+            iptables.chmod(0o755)
+            ip6tables = stub_dir / "ip6tables"
+            ip6tables.write_text(
+                "#!/usr/bin/env bash\n"
+                "if [[ \"$*\" == *'-P OUTPUT DROP'* ]]; then\n"
+                "  echo 'ip6tables: permission denied' >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            ip6tables.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+            env["EGRESS_STUB_LOG"] = str(log_path)
+            env.pop("HERMES_BASE_URL", None)
+            body = (
+                f"source {shlex.quote(str(EGRESS_SCRIPT))}\n"
+                "ALLOWED_IPS=(203.0.113.10)\n"
+                "BASE_URL_IPS=()\n"
+                "BASE_URL_PORT=''\n"
+                "egress_apply_iptables\n"
+            )
+            proc = subprocess.run(
+                ["bash", "-c", body], env=env, text=True, capture_output=True, check=False
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("IPv6 OUTPUT default DROP configured", proc.stderr)
+            self.assertIn("ERROR", proc.stderr)
+
     def test_dns_and_loopback_are_the_documented_contract(self) -> None:
         _, rules = self._collect_and_apply("https://freellmapi.example.test/v1", [])
         # DNS разрешён именно так, как записано в скрипте (udp+tcp/53 без

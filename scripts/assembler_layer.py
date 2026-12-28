@@ -491,7 +491,7 @@ def run_parallel_ordered(
                 results.append(None)
         if errors:
             idx, exc = errors[0]
-            detail = str(exc).strip()[:200] or type(exc).__name__
+            detail = _safe(str(exc).strip())[:200] or type(exc).__name__
             failed = ", ".join(str(i) for i, _ in errors)
             raise AssemblerLayerError(
                 f"executor failed for item(s) {failed}: {detail}"

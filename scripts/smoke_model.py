@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,8 @@ from scripts.run_chain import (  # noqa: E402
 
 DEEP_SMOKE_FILE = "harness-smoke.txt"
 DEEP_SMOKE_MARKER = "harness-smoke-ok"
+DEEP_SMOKE_MAX_BYTES = 65_536
+LOG_READ_LIMIT = 262_144
 DEEP_SMOKE_PROMPT = (
     "Deep smoke of Hermes file tools. In the current workspace (/workspace): "
     "1) read the existing file README.md; "
@@ -39,12 +43,41 @@ DEEP_SMOKE_PROMPT = (
 )
 
 
+def _read_workspace_file(path: Path, limit: int) -> bytes:
+    """Прочитать регулярный файл workspace без симлинков и с лимитом размера.
+
+    Workspace пишет недоверенная модель: симлинк на файл хоста не должен
+    читаться и попадать в detail/artifact, а гигантский файл — в память.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{path.name} is not a regular file")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"{path.name} exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def deep_smoke_check(workspace: Path) -> dict[str, Any]:
     """Независимо проверить small edit, а не верить только тексту модели."""
     marker_path = workspace / DEEP_SMOKE_FILE
     try:
-        content = marker_path.read_text(encoding="utf-8")
-    except OSError as exc:
+        raw = _read_workspace_file(marker_path, DEEP_SMOKE_MAX_BYTES)
+        content = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         return {
             "ok": False,
             "file": DEEP_SMOKE_FILE,
@@ -141,7 +174,17 @@ def main(argv: list[str] | None = None) -> int:
                 image=args.image,
             )
             log_file = out / f"route-{route['name']}.log"
-            text = log_file.read_text(encoding="utf-8").strip() if log_file.exists() else ""
+            if log_file.is_symlink():
+                text = ""
+            elif log_file.exists():
+                try:
+                    text = _read_workspace_file(log_file, LOG_READ_LIMIT).decode(
+                        "utf-8", "replace"
+                    ).strip()
+                except OSError:
+                    text = ""
+            else:
+                text = ""
             if result.get("exit") == 0 and not text:
                 result["exit"] = 1
                 result["error"] = "empty model output"
