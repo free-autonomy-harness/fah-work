@@ -644,7 +644,9 @@ class SubagentMonitor:
         response = self._execute_subagent(request, workspace)
         write_response(workspace, response)
         self._record(request, response, started)
-        print(f"[subagent-monitor] Request {request.id} ({request.type}) {response.status}")
+        print(
+            f"[subagent-monitor] Request {redact(request.id)} ({request.type}) {response.status}"
+        )
 
     def _quarantine_request(self, workspace: Path, request_id: str) -> bool:
         """Убрать из очереди request.json с невалидным именем каталога.
@@ -689,7 +691,7 @@ class SubagentMonitor:
                 continue
             clear_request(workspace, request_id)
             print(
-                f"[subagent-monitor] Rejected invalid request {request_id}: "
+                f"[subagent-monitor] Rejected invalid request {redact(request_id)}: "
                 f"{redact(str(error))}",
                 file=sys.stderr,
             )

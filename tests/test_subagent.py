@@ -726,6 +726,69 @@ class SubagentMonitorStderrRedactTest(unittest.TestCase):
             self.assertIn("***", err)
             self.assertNotIn(self.SECRET, err)
 
+    def test_reject_invalid_request_id_with_env_secret_is_redacted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            request_id = "req-abcdefghijklmnop"
+            root = workspace / ".harness-subagents" / request_id
+            root.mkdir(parents=True)
+            (root / "request.json").write_text(
+                json.dumps({
+                    "id": request_id, "type": "general", "task": "t",
+                    "role": "unknown-role",
+                }),
+                encoding="utf-8",
+            )
+            monitor = SubagentMonitor(
+                workspace=workspace, api_key="k" * 12, models=["m/one"],
+                stats_file=None,
+            )
+            import contextlib
+            import io
+            stderr = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"HARNESS_TEST_TOKEN": "abcdefghijklmnop"}, clear=False
+            ):
+                with contextlib.redirect_stderr(stderr):
+                    monitor._reject_invalid(workspace)
+            err = stderr.getvalue()
+            self.assertIn("Rejected invalid request req-***:", err)
+            self.assertIn("***", err)
+            self.assertNotIn("abcdefghijklmnop", err)
+
+    def test_claimed_request_stdout_redacts_request_id_secret(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            monitor = SubagentMonitor(
+                workspace=workspace, api_key="k" * 12, models=["m/one"],
+                stats_file=None,
+            )
+            request_id = "req-abcdefghijklmnop"
+            request = SubagentRequest.create("general", "t")
+            request.id = request_id
+            response = SubagentResponse(
+                id=request_id, status="completed", route_id="", result="ok"
+            )
+            out = io.StringIO()
+            with mock.patch.dict(
+                os.environ, {"HARNESS_TEST_TOKEN": "abcdefghijklmnop"}, clear=False
+            ), mock.patch.object(
+                monitor, "_execute_subagent", return_value=response
+            ), mock.patch(
+                "scripts.subagent_monitor.write_response"
+            ), mock.patch.object(
+                monitor, "_record"
+            ), contextlib.redirect_stdout(out):
+                monitor._process_claimed(request, workspace)
+            text = out.getvalue()
+            self.assertIn(
+                "[subagent-monitor] Request req-*** (general) completed", text
+            )
+            self.assertNotIn("abcdefghijklmnop", text)
+
     def test_reject_invalid_oserror_stderr_redacts_secret(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
