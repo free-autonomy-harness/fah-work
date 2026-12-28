@@ -44,22 +44,36 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 ## Секреты и права, которые реально нужны
 
-- **`SUBQ_API_KEY`** — ключ провайдера `subq` в key-slots/очередях
-  (Q4/Q5/Q6). В боевой цепочке `fah-work` SubQ-маршрута больше нет
-  (2026-12-23: модели везде Nemotron; ключ в харнес не возвращается),
-  провайдер остаётся декларативным в `fah.config.yml`.
+- **`SUBQ_API_KEY`** — ключ опционального direct-провайдера `subq`
+  (key-slots/очереди Q4/Q5/Q6). В боевой цепочке `fah-work`
+  (`scripts/model_chain.json`) SubQ-маршрута больше нет (2026-12-23: модели
+  везде Nemotron), но провайдер не выключен: allowlist `SUBQ_API_KEY` +
+  `SUBQ_API_KEY_2..16` живой в `task-runner.yml` и `review-fix.yml`
+  (выбор имени — `scripts/key_slots.py select-queue --queue subq`), в
+  `fah.config.yml` — `providers.subq` (`priority`: issue `[3]`,
+  service `[1,2]`). Пустая SubQ-очередь прогон не роняет: строго
+  `select-queue --queue subq` при пустой очереди падает fail-closed (exit 1 /
+  QueueSelectionError), а обёртка-шаг в `task-runner.yml:299-303` ловит это
+  и пишет пустое `name=`; downstream получает пустой `SUBQ_API_KEY`
+  (direct subq routes disabled).
 - **`NVIDIA_API_KEY`** — ключ NVIDIA-маршрута цепочки
   (`nemotron-super-vl-nvidia`; org secret, visibility на `fah-work`).
   Опционально несколько ключей `NVIDIA_API_KEY_1..16`. Ёмкость харнеса —
   сумма лимитов живых ключей: `providers.<p>.limit` из `fah.config.yml`
   (override `HARNESS_KEY_LIMIT_<PROVIDER>`); переменная
   `HARNESS_KEY_SLOTS=N` — только fallback-коридор для CI, когда живых
-  ключей не обнаружено. Очереди: Q1 `issue` (base + нечётные ключи) и
+  ключей не обнаружено. Очереди: Q1 `issue` (нечётные ключи; одиночный base
+  `NVIDIA_API_KEY` — только fallback при их отсутствии, не в сумме) и
   Q2 `service` (чётные), без fallback между ними; выбирает ключ
   `python scripts/key_slots.py select-queue --queue <q> --discriminator
   <issue> --config fah.config.yml` (env-режим, из secrets allowlist'ом).
   Слот/ключ не найден → fail-closed: отсутствующий ключ не подменяется
-  чужим.
+  чужим. Явный allowlist секретов вместо дампа `secrets` (A-37, work#141):
+  `task-runner.yml` принимает `NVIDIA_API_KEY` + нечётные `_1.._15` (Q1) и
+  `SUBQ_API_KEY` + `_2.._16`, в логи/outputs идёт только имя ключа.
+  `review-fix` резолвит слот как task-режим `agent.yml` (work#156):
+  `NVIDIA_API_KEY_<slot>` (slot 1, `HARNESS_KEY_SLOTS`), legacy одиночный
+  ключ — только при `slots=1`.
 - **`MISTRAL_API_KEY_1`** — ключ mistral.ai (тот же секрет, что и слот
   mistral для FreeLLMAPI-роутера и provider-smoke); прямой провайдер mistral
   поддержан в `run_chain.py`, но в боевой цепочке маршрута нет.
@@ -95,9 +109,10 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 
 - Лестница сложности `scripts/complexity.py` схлопнута до этой же модели:
   уровни 1–6 отображаются на Nemotron, более способных маршрутов в лестнице
-  нет. SubQ-ключ в харнес не возвращается (2026-12-23, #114 закрыт);
-  провайдер `subq` остаётся поддержанным в `run_chain.py` (как прямой
-  mistral), но в боевой цепочке его нет.
+  нет. SubQ-маршрут в боевую цепочку не возвращается (2026-12-23, #114
+  закрыт); провайдер `subq` остаётся поддержанным в `run_chain.py` (как
+  прямой mistral), allowlist SubQ-ключей живой (см. «Секреты»), но в боевой
+  цепочке его нет.
 - **Выдуманные прямые маршруты сторонних агрегаторов удалены** (факт владельца
   2026-12-22): в харнесе два агрегатора — NVIDIA и FreeLLMAPI; внешние
   upstream'ы подключаются только внутри FreeLLMAPI, отдельного провайдера и
@@ -118,11 +133,23 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   `nvidia/nemotron-3.5-super-vl-120b-a12b` и убрала из боевой цепочки прямой
   `mistral-large-4` (его NVIDIA-вариант отдал 410 Gone и удалён раньше).
   2026-12-23 из цепочки убран и SubQ-маршрут: модели везде Nemotron
-  (решение владельца, SubQ-ключ в харнес не возвращается).
+  (решение владельца; allowlist SubQ-ключей остаётся только для
+  опционального direct-провайдера).
   Kilo `kilo/nvidia/nemotron-3.5-super-vl:free` осознанно не подключён: в
   контуре нет endpoint'а kilo (нет провайдера в `provider_smoke.py`, workflow
   и секретах). Когда endpoint будет заведён, kilo подключается отдельным
   решением, секрет — `KILO_API_KEY`; endpoint не выдумываем.
+- **Harness²** (секция `harness2` в `fah.config.yml`, T122/T129): два
+  кандидата A/B (стратегии `direct`/`tests-first`, память A —
+  `retrieved`/`playbook`, B — `baseline`/`shadow`) и assembler, который
+  всегда пишет свою финальную версию (`DECISION: own_version`). Примитивы —
+  `scripts/harness2.py`, слой кандидатов/assembler — `scripts/assembler_layer.py`,
+  проводка — `scripts/run_chain.py`. В workflow включён по умолчанию
+  (`HARNESS2_ENABLED` из vars, default `1`, `0` — выключить), настройки
+  `HARNESS2_STRATEGIES`, `HARNESS2_MEMORY_MODES`, `HARNESS2_ASSEMBLER_ROUTE`;
+  в `fah.config.yml` `harness2.enabled: false` (дефолт run_chain локально/в
+  тестах, пока env не задан); отчёт/бенч —
+  `fah-shell/scripts/candidate_report.py` (`out/harness2` → `out/bench`).
 
 ## Что здесь лежит (кратко)
 
@@ -130,16 +157,27 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
 |---|---|
 | `scripts/run_agent.sh`, `scripts/run_chain.py` | Docker + цепочка моделей + fallback; watchdog простоя маршрута (`HARNESS_ROUTE_IDLE_SECONDS`, default 1200 с, 0 = off) считает прогрессом и mtime файлов, и вывод контейнера |
 | `scripts/model_chain.json` | единый список моделей для агента и субагентов |
+| `scripts/key_slots.py`, `fah.config.yml` | ключи/очереди Q1 `issue`, Q2 `service`, Q4–Q6 `subq`: `select-queue`, лимиты `providers.*.limit`, `priority`, fail-closed |
+| `scripts/task_spec.py`, `scripts/review_fix_spec.py` | единый JSON task-spec (issue/pr-fix/meta-review: exact SHA, masked-тексты, `token_scope`) и review-fix-спека |
+| `scripts/harness2.py`, `scripts/assembler_layer.py` | Harness²: примитивы (`DECISION`, ранг, конфиг) и слой двух кандидатов + assembler |
+| `scripts/redact.py` | единое маскирование секретов в логах, отчётах и артефактах |
 | `scripts/preflight_once.py` | короткий preflight перед каждым маршрутом (endpoint маршрута: NVIDIA, SubQ или роутер) |
 | `scripts/fetch_issue.py` | промпт из issue + state + команды verify |
-| `scripts/notify.py` | dispatch `core/publish`, structured-диагностика |
+| `scripts/notify.py` | dispatch `core/publish` и `harness-event` в `fah-connection`, cost-отчёт, structured-диагностика |
 | `scripts/smoke_model.py` | smoke одного маршрута (`--preflight`, `--deep`) |
 | `scripts/provider_smoke.py`, `.github/workflows/provider-smoke.yml` | auth-only smoke внешних провайдеров (`work / provider-smoke`, 14 провайдеров: anyapi, kiwi, tokenreply, tavily, exa, cohere, groq, mistral, zai, firecrawl, opencode, agnes, routeway, bazaarlink; секреты `*_API_KEY_1`): GET models/usage или POST с пустым телом, без chat/generation (#232). z.ai (`zai`) — domestic `open.bigmodel.cn`, при 401/403 один probe global `api.z.ai`. `opencode`: free-маршруты могут требовать official OpenCode client — auth/list НЕ доказывает chat через FreeLLMAPI |
 | `scripts/egress-allowlist.sh` | iptables-белый список исходящих соединений контейнера |
 | `scripts/subagent_*.py` | субагенты: explore/review, atomic queue, route deadline; router endpoint через `HERMES_BASE_URL` (роль coding — только NVIDIA, fail-closed) |
 | `scripts/structured_memory.py`, `memory/playbook.md` | память агента (shadow / playbook / retrieved) |
-| `.github/workflows/agent.yml` | `work / agent` |
+| `.github/workflows/agent.yml` | `work / agent` (issue-режим; task-режим делегирует в `task-runner.yml`) |
+| `.github/workflows/task-runner.yml` | общий reusable-прогон по JSON task-spec: checkout exact head, prompt, цепочка, gitleaks, push только PR-head; allowlist ключей A-37, Harness² env |
+| `.github/workflows/review-fix.yml` | review-fix по `repository_dispatch` от merger'а: режимы validate/run, прогон делегирует в `task-runner.yml` (слот ключа work#156) |
+| `.github/workflows/lessons-extract.yml` | урок из артефакта успешного `work / agent` (Q2-ключ) → `draft.json`/`facts.json`, dispatch `lessons-extract-ready` в `fah-shell / memory-publish` |
+| `.github/workflows/check-models.yml` | smoke маршрутов `scripts/model_chain*.json` (`preflight`/`full`) |
+| `.github/workflows/cost-report.yml`, `scripts/cost_report.py` | пересчёт стоимости прогона в issue (операционно; основной путь — `notify`) |
+| `.github/workflows/notify.yml` | `workflow_run` после `work / agent`: dispatch `core/publish`, `harness-event`, cost-отчёт |
 | `.github/workflows/test-user.yml` | тестирующий юзер (vision-ревью живого сайта) |
+| `.github/workflows/ci.yml` | unit-тесты (`tests/test_runner.sh`) на push/PR |
 | `tests/` | юнит-тесты без сети |
 
 ## Устаревшее (не использовать)
