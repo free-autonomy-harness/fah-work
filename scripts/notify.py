@@ -37,7 +37,7 @@ try:
 except Exception as exc:  # noqa: BLE001
     # Cost-отчёт — украшение уведомления: его отсутствие не должно ломать
     # ни путь успеха, ни путь провала.
-    print(f"[notify] cost_report import failed: {exc}", file=sys.stderr)
+    print(f"[notify] cost_report import failed: {redact(str(exc))}", file=sys.stderr)
     summarize = None
     render_markdown = None
 
@@ -358,7 +358,7 @@ def attach_cost_report(notify_body: str, artifact_dir: Path, work_run_url: str =
             return notify_body
         markdown = render_markdown(summarize(directory), work_run_url=work_run_url).strip()
     except Exception as exc:  # noqa: BLE001
-        print(f"[notify] cost report skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[notify] cost report skipped: {redact(f'{type(exc).__name__}: {exc}')}", file=sys.stderr)
         return notify_body
     if not markdown:
         return notify_body
@@ -437,7 +437,7 @@ def update_state(
         else:
             api("POST", f"/repos/{repo}/issues/{issue}/comments", token, {"body": body})
     except Exception as exc:  # noqa: BLE001
-        print(f"[state] cannot update issue: {exc}", file=sys.stderr)
+        print(f"[state] cannot update issue: {redact(str(exc))}", file=sys.stderr)
 
 
 def update_progress(
@@ -463,7 +463,7 @@ def update_progress(
         else:
             api("POST", f"/repos/{repo}/issues/{issue}/comments", token, {"body": rendered})
     except Exception as exc:  # noqa: BLE001
-        print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
+        print(f"[progress] cannot update issue: {redact(str(exc))}", file=sys.stderr)
 
 
 def kick_core_dispatch() -> None:
@@ -484,7 +484,7 @@ def kick_core_dispatch() -> None:
         api("POST", f"/repos/{core_repo}/actions/workflows/dispatch.yml/dispatches", token, {"ref": ref})
         print("[notify] core / dispatch kicked (next queue task)")
     except Exception as exc:  # noqa: BLE001
-        print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {exc}", file=sys.stderr)
+        print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {redact(str(exc))}", file=sys.stderr)
 
 
 INTEGRATIONS_DEFAULT_REPO = canonical_repo("connection")
