@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -345,6 +346,124 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         for expr in re.findall(r"\$\{\{.*?\}\}", text):
             self.assertNotIn("%", expr, msg=expr)
             self.assertNotRegex(expr, r"\d\s*[*/+-]\s*\d", msg=expr)
+
+
+class TaskPathQueueSelectorTest(unittest.TestCase):
+    """T107 (follow-up): task-путь выбирает ключ селектором очереди Q1.
+
+    Job task — reusable-вызов task-runner.yml без собственных шагов, поэтому
+    селектор живёт в job plan, а caller передаёт секрет по имени из outputs.
+    Ручной слот-выбор NVIDIA_API_KEY_<slot> и legacy-одиночка в caller'е
+    недопустимы: только динамическое имя из steps.nvidia-key.outputs.name.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = yaml.safe_load(WF.read_text(encoding="utf-8"))
+        cls.text = WF.read_text(encoding="utf-8")
+        cls.plan = cls.doc["jobs"]["plan"]
+        cls.selector = next(
+            s for s in cls.plan["steps"] if s.get("id") == "nvidia-key"
+        )
+        cls.task_job = cls.doc["jobs"]["task"]
+
+    # T107 allowlist Q1: base (legacy) + нечётные индексы 1..15 (MAX 16);
+    # чётные — Q2 (service), в этот allowlist не входят.
+    Q1_ALLOWLIST = [
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEY_1",
+        "NVIDIA_API_KEY_3",
+        "NVIDIA_API_KEY_5",
+        "NVIDIA_API_KEY_7",
+        "NVIDIA_API_KEY_9",
+        "NVIDIA_API_KEY_11",
+        "NVIDIA_API_KEY_13",
+        "NVIDIA_API_KEY_15",
+    ]
+
+    def test_plan_selects_q1_key_via_queue_selector(self) -> None:
+        # Точная команда селектора: очередь issue, дискриминатор прогона,
+        # декларативный конфиг корня репозитория (plan чекает work без path:).
+        self.assertEqual(self.selector["name"], "Select NVIDIA key (Q1 issue queue, task path)")
+        run = self.selector["run"]
+        self.assertIn("select-queue", run)
+        self.assertIn("--queue issue", run)
+        self.assertIn("--config fah.config.yml", run)
+        self.assertIn("--discriminator", run)
+        self.assertEqual(
+            self.selector["env"]["DISCRIMINATOR"],
+            "${{ inputs.issue || inputs.base_sha || github.run_id }}",
+        )
+
+    def test_plan_selector_env_is_explicit_q1_allowlist(self) -> None:
+        # Явный allowlist env: base + нечётные Q1; ни одного чётного (Q2)
+        # имени; никаких toJSON(secrets)/ALL_SECRETS_JSON в workflow.
+        env = self.selector["env"]
+        self.assertNotIn("ALL_SECRETS_JSON", env)
+        self.assertEqual(sorted(env.keys()), sorted(self.Q1_ALLOWLIST + ["DISCRIMINATOR"]))
+        for name in self.Q1_ALLOWLIST:
+            self.assertEqual(env[name], "${{ secrets.%s }}" % name)
+        self.assertNotIn("toJSON(secrets)", self.text)
+        self.assertNotIn("ALL_SECRETS_JSON", self.text)
+
+    def test_plan_selector_run_has_no_literal_secret_names(self) -> None:
+        # Селектор выбирает ключ динамически: литеральных имён секретов в
+        # run-блоке нет (имена приходят только через allowlist env).
+        for name in self.Q1_ALLOWLIST:
+            self.assertNotIn(name, self.selector["run"])
+
+    def test_task_job_uses_dynamic_secret_name_only(self) -> None:
+        # Caller передаёт секрет строго по имени из outputs селектора; ручной
+        # динамический format и legacy-одиночка удалены. Пин скоуплен на job
+        # task: issue-путь (job agent) ещё держит свой слот-выбор — это зона
+        # PR #144 и он здесь не трогается.
+        key = self.task_job["secrets"]["NVIDIA_API_KEY"]
+        self.assertEqual(key, "${{ secrets[needs.plan.outputs.nvidia_key_secret] }}")
+        task_blob = str(self.task_job["secrets"])
+        self.assertNotIn("format('NVIDIA_API_KEY_", task_blob)
+        self.assertNotIn("secrets.NVIDIA_API_KEY }}", task_blob)
+        self.assertNotIn("|| ''", task_blob)
+        self.assertEqual(
+            self.plan["outputs"]["nvidia_key_secret"],
+            "${{ steps.nvidia-key.outputs.name }}",
+        )
+
+    def test_selector_step_preceded_by_checkout_and_pyyaml(self) -> None:
+        # Селектор читает scripts/key_slots.py и fah.config.yml из репозитория:
+        # checkout и PyYAML стоят до шага селектора (порядок обязателен).
+        names = [s.get("name") for s in self.plan["steps"]]
+        checkout = next(
+            s for s in self.plan["steps"] if s.get("name") == "Checkout work (selector sources)"
+        )
+        install = next(
+            s for s in self.plan["steps"] if s.get("name") == "Install PyYAML (key selector config)"
+        )
+        self.assertIn("persist-credentials", str(checkout.get("with") or {}))
+        self.assertIn("python -m pip install", install["run"])
+        self.assertIn("PyYAML", install["run"])
+        self.assertLess(names.index("Checkout work (selector sources)"), names.index("Select NVIDIA key (Q1 issue queue, task path)"))
+        self.assertLess(names.index("Install PyYAML (key selector config)"), names.index("Select NVIDIA key (Q1 issue queue, task path)"))
+
+    def test_task_path_empty_q1_fails_closed(self) -> None:
+        # Fail-closed: пустая Q1 роняет шаг селектора в plan (код 1, без
+        # fallback на другую очередь); task job гейтится mode == 'task' и не
+        # запускается при провале plan, тихой подмены ключа нет.
+        self.assertNotIn("|| ''", self.task_job["secrets"]["NVIDIA_API_KEY"])
+        self.assertEqual(self.plan["outputs"]["nvidia_key_secret"], "${{ steps.nvidia-key.outputs.name }}")
+        self.assertIn("task", self.doc["jobs"]["task"]["if"])
+
+    def test_agent_path_has_no_plan_selector_dependency(self) -> None:
+        # Issue-путь (job agent) выбирает ключ своим селектором/слотом и не
+        # зависит от plan-селектора task-пути (output nvidia_key_secret).
+        agent_steps = self.doc["jobs"]["agent"]["steps"]
+        chain = next(
+            s for s in agent_steps if s.get("name") == "Run Hermes model chain"
+        )
+        self.assertNotIn("needs.plan.outputs.nvidia_key_secret", str(chain["env"]))
+        for step in agent_steps:
+            self.assertNotIn("needs.plan.outputs.nvidia_key_secret", str(step.get("env") or ""))
+        # Caller-зависимость только у job task (needs: plan).
+        self.assertEqual(self.doc["jobs"]["agent"]["needs"], "plan")
 
 
 class RunChainKeySlotTest(unittest.TestCase):
@@ -1109,6 +1228,116 @@ class TwoQueueConfigTest(unittest.TestCase):
             cfg = key_slots.load_key_config(config)
             with self.assertRaises(key_slots.QueueSelectionError):
                 key_slots.resolve_queue_alias(cfg, "issue")
+
+
+class ShaDiscriminatorTest(unittest.TestCase):
+    """T107 follow-up (BLOCKER B1): task-путь передаёт SHA вместо issue.
+
+    В task-режиме agent.yml ``inputs.issue`` пуст и селектор получает
+    40-символьный SHA из ``inputs.base_sha``. Раньше ``int(sha)`` ронял шаг
+    при живых Q1-ключах — job task никогда не стартовал. Теперь hex-строка
+    хэшируется детерминированно (int-путь issue не изменился).
+    """
+
+    SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"
+    EVEN_POOL = clean_env(NVIDIA_API_KEY_2="k2", NVIDIA_API_KEY_4="k4")
+    ODD_POOL = clean_env(NVIDIA_API_KEY_1="k1", NVIDIA_API_KEY_3="k3")
+    BASE_POOL = clean_env(NVIDIA_API_KEY="base")
+
+    def test_sha_discriminator_is_accepted_and_deterministic(self) -> None:
+        # Один и тот же SHA → один и тот же ключ (во всех очередях); регистр
+        # hex не влияет (нормализация в нижний регистр до хэша). Очередь
+        # соответствует пулу: чётные ключи — Q2, base/нечётные — Q1.
+        for queue, pool in (
+            ("issue", self.BASE_POOL),
+            ("issue", self.ODD_POOL),
+            ("service", self.EVEN_POOL),
+        ):
+            first = key_slots.select_queue_key_name(queue, self.SHA, pool)
+            again = key_slots.select_queue_key_name(queue, self.SHA, pool)
+            upper = key_slots.select_queue_key_name(queue, self.SHA.upper(), pool)
+            with self.subTest(queue=queue, pool=sorted(k for k in pool if k.startswith("NVIDIA"))):
+                self.assertEqual(first, again)
+                self.assertEqual(first, upper)
+                self.assertTrue(first.startswith("NVIDIA_API_KEY"))
+
+    def test_sha_selection_follows_documented_formula(self) -> None:
+        # Формула из docstring: int(sha256(hex_lower)[:16], 16) % len(pool).
+        index = int(hashlib.sha256(self.SHA.encode("ascii")).hexdigest()[:16], 16)
+        pool = ["NVIDIA_API_KEY_1", "NVIDIA_API_KEY_3"]
+        self.assertEqual(
+            key_slots.select_queue_key_name("issue", self.SHA, self.ODD_POOL),
+            pool[index % len(pool)],
+        )
+        even = ["NVIDIA_API_KEY_2", "NVIDIA_API_KEY_4"]
+        self.assertEqual(
+            key_slots.select_queue_key_name("service", self.SHA, self.EVEN_POOL),
+            even[index % len(even)],
+        )
+
+    def test_sha_differs_from_int_discriminator_but_stays_stable(self) -> None:
+        # SHA не приводится к int и не совпадает с int-путём: разные формы —
+        # разное распределение, но обе детерминированы.
+        by_int = key_slots.select_queue_key_name("issue", 5, self.ODD_POOL)
+        by_sha = key_slots.select_queue_key_name("issue", "5", self.ODD_POOL)
+        self.assertEqual(by_int, by_sha)  # int-семантика не изменилась
+        by_sha40 = key_slots.select_queue_key_name("issue", self.SHA, self.ODD_POOL)
+        self.assertIn(by_sha40, ("NVIDIA_API_KEY_1", "NVIDIA_API_KEY_3"))
+
+    def test_cli_accepts_sha_discriminator(self) -> None:
+        # Live-путь гейта: CLI select-queue с SHA-дискриминатором — exit 0,
+        # в $GITHUB_OUTPUT только имя; повторный вызов даёт то же имя.
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "github-output.txt"
+            config = Path(tmp) / "fah.config.yml"
+            config.write_text(
+                "providers:\n"
+                "  nvidia-issue:\n"
+                "    secret: NVIDIA_API_KEY\n"
+                "    queue: issue\n",
+                encoding="utf-8",
+            )
+            argv = [
+                "select-queue", "--queue", "issue",
+                "--discriminator", self.SHA,
+                "--config", str(config),
+            ]
+            env = {"NVIDIA_API_KEY": "k-base", "NVIDIA_API_KEY_1": "k1"}
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                code = key_slots.select_queue_cli(argv)
+            self.assertEqual(code, 0)
+            self.assertEqual(stdout.getvalue(), "name=NVIDIA_API_KEY\n")
+            self.assertNotIn("k-base", stderr.getvalue())
+
+    def test_garbage_discriminator_fails_closed_without_echo(self) -> None:
+        # Не-int/не-hex мусор — QueueSelectionError без угадывания; значения
+        # секретов в сообщение не попадают (пустая строка не проверяется на
+        # подстроку: она всегда "содержится" в любом сообщении).
+        for garbage in ("not-a-sha!", "-5", "0xabc123", "12g4"):
+            for queue in ("issue", "service"):
+                with self.subTest(garbage=repr(garbage), queue=queue):
+                    with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                        key_slots.select_queue_key_name(queue, garbage, self.EVEN_POOL)
+                    message = str(cm.exception)
+                    self.assertNotIn(garbage, message)
+                    self.assertNotIn("k2", message)
+                    self.assertNotIn("k4", message)
+
+    def test_empty_discriminator_fails_closed_via_cli(self) -> None:
+        # Пустой дискриминатор: fail-closed (код 1) при пустом alias — конфиг
+        # отсутствует, до проверки дискриминатора доходит динамика очереди.
+        code, out, err = SelectQueueCliTest._run(
+            self, "--queue", "issue", "--discriminator", "",
+            "--config", "no-such-fah.config.yml",
+            secrets={"NVIDIA_API_KEY": "q1-base-value"},
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("discriminator", err)
+        self.assertNotIn("q1-base-value", err)
+        self.assertEqual(out, "")
 
 
 if __name__ == "__main__":
