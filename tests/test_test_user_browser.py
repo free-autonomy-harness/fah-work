@@ -1232,6 +1232,9 @@ class ReviewFixes47Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stdout = io.StringIO()
             with (
+                # Одиночный сеанс: схема A/B/C включена в fah.config.yml по
+                # умолчанию, здесь явный opt-out, чтобы проверить старый путь.
+                mock.patch.dict(os.environ, {"TEST_USER_SCHEME": "0"}),
                 mock.patch.object(tub, "PlaywrightDriver", return_value=FakeDriver()),
                 mock.patch.object(
                     tub,
@@ -1620,7 +1623,11 @@ class BrowserSkipTest(unittest.TestCase):
             out_dir = Path(tmp)
             stdout, stderr = io.StringIO(), io.StringIO()
             with (
-                mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k" * 20}),
+                # Одиночный сеанс: opt-out схемы A/B/C (включена в конфиге).
+                mock.patch.dict(
+                    os.environ,
+                    {"NVIDIA_API_KEY": "k" * 20, "TEST_USER_SCHEME": "0"},
+                ),
                 mock.patch.object(
                     tub,
                     "PlaywrightDriver",
@@ -1652,6 +1659,8 @@ class BrowserSkipTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stdout = io.StringIO()
             with (
+                # Одиночный сеанс: opt-out схемы A/B/C (включена в конфиге).
+                mock.patch.dict(os.environ, {"TEST_USER_SCHEME": "0"}),
                 mock.patch.object(tub, "PlaywrightDriver", return_value=FakeDriver()),
                 mock.patch.object(
                     tub,
@@ -1683,7 +1692,11 @@ class BrowserSkipTest(unittest.TestCase):
             stale_shot.parent.mkdir(parents=True)
             stale_shot.write_bytes(b"\x89PNG-stale")
             with (
-                mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "k" * 20}),
+                # Одиночный сеанс: opt-out схемы A/B/C (включена в конфиге).
+                mock.patch.dict(
+                    os.environ,
+                    {"NVIDIA_API_KEY": "k" * 20, "TEST_USER_SCHEME": "0"},
+                ),
                 mock.patch.object(
                     tub,
                     "PlaywrightDriver",

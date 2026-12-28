@@ -17,7 +17,8 @@
 Вся конфигурация схемы — секция ``test_user.harness2`` в ``fah.config.yml``
 (или файл из ``TEST_USER_SCHEME_CONFIG``); параметров схемы в коде нет.
 Ключи секции (все обязательны):
-  enabled: bool                       — включена ли схема (по умолчанию false);
+  enabled: bool                       — включена ли схема (значение из
+                                        fah.config.yml; сейчас true);
   parallel: bool                      — запускать A и B параллельно;
   candidate_timeout_seconds: number   — дедлайн параллельного запуска A/B;
   assembler_timeout_seconds: number   — дедлайн сеанса ассемблера C;
