@@ -19,9 +19,46 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def _open(request: urllib.request.Request, timeout: int):
+    return _OPENER.open(request, timeout=timeout)
 
 
 def resolve_endpoint() -> tuple[str, list[str]]:
@@ -85,7 +122,7 @@ def main() -> int:
                 "Accept": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _open(req, timeout=timeout) as resp:
             raw = resp.read(1_000_000)
         data = json.loads(raw)
         choice = ((data.get("choices") or [{}])[0].get("message") or {})

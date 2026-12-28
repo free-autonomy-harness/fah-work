@@ -296,7 +296,7 @@ class RedactionBranchTest(unittest.TestCase):
     def _run_main(self, module, payload: str, secret: str, urlopen) -> tuple[int, str]:
         env = {"HERMES_BASE_URL": "http://127.0.0.1:1/v1", "FREELLMAPI_KEY": secret}
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(module.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(module, "_open", urlopen), \
                 mock.patch.object(sys, "stdin", io.StringIO(payload)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             code = module.main()

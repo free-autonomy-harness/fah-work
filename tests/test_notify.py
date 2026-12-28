@@ -482,7 +482,7 @@ class ApiErrorRedactTest(unittest.TestCase):
             "GH_TOKEN": self.TOKEN_LIKE,
             "MODEL_API_KEY": self.SK_LIKE,
         }
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, env, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
@@ -498,7 +498,7 @@ class ApiErrorRedactTest(unittest.TestCase):
         error = urllib.error.HTTPError(
             "https://api.github.com/x", 403, "Forbidden", {}, io.BytesIO(body.encode())
         )
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, {"GH_TOKEN": "x" * 12}, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
@@ -509,7 +509,7 @@ class ApiErrorRedactTest(unittest.TestCase):
     def test_generic_exception_in_api_is_redacted(self) -> None:
         """Сырое {exc} из api() тоже проходит через redact."""
         error = urllib.error.URLError(f"credential {self.TOKEN_LIKE} rejected")
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, {"GH_TOKEN": self.TOKEN_LIKE}, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
@@ -844,7 +844,7 @@ class HandlerErrorRedactTest(unittest.TestCase):
     def test_integrations_dispatch_error_redacts_secret_on_stderr(self) -> None:
         """Сетевая ошибка dispatch с секретом: в stderr ***, без секрета."""
         error = urllib.error.URLError(f"credential {self.TOKEN_LIKE} rejected")
-        with mock.patch("urllib.request.urlopen", side_effect=error), mock.patch.dict(
+        with mock.patch.object(notify, "_open", side_effect=error), mock.patch.dict(
             os.environ, {"INTEGRATIONS_GH_TOKEN": self.TOKEN_LIKE}, clear=False
         ), mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
             self.assertFalse(

@@ -126,7 +126,7 @@ class KickIntegrationsTest(unittest.TestCase):
         cases: list[object] = [http_error(403), http_error(404), OSError("network down")]
         for exc in cases:
             with self.subTest(exc=type(exc).__name__):
-                with mock.patch("urllib.request.urlopen", side_effect=exc):
+                with mock.patch.object(notify, "_open", side_effect=exc):
                     self.assertFalse(
                         notify.integrations_dispatch(
                             "o/fah-connection", "t", {"event_type": "harness-event"}

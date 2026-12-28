@@ -270,7 +270,7 @@ class SubagentEndpointTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch("sys.stdin", stdin), \
                 mock.patch("sys.stdout", stdout), \
-                mock.patch.object(subagent_once.urllib.request, "urlopen") as mock_urlopen:
+                mock.patch.object(subagent_once, "_open") as mock_urlopen:
             code = subagent_once.main()
         self.assertEqual(code, 1)
         mock_urlopen.assert_not_called()

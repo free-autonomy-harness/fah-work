@@ -44,7 +44,7 @@ class IntegrationsHttpErrorRedactTest(unittest.TestCase):
         body = json.dumps({"message": f"bad credential {self.TOKEN_LIKE}"}).encode()
         error = http_error(403, body)
         env = {"GH_TOKEN": self.TOKEN_LIKE}
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, env, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertFalse(
@@ -61,7 +61,7 @@ class IntegrationsHttpErrorRedactTest(unittest.TestCase):
         body = json.dumps({"message": f"leak {self.ENV_SECRET}"}).encode()
         error = http_error(403, body)
         env = {"INTEGRATIONS_SECRET_KEY": self.ENV_SECRET}
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, env, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertFalse(
@@ -78,7 +78,7 @@ class IntegrationsHttpErrorRedactTest(unittest.TestCase):
         token = "ghp_" + "t" * 36
         body = json.dumps({"message": f"token {token} rejected"}).encode()
         error = http_error(403, body)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, {}, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertFalse(
@@ -93,7 +93,7 @@ class IntegrationsHttpErrorRedactTest(unittest.TestCase):
     def test_integrations_http_error_clean_body_preserved(self) -> None:
         body = json.dumps({"message": "Resource not accessible by integration"}).encode()
         error = http_error(403, body)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, {"GH_TOKEN": "x" * 12}, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertFalse(
@@ -113,7 +113,7 @@ class IntegrationsHttpErrorRedactTest(unittest.TestCase):
         secret = "ghp_" + "b" * 36
         body = ("a" * 295 + secret).encode()
         error = http_error(403, body)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertFalse(
@@ -134,7 +134,7 @@ class ApiBoundaryRedactTest(unittest.TestCase):
         # 496 + 36 = 532 > 500: срез до redact утёк бы префиксом "ghp_".
         body = ("p" * 496 + secret).encode()
         error = http_error(403, body)
-        with mock.patch("urllib.request.urlopen", side_effect=error):
+        with mock.patch.object(notify, "_open", side_effect=error):
             with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as fake_err:
                     self.assertIsNone(notify.api("GET", "/repos/o/x", "t"))
