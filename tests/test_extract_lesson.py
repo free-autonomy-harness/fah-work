@@ -1021,10 +1021,6 @@ class ExternalStructuredMemoryTest(unittest.TestCase):
             self.assertEqual(calls, "1\n1\n")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NoAuthRedirectTest(unittest.TestCase):
     def test_redirect_to_blobstorage_strips_authorization(self) -> None:
         # Живой баг 2026-12-09: скачивание zip артефакта → 302 на blobstorage,
@@ -1036,3 +1032,368 @@ class NoAuthRedirectTest(unittest.TestCase):
         self.assertIsNotNone(new)
         headers = {k.lower(): v for k, v in new.header_items()}
         self.assertNotIn("authorization", headers)
+
+
+class Harness2LessonsTest(unittest.TestCase):
+    """Harness2-извлечение уроков: N кандидатов параллельно + assembler.
+
+    Флаг HARNESS_LESSONS_HARNESS2_ENABLED и число кандидатов
+    HARNESS_LESSONS_HARNESS2_CANDIDATES — только env, без литералов в коде.
+    """
+
+    def _env(self, **values):
+        """Выставить env на время теста и вернуть исходные значения."""
+        previous = {}
+        for name, value in values.items():
+            previous[name] = os.environ.get(name)
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        def restore():
+            for name, old in previous.items():
+                if old is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = old
+        self.addCleanup(restore)
+
+    def _extract(self, root: Path, artifact: Path, stub):
+        original = extractor.post_json
+        extractor.post_json = stub
+        try:
+            return extractor.extract_lesson(
+                run_id=RUN_ID,
+                artifact_dir=artifact,
+                out_path=root / "draft.json",
+                quarantine_dir=root / "quarantine",
+                api_key="test-key",
+            )
+        finally:
+            extractor.post_json = original
+
+    def _lesson_json(self, lesson_id: str) -> str:
+        return json.dumps({"lessons": [valid_lesson(id=lesson_id)]})
+
+    def test_disabled_by_default_single_call_same_result(self) -> None:
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED=None,
+            HARNESS_LESSONS_HARNESS2_CANDIDATES=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            stub = NIMStub(self._lesson_json("pages-source-only-deploy"))
+            report = self._extract(root, artifact, stub)
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(stub.payloads), 1)
+        self.assertEqual(report["lessons"], ["pages-source-only-deploy"])
+        self.assertEqual(len(data["lessons"]), 1)
+        # Одиночный путь: системный промпт прежний, без assembler-блока.
+        self.assertEqual(
+            stub.payloads[0]["messages"][0]["content"], extractor.SYSTEM_PROMPT
+        )
+
+    def test_disabled_single_call_keeps_fail_closed_error(self) -> None:
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="0",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            stub = NIMStub("не json")
+            with self.assertRaises(extractor.ExtractError):
+                self._extract(root, artifact, stub)
+            self.assertFalse((root / "draft.json").exists())
+        self.assertEqual(len(stub.payloads), 1)
+
+    def test_enabled_candidates_run_in_parallel(self) -> None:
+        import threading
+
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="1",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        seen: list[dict] = []
+        assembled = self._lesson_json("assembled-after-parallel")
+
+        class BarrierStub:
+            def __call__(self, url, payload, headers, timeout):
+                with lock:
+                    seen.append(payload)
+                    index = len(seen)
+                if index <= 2:
+                    # Оба кандидата должны встретиться здесь одновременно:
+                    # последовательный вызов упал бы по таймауту барьера.
+                    barrier.wait()
+                    content = json.dumps(
+                        {"lessons": [valid_lesson(id=f"parallel-lesson-{index}")]}
+                    )
+                else:
+                    content = assembled
+                return {"choices": [{"message": {"content": content}}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            report = self._extract(root, artifact, BarrierStub())
+        self.assertEqual(report["lessons"], ["assembled-after-parallel"])
+        self.assertEqual(len(seen), 3)
+
+    def test_enabled_assembler_merged_list_returned(self) -> None:
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="true",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        first = ["first-candidate-lesson"]
+        second = ["second-candidate-lesson"]
+        assembler = ["assembled-own-version"]
+        responses = [
+            self._lesson_json(first[0]),
+            self._lesson_json(second[0]),
+            self._lesson_json(assembler[0]),
+        ]
+        import threading
+
+        lock = threading.Lock()
+        seen: list[dict] = []
+
+        class SequenceStub:
+            def __call__(self, url, payload, headers, timeout):
+                with lock:
+                    seen.append(payload)
+                    content = responses[len(seen) - 1]
+                return {"choices": [{"message": {"content": content}}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            report = self._extract(root, artifact, SequenceStub())
+            data = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(seen), 3)  # кандидаты (2) + assembler (1)
+        self.assertEqual(
+            [item["messages"][0]["content"] for item in seen[:2]],
+            [extractor.SYSTEM_PROMPT, extractor.SYSTEM_PROMPT],
+        )
+        # Оба кандидата получили одинаковый user-prompt из build_prompt(facts).
+        self.assertEqual(seen[0]["messages"][1]["content"], seen[1]["messages"][1]["content"])
+        # Assembler — новый системный промпт и FACTS + кандидаты как DATA.
+        self.assertEqual(seen[2]["messages"][0]["content"], extractor.LESSONS_ASSEMBLER_PROMPT)
+        self.assertNotEqual(seen[2]["messages"][0]["content"], extractor.SYSTEM_PROMPT)
+        assembler_user = seen[2]["messages"][1]["content"]
+        self.assertIn("first-candidate-lesson", assembler_user)
+        self.assertIn("second-candidate-lesson", assembler_user)
+        self.assertIn("FACTS", assembler_user)
+        self.assertEqual(report["lessons"], ["assembled-own-version"])
+        self.assertEqual(data["lessons"][0]["id"], "assembled-own-version")
+
+    def test_enabled_default_candidates_is_two(self) -> None:
+        # Дефолт числа кандидатов (2) — env-default в коде, не захардкожен
+        # в вызове: без HARNESS_LESSONS_HARNESS2_CANDIDATES получаем 2+1 вызов.
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="TRUE",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES=None,
+        )
+        calls = []
+        lesson = self._lesson_json("default-candidates-lesson")
+
+        class CountStub:
+            def __call__(self, url, payload, headers, timeout):
+                calls.append(payload)
+                return {"choices": [{"message": {"content": lesson}}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            report = self._extract(root, artifact, CountStub())
+        self.assertEqual(len(calls), 3)  # 2 кандидата по умолчанию + assembler
+        self.assertEqual(report["lessons"], ["default-candidates-lesson"])
+
+    def test_candidates_count_from_env_changes_call_count(self) -> None:
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="on",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="3",
+        )
+        calls = []
+
+        class CountStub:
+            def __call__(self, url, payload, headers, timeout):
+                calls.append(payload)
+                return {"choices": [{"message": {"content": self_lesson}}]}
+        self_lesson = self._lesson_json("env-count-lesson")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            self._extract(root, artifact, CountStub())
+        self.assertEqual(len(calls), 4)  # 3 кандидата + assembler
+
+    def test_assembler_garbage_falls_back_to_first_valid_candidate(self) -> None:
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="yes",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        import threading
+
+        responses = [
+            "не json",
+            self._lesson_json("second-valid-lesson"),
+            "мусор от assembler",
+        ]
+        lock = threading.Lock()
+        seen: list[dict] = []
+
+        class Stub:
+            def __call__(self, url, payload, headers, timeout):
+                with lock:
+                    seen.append(payload)
+                    content = responses[len(seen) - 1]
+                return {"choices": [{"message": {"content": content}}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            report = self._extract(root, artifact, Stub())
+        # Первый кандидат мусорный, второй валиден → fallback на второго.
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(report["lessons"], ["second-valid-lesson"])
+
+    def test_assembler_garbage_falls_back_to_first_valid_in_index_order(self) -> None:
+        """Fallback детерминирован: первый валидный по индексу (0, 1, ...)."""
+        import threading
+
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="1",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        first = self._lesson_json("valid-first-index")
+        second = self._lesson_json("valid-second-index")
+        calls: list[str] = []
+        lock = threading.Lock()
+
+        def fake_call_nvidia(
+            prompt, *, model, api_key, timeout=300, system_prompt=extractor.SYSTEM_PROMPT
+        ):
+            if system_prompt == extractor.LESSONS_ASSEMBLER_PROMPT:
+                return "мусор от assembler"
+            name = threading.current_thread().name
+            with lock:
+                calls.append(name)
+                # Индекс кандидата зашит в имя потока ThreadPoolExecutor;
+                # ответы перепутаны намеренно: index_1 медленнее, но его
+                # список не должен победить.
+                index = name.rsplit("_", 1)[-1]
+            if index == "0":
+                return first
+            return second
+
+        original = extractor.call_nvidia
+        extractor.call_nvidia = fake_call_nvidia
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                report = self._extract(root, artifact, NIMStub("unused"))
+        finally:
+            extractor.call_nvidia = original
+        self.assertEqual(report["lessons"], ["valid-first-index"])
+        self.assertEqual(len(calls), 2)
+
+    def test_all_candidates_fail_raises_extract_error(self) -> None:
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="1",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        seen: list[dict] = []
+
+        def failing_stub(url, payload, headers, timeout):
+            seen.append(payload)
+            raise extractor.ExtractError("NVIDIA API 500")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            with self.assertRaises(extractor.ExtractError):
+                self._extract(root, artifact, failing_stub)
+            self.assertFalse((root / "draft.json").exists())
+        self.assertEqual(len(seen), 2)  # все кандидаты вызваны, assembler не нужен
+
+    def test_garbage_env_values_fall_back_to_single_call(self) -> None:
+        cases = [
+            ("junk", "2"),
+            ("maybe", "2"),
+            ("", "2"),
+            ("1", "junk"),
+            ("1", "1"),
+            ("1", "-5"),
+            ("true", "abc"),
+        ]
+        for enabled, candidates in cases:
+            with self.subTest(enabled=enabled, candidates=candidates), tempfile.TemporaryDirectory() as tmp:
+                self._env(
+                    HARNESS_LESSONS_HARNESS2_ENABLED=enabled,
+                    HARNESS_LESSONS_HARNESS2_CANDIDATES=candidates,
+                )
+                root = Path(tmp)
+                artifact = write_artifact(root)
+                stub = NIMStub(self._lesson_json("pages-source-only-deploy"))
+                report = self._extract(root, artifact, stub)
+                self.assertEqual(len(stub.payloads), 1)
+                self.assertEqual(report["lessons"], ["pages-source-only-deploy"])
+
+    def test_secrets_never_leak_in_logs_or_assembler_prompt(self) -> None:
+        from contextlib import redirect_stderr
+
+        self._env(
+            HARNESS_LESSONS_HARNESS2_ENABLED="1",
+            HARNESS_LESSONS_HARNESS2_CANDIDATES="2",
+        )
+        import threading
+
+        secret = "nvapi-" + "a" * 30
+        # Кандидат-победитель несёт секрет в тексте урока: в prompt assembler'а
+        # он обязан попасть только redacted, а assembler вернёт чистый урок.
+        tainted = valid_lesson(id="tainted-candidate", action=f"утекло {secret}")
+        clean = self._lesson_json("assembled-clean")
+        lock = threading.Lock()
+        seen: list[dict] = []
+
+        class Stub:
+            def __call__(self, url, payload, headers, timeout):
+                with lock:
+                    seen.append(payload)
+                    index = len(seen)
+                if index == 1:
+                    # Один кандидат падает с секретом в тексте ошибки.
+                    raise extractor.ExtractError(f"NVIDIA API 500: {secret}")
+                if index == 2:
+                    content = json.dumps({"lessons": [tainted]})
+                else:
+                    content = clean
+                return {"choices": [{"message": {"content": content}}]}
+
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            with redirect_stderr(stderr):
+                report = self._extract(root, artifact, Stub())
+            blob = stderr.getvalue()
+        self.assertNotIn(secret, blob)
+        self.assertNotIn("nvapi-", blob)
+        self.assertIn("***", blob)
+        # Assembler получил кандидатов как DATA JSON, но без секрета.
+        self.assertEqual(len(seen), 3)
+        assembler_user = seen[-1]["messages"][1]["content"]
+        self.assertIn("tainted-candidate", assembler_user)
+        self.assertNotIn(secret, assembler_user)
+        self.assertNotIn("nvapi-", assembler_user)
+        self.assertIn("***", assembler_user)
+        self.assertNotIn(secret, json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["lessons"], ["assembled-clean"])
+
+
+if __name__ == "__main__":
+    unittest.main()

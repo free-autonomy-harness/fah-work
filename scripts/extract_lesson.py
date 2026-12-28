@@ -990,18 +990,12 @@ def _lessons_harness2_candidates() -> int:
     return value if value >= 2 else 0
 
 
-def _redact_harness2(text: str, api_key: str = "") -> str:
-    """Redact через общий redact_text + страховка по переданному api_key."""
-    out = redact_text(str(text or ""))
-    if api_key and len(api_key) >= 4:
-        out = out.replace(api_key, "***")
-    return out
-
-
 def _log_harness2(message: str, *, api_key: str = "") -> None:
     """Диагностика Harness2-пути в stderr: только redacted-текст."""
-    safe = _truncate(_redact_harness2(message, api_key), MAX_ERROR_CHARS)
-    print(f"[lessons-harness2] {safe}", file=sys.stderr)
+    safe = redact_text(str(message or ""))
+    if api_key and len(api_key) >= 4:
+        safe = safe.replace(api_key, "***")
+    print(f"[lessons-harness2] {_truncate(safe, MAX_ERROR_CHARS)}", file=sys.stderr)
 
 
 def _build_harness2_assembler_prompt(
@@ -1014,8 +1008,11 @@ def _build_harness2_assembler_prompt(
     blocks: list[dict[str, Any]] = []
     for index, lessons in enumerate(candidates, start=1):
         raw = json.dumps(lessons, ensure_ascii=False, sort_keys=True)
-        # Сначала redact, потом truncate: секрет на границе среза не утечёт.
-        safe = _redact_harness2(raw, api_key)
+        # Кандидаты — данные от модели: секреты вырезаем до среза, чтобы
+        # секрет на границе не утёк частично (redact → truncate).
+        safe = redact_text(raw)
+        if api_key and len(api_key) >= 4:
+            safe = safe.replace(api_key, "***")
         blocks.append(
             {
                 "candidate": index,
