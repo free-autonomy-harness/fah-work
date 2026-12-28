@@ -546,7 +546,7 @@ def kill_container(container_name: str) -> bool:
         )
         return False
     except OSError as exc:
-        log(f"docker rm -f {container_name}: {exc}; continuing without it")
+        log(f"docker rm -f {container_name}: {redact(str(exc))}; continuing without it")
         return False
     return proc.returncode == 0 and bool(proc.stdout.strip())
 
@@ -864,6 +864,84 @@ def _write_out_text(path: Path, text: str) -> None:
     _write_out_bytes(path, text.encode("utf-8"))
 
 
+def _read_no_follow(
+    path: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    truncate: bool = False,
+    tail: bool = False,
+) -> bytes:
+    """Прочитать регулярный файл без разыменования симлинков в пути.
+
+    workspace и out_dir доступны недоверенному контейнеру: симлинк-файл
+    (или симлинк-каталог в компоненте пути) иначе прочитал бы файл хоста
+    в контекст модели / handoff / артефакт. Каждый компонент открывается
+    O_NOFOLLOW (каталоги — O_DIRECTORY|O_NOFOLLOW), финальный файл —
+    O_NOFOLLOW|O_NONBLOCK и только S_ISREG. Любой OSError (ELOOP/ENOTDIR/
+    EINVAL/EFBIG) fail-closed: вызывающий пропускает чтение.
+    """
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    parts = absolute.parts
+    if not parts or parts[0] != os.sep or not parts[-1]:
+        raise OSError(errno.EINVAL, f"not a file path: {path}")
+    dir_fd = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts[1:-1]:
+            child = os.open(
+                part,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=dir_fd,
+            )
+            os.close(dir_fd)
+            dir_fd = child
+        fd = os.open(
+            parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dir_fd,
+        )
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path}")
+        size = st.st_size
+        if tail:
+            start = max(0, size - max_bytes)
+        else:
+            if size > max_bytes and not truncate:
+                raise OSError(
+                    errno.EFBIG, f"file is {size} bytes; limit is {max_bytes}"
+                )
+            start = 0
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _read_text_no_follow(
+    path: Path,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    truncate: bool = False,
+    tail: bool = False,
+    errors: str = "replace",
+) -> str:
+    """Текст из _read_no_follow (utf-8)."""
+    return _read_no_follow(
+        path, max_bytes=max_bytes, truncate=truncate, tail=tail
+    ).decode("utf-8", errors=errors)
+
+
 def _read_out_bytes(source: Path) -> bytes:
     """Прочитать регулярный файл через O_NOFOLLOW, не следуя симлинку.
 
@@ -1025,7 +1103,7 @@ def read_route_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_no_follow(path, max_bytes=1024 * 1024))
     except (OSError, json.JSONDecodeError):
         return {}
     if not isinstance(data, dict):
@@ -1056,7 +1134,7 @@ def transcript_supported(image: str, out_dir: Path) -> bool:
     if not path.exists():
         return True
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_no_follow(path, max_bytes=64 * 1024))
     except (OSError, json.JSONDecodeError):
         return True
     return bool(data.get("supported"))
@@ -1103,8 +1181,21 @@ def transcript_started(events: list[dict[str, Any]]) -> bool:
     )
 
 
-def summarize_transcript(events: list[dict[str, Any]], *, stdout: str = "") -> str:
-    """Человекочитаемая выжимка транскрипта: что модель делала и чем кончила."""
+def summarize_transcript(
+    events: list[dict[str, Any]],
+    *,
+    stdout: str = "",
+    secrets: list[str] | None = None,
+) -> str:
+    """Человекочитаемая выжимка транскрипта: что модель делала и чем кончила.
+
+    Строки событий/ответа приходят от модели/контейнера. redact применяется
+    к каждой строке ДО среза ([:300]/[:500]/[:4000]): иначе секрет на границе
+    среза оставил бы сырой префикс в route-*.log/attempt["transcript"]/handoff.
+    """
+    def _clean(value: Any) -> str:
+        return redact(str(value), extra_secrets=secrets)
+
     lines: list[str] = []
     tools: list[str] = []
     errors: list[str] = []
@@ -1115,15 +1206,16 @@ def summarize_transcript(events: list[dict[str, Any]], *, stdout: str = "") -> s
         kind = str(event.get("type") or "")
         if kind == "system" and str(event.get("subtype")) == "init":
             lines.append(
-                f"init: model={event.get('model')} session={event.get('session_id')}"
+                f"init: model={_clean(event.get('model'))} "
+                f"session={_clean(event.get('session_id'))}"
             )
         elif kind == "tool_use":
-            tools.append(str(event.get("name") or "?"))
+            tools.append(_clean(event.get("name") or "?"))
         elif kind == "tool_result":
             if event.get("is_error"):
                 errors.append(
-                    f"tool {event.get('name')}: "
-                    f"{str(event.get('output') or '')[:300]}"
+                    f"tool {_clean(event.get('name'))}: "
+                    f"{_clean(event.get('output') or '')[:300]}"
                 )
         elif kind == "result":
             answer = str(event.get("text") or "")
@@ -1144,10 +1236,10 @@ def summarize_transcript(events: list[dict[str, Any]], *, stdout: str = "") -> s
         lines.append(f"tool error: {item}")
     lines.append(f"result exit_code={exit_code}")
     if result_error:
-        lines.append(f"result error: {result_error[:500]}")
+        lines.append(f"result error: {_clean(result_error)[:500]}")
     if answer:
         lines.append("final answer:")
-        lines.append(answer[:4000])
+        lines.append(_clean(answer)[:4000])
     return "\n".join(lines)
 
 
@@ -1161,7 +1253,10 @@ def write_route_outputs(
     secrets: list[str],
 ) -> str:
     """Записать транскрипт и читаемый лог маршрута. Вернуть выжимку."""
-    summary = summarize_transcript(events, stdout=stdout)
+    # redact ДО среза/записи: summary (tool error/result/final answer) — это
+    # строки модели/контейнера, они уезжают в route-*.log, attempt["transcript"],
+    # handoff и meta. Секрет не должен утечь даже на границе среза.
+    summary = summarize_transcript(events, stdout=stdout, secrets=secrets)
     jsonl_path = out_dir / f"route-{route_name}.jsonl"
     try:
         raw = redact(stdout, extra_secrets=secrets)
@@ -2316,7 +2411,7 @@ def run_route(
             "route": route["name"],
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),
-            "error": f"cannot start docker: {exc}",
+            "error": redact(f"cannot start docker: {exc}", extra_secrets=secrets),
             "hermes_logs_errors": hermes_log_errors,
         }
     finally:
@@ -2352,8 +2447,40 @@ def run_route(
                     hermes_log_errors.append(message)
 
 
+def _is_symlink_component(root: Path, path: Path) -> bool:
+    """True, если path или любой компонент пути от root — симлинк.
+
+    workspace пишет недоверенный контейнер: symlink-файл или symlink-каталог
+    (README.md -> /etc/passwd, src -> ~/.ssh) иначе прочитал бы файл хоста в
+    контекст модели. lstat каждого компонента, fail-closed на OSError.
+    """
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return True
+    current = root
+    try:
+        if stat.S_ISLNK(os.lstat(current).st_mode):
+            return True
+    except OSError:
+        return True
+    for part in rel.parts:
+        current = current / part
+        try:
+            if stat.S_ISLNK(os.lstat(current).st_mode):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int = 30000) -> str:
-    """Bounded read-only контекст для orchestrator subagents, без shell tools."""
+    """Bounded read-only контекст для orchestrator subagents, без shell tools.
+
+    Симлинки в workspace не читаются: ни symlink-файл, ни файл через
+    symlink-каталог (контейнер мог подменить путь на файл хоста). Обычные
+    файлы читаются через _read_text_no_follow (O_NOFOLLOW|S_ISREG).
+    """
     root = workspace if workspace.exists() else base
     priority = (
         "README.md", "package.json", "vite.config.ts", "vite.config.js",
@@ -2362,16 +2489,25 @@ def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int =
     files: list[Path] = []
     for name in priority:
         path = root / name
-        if path.is_file():
-            files.append(path)
-    for current, dirs, names in os.walk(root):
+        if _is_symlink_component(root, path):
+            continue
+        try:
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                files.append(path)
+        except OSError:
+            continue
+    for current, dirs, names in os.walk(root, followlinks=False):
+        current_path = Path(current)
         dirs[:] = sorted(
             name for name in dirs
             if name not in {".git", "node_modules", "dist", "build", "coverage", ".harness-subagents"}
+            and not os.path.islink(current_path / name)
         )
         for name in sorted(names):
-            path = Path(current) / name
+            path = current_path / name
             if path in files or name.startswith(".env"):
+                continue
+            if os.path.islink(path):
                 continue
             if path.suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".yml", ".yaml", ".css", ".html"}:
                 files.append(path)
@@ -2382,8 +2518,10 @@ def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int =
     parts = [f"Task summary (truncated):\n{prompt[:6000]}", "Repository files:"]
     used = 0
     for path in files:
+        if _is_symlink_component(root, path):
+            continue
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")[:4000]
+            text = _read_text_no_follow(path, max_bytes=65536, truncate=True)[:4000]
         except OSError:
             continue
         rel = path.relative_to(root)
@@ -2398,7 +2536,7 @@ def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int =
 def orchestrator_entries(out_dir: Path) -> list[dict[str, Any]]:
     path = out_dir / "orchestrator.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_no_follow(path, max_bytes=4 * 1024 * 1024))
     except (OSError, json.JSONDecodeError):
         return []
     return data if isinstance(data, list) else []
@@ -2449,8 +2587,14 @@ def call_orchestrated_subagent(
                 "type": kind,
                 "route_id": route_id,
                 "status": response.status,
-                "result": response.result[:SUBAGENT_RESULT_CHARS],
-                "error": response.error,
+                # response.result — текст модели-субагента: redact ДО среза,
+                # запись в orchestrator.json/meta/handoff/prompt.
+                "result": redact(str(response.result or ""))[:SUBAGENT_RESULT_CHARS],
+                "error": (
+                    redact(str(response.error))
+                    if response.error is not None
+                    else None
+                ),
             }
             record_orchestrator(out_dir, result)
             return result
@@ -2516,7 +2660,12 @@ def build_handoff(
 
     state_path = workspace / "harness-state.json"
     try:
-        state = redact(state_path.read_text(encoding="utf-8", errors="replace"))[:HANDOFF_STATE_CHARS]
+        # workspace пишет недоверенный контейнер: symlink на файл хоста не
+        # читаем (эталон — _read_text_no_follow: O_NOFOLLOW на каждом
+        # компоненте + только S_ISREG).
+        state = redact(
+            _read_text_no_follow(state_path, max_bytes=65536, truncate=True)
+        )[:HANDOFF_STATE_CHARS]
     except OSError:
         state = ""
 
@@ -2540,7 +2689,13 @@ def build_handoff(
         if not path.exists():
             continue
         log_route = route_name
-        log_tail = redact(path.read_text(encoding="utf-8", errors="replace"))[-HANDOFF_LOG_CHARS:]
+        try:
+            # out_dir доступен контейнеру: route-*.log может быть symlink.
+            log_tail = redact(
+                _read_text_no_follow(path, max_bytes=65536, tail=True)
+            )[-HANDOFF_LOG_CHARS:]
+        except OSError:
+            continue
         transcript = str(attempt.get("transcript") or "")[:HANDOFF_LOG_CHARS]
         break
 
@@ -2654,7 +2809,7 @@ def load_subagent_stats(out_dir: Path) -> dict[str, Any]:
     if not path.exists():
         return empty
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_no_follow(path, max_bytes=16 * 1024 * 1024))
     except (json.JSONDecodeError, OSError):
         return empty
     if not isinstance(data, dict):
@@ -3013,7 +3168,11 @@ def run_harness2_candidate(
             seed=seed,
         )
     except ChainError as exc:
-        attempt = {"route": route["name"], "exit": None, "error": str(exc)}
+        attempt = {
+            "route": route["name"],
+            "exit": None,
+            "error": redact(str(exc)),
+        }
     # Оборванный кандидат (таймаут/kill/обрыв ответа) мог оставить правки в
     # своём workspace: сохраняем их отдельным патчем для диагностики, как это
     # делает обычная цепочка (patch-partial-<route>.patch).
@@ -3105,10 +3264,15 @@ def harness2_assembler_prompt(prompt: str, candidates: list[dict[str, Any]]) -> 
         meta = candidate["meta"]
         patch_text = ""
         patch = candidate["patch"]
-        if patch is not None and patch.is_file():
-            patch_text = patch.read_text(encoding="utf-8", errors="replace")[
-                :HARNESS2_PATCH_CONTEXT_CHARS
-            ]
+        if patch is not None and patch.is_file() and not patch.is_symlink():
+            try:
+                patch_text = _read_text_no_follow(
+                    patch,
+                    max_bytes=HARNESS2_PATCH_CONTEXT_CHARS * 4,
+                    truncate=True,
+                )[:HARNESS2_PATCH_CONTEXT_CHARS]
+            except OSError:
+                patch_text = ""
         blocks.append(
             f"### Candidate {candidate['name']}\n"
             f"- model: {meta['model']}\n"
@@ -3169,14 +3333,26 @@ def run_harness2_assembler(
             seed=seed,
         )
     except ChainError as exc:
-        attempt = {"route": route["name"], "exit": None, "error": str(exc)}
+        attempt = {
+            "route": route["name"],
+            "exit": None,
+            "error": redact(str(exc)),
+        }
     decision_text = ""
     decision_path = workspace / HARNESS2_DECISION_FILE
-    if decision_path.is_file():
-        with decision_path.open("r", encoding="utf-8", errors="replace") as handle:
-            decision_text = handle.read(HARNESS2_DECISION_MAX_CHARS)
+    if decision_path.is_file() and not decision_path.is_symlink():
+        try:
+            decision_text = redact(
+                _read_text_no_follow(
+                    decision_path,
+                    max_bytes=HARNESS2_DECISION_MAX_CHARS * 4,
+                    truncate=True,
+                )
+            )[:HARNESS2_DECISION_MAX_CHARS]
+        except OSError:
+            decision_text = ""
         # Решение не должно попасть в итоговый patch.
-        decision_path.unlink()
+        decision_path.unlink(missing_ok=True)
     patch: Path | None = None
     files: list[str] = []
     if attempt.get("exit") == 0:
@@ -3242,11 +3418,13 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
     for name in HARNESS2_CANDIDATE_NAMES:
         meta_path = run_dir / name / "meta.json"
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta = json.loads(_read_text_no_follow(meta_path, max_bytes=16 * 1024 * 1024))
         except FileNotFoundError as exc:
             raise Harness2Error(f"missing: {meta_path}") from exc
         except (OSError, json.JSONDecodeError) as exc:
-            raise Harness2Error(f"invalid {meta_path}: {exc}") from exc
+            raise Harness2Error(
+                f"invalid {meta_path}: {redact(str(exc))}"
+            ) from exc
         if not isinstance(meta, dict):
             raise Harness2Error(f"{meta_path}: meta.json must be a JSON object")
         values: dict[str, str] = {}
@@ -3262,11 +3440,15 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
             )
         patch_path = run_dir / name / "patch.diff"
         try:
-            raw_patch = patch_path.read_bytes()
+            raw_patch = _read_no_follow(
+                patch_path, max_bytes=64 * 1024 * 1024
+            )
         except FileNotFoundError as exc:
             raise Harness2Error(f"missing: {patch_path}") from exc
         except OSError as exc:
-            raise Harness2Error(f"unreadable {patch_path}: {exc}") from exc
+            raise Harness2Error(
+                f"unreadable {patch_path}: {redact(str(exc))}"
+            ) from exc
         # Семантические инварианты (verdict/attempts, непустой патч, разные
         # model+strategy) проверяет общий harness2.validate_results: одно
         # определение для run_chain и candidate_report.
@@ -3283,7 +3465,7 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
     try:
         ordered = harness2.validate_results(results)
     except Harness2Error as exc:
-        raise Harness2Error(f"{run_dir}: {exc}") from exc
+        raise Harness2Error(f"{run_dir}: {redact(str(exc))}") from exc
     candidates = [
         {
             "name": result.name,
@@ -3298,9 +3480,13 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
     assembler_meta_path = run_dir / "assembler" / "meta.json"
     if assembler_meta_path.exists():
         try:
-            assembler_meta = json.loads(assembler_meta_path.read_text(encoding="utf-8"))
+            assembler_meta = json.loads(
+                _read_text_no_follow(assembler_meta_path, max_bytes=16 * 1024 * 1024)
+            )
         except (OSError, json.JSONDecodeError) as exc:
-            raise Harness2Error(f"invalid {assembler_meta_path}: {exc}") from exc
+            raise Harness2Error(
+                f"invalid {assembler_meta_path}: {redact(str(exc))}"
+            ) from exc
         if not isinstance(assembler_meta, dict):
             raise Harness2Error(f"{assembler_meta_path}: meta.json must be a JSON object")
         model = assembler_meta.get("model")
@@ -3363,11 +3549,19 @@ def select_harness2_final(
     if assembler is not None:
         meta = assembler.get("meta") or {}
         patch = assembler.get("patch")
+        patch_bytes = b""
+        if patch is not None:
+            try:
+                patch_bytes = _read_no_follow(
+                    Path(patch), max_bytes=64 * 1024 * 1024
+                )
+            except OSError:
+                patch_bytes = b""
         assembler_result = harness2.AssemblerResult(
             text=decision_text,
             model=str(meta["model"]) if meta.get("model") else None,
             strategy=str(meta["strategy"]) if meta.get("strategy") else None,
-            patch=Path(patch).read_bytes() if patch is not None else b"",
+            patch=patch_bytes,
         )
     decided = harness2.decide(results, assembler_result)
     parsed = harness2.parse_decision(decision_text)
@@ -3408,10 +3602,13 @@ def run_harness2_report(run_dir: Path, out_dir: Path) -> dict[str, Any]:
         ) from None
     for stream in (proc.stdout, proc.stderr):
         if stream.strip():
-            log(stream.strip())
+            log(redact(stream.strip()))
     if proc.returncode != 0:
+        # redact ДО среза [-1000:]: секрет на границе не должен утечь
+        # префиксом в Harness2Error -> meta/log.
         raise Harness2Error(
-            f"candidate_report failed (exit {proc.returncode}): {proc.stderr.strip()[-1000:]}"
+            f"candidate_report failed (exit {proc.returncode}): "
+            f"{redact(proc.stderr.strip())[-1000:]}"
         )
     return {"script": script, "exit": proc.returncode}
 
@@ -3420,7 +3617,7 @@ def _harness2_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
     """usage-<route>.json одного маршрута Harness²: calls/токены/стоимость."""
     path = out_dir / f"usage-{route_name}.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_text_no_follow(path, max_bytes=1024 * 1024))
     except (OSError, json.JSONDecodeError):
         return {}
     if not isinstance(data, dict):
@@ -3559,7 +3756,7 @@ def _harness2_candidate_prompt(
         return fallback_prompt, {}
     cand_dir = run_dir / name
     prompt_file = cand_dir / "prompt.txt"
-    if not prompt_file.is_file():
+    if not prompt_file.is_file() or prompt_file.is_symlink():
         mode = str((memory_modes.get("modes") or {}).get(name) or "")
         section, info = _harness2_lessons_section(
             mode,
@@ -3568,21 +3765,33 @@ def _harness2_candidate_prompt(
             exclude_issue=exclude_issue,
         )
         return fallback_prompt + section, info
-    cand_prompt = prompt_file.read_text(encoding="utf-8")
+    # out/ — недоверенный каталог (upload артефакта): prompt.txt/memory.json
+    # читаем без следования симлинкам в пути (O_NOFOLLOW + S_ISREG).
+    try:
+        cand_prompt = _read_text_no_follow(prompt_file, max_bytes=1024 * 1024)
+    except OSError:
+        # Симлинк/нерегулярный prompt.txt — не читаем, fail-closed к lessons.
+        mode = str((memory_modes.get("modes") or {}).get(name) or "")
+        section, info = _harness2_lessons_section(
+            mode,
+            target=target,
+            prompt_text=fallback_prompt,
+            exclude_issue=exclude_issue,
+        )
+        return fallback_prompt + section, info
     info: dict[str, Any] = {}
     mem_file = cand_dir / "memory.json"
-    if mem_file.is_file():
-        try:
-            mem = json.loads(mem_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            mem = {}
-        if isinstance(mem, dict):
-            if isinstance(mem.get("lesson_ids"), list):
-                info["lesson_ids"] = [str(x) for x in mem["lesson_ids"]]
-            for key in ("playbook_sha256", "snapshot_sha256"):
-                val = mem.get(key)
-                if isinstance(val, str) and val:
-                    info[key] = val
+    try:
+        mem = json.loads(_read_text_no_follow(mem_file, max_bytes=1024 * 1024))
+    except (OSError, json.JSONDecodeError):
+        mem = {}
+    if isinstance(mem, dict):
+        if isinstance(mem.get("lesson_ids"), list):
+            info["lesson_ids"] = [str(x) for x in mem["lesson_ids"]]
+        for key in ("playbook_sha256", "snapshot_sha256"):
+            val = mem.get(key)
+            if isinstance(val, str) and val:
+                info[key] = val
     return cand_prompt, info
 
 
@@ -3669,7 +3878,7 @@ def run_harness2(
         try:
             result = preflight_route(route, seed=seed)
         except ChainError as exc:
-            result = {"exit": None, "error": str(exc)}
+            result = {"exit": None, "error": redact(str(exc))}
         meta["attempts"].append(
             {
                 "kind": "preflight",
@@ -3848,16 +4057,20 @@ def run_harness2(
         try:
             report = run_harness2_report(run_dir, out_dir)
         except Harness2Error as exc:
-            log(f"WARNING: harness2 bench report failed (non-fatal): {exc}")
+            report_error = redact(str(exc))
+            log(f"WARNING: harness2 bench report failed (non-fatal): {report_error}")
             report = {
                 "script": os.environ.get(HARNESS2_REPORT_ENV, "").strip() or None,
                 "exit": None,
-                "error": str(exc),
+                "error": report_error,
             }
     except Harness2Error as exc:
-        log(f"harness2 failed closed: {exc}")
-        meta.update({"status": "failed", "error": f"harness2: {exc}"})
-        meta["harness2"] = {**meta.get("harness2", {}), "error": str(exc)}
+        # Harness2Error несёт текст из run-dir/конфига/отчёта (недоверенный
+        # ввод): log и meta.json артефакта — только после redact.
+        h2_error = redact(str(exc))
+        log(f"harness2 failed closed: {h2_error}")
+        meta.update({"status": "failed", "error": f"harness2: {h2_error}"})
+        meta["harness2"] = {**meta.get("harness2", {}), "error": h2_error}
         _harness2_write_json(out_dir / "meta.json", meta)
         return 2
 
@@ -3885,7 +4098,9 @@ def run_harness2(
                 base, assembler_workspace, verify_checks, args.target, patch=final_patch
             )
         except ChainError as exc:
-            assembler_checks = [{"name": "verify", "ok": False, "error": str(exc)}]
+            assembler_checks = [
+                {"name": "verify", "ok": False, "error": redact(str(exc))}
+            ]
         selection["assembler_verify"] = assembler_checks
         if any(not check["ok"] for check in assembler_checks):
             publishable = False
@@ -4280,7 +4495,7 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             preflight = preflight_route(route, seed=seed)
         except ChainError as exc:
-            preflight = {"exit": None, "error": str(exc)}
+            preflight = {"exit": None, "error": redact(str(exc))}
         attempts.append(
             {
                 "kind": "preflight",
@@ -4344,6 +4559,10 @@ def _main(argv: list[str] | None = None) -> int:
                 # (live: все review-fix раны падали именно здесь, потратив
                 # почти весь бюджет). Идём в основной маршрут без него;
                 # провал фиксируем отдельной попыткой kind=explore.
+                explore_error = redact(
+                    f"explore subagent failed: "
+                    f"{explore.get('error') or 'empty result'}"
+                )
                 attempts.append(
                     {
                         "kind": "explore",
@@ -4352,15 +4571,10 @@ def _main(argv: list[str] | None = None) -> int:
                         "exit": None,
                         # explore.error приходит от orchestrated subagent
                         # (модель-управляемый текст): редактируем до attempts.
-                        "error": redact(
-                            f"explore subagent failed: {explore.get('error') or 'empty result'}"
-                        ),
+                        "error": explore_error,
                     }
                 )
-                log(
-                    f"explore subagent failed: {explore.get('error') or 'empty result'}; "
-                    "продолжаем маршрут без explore"
-                )
+                log(f"{explore_error}; продолжаем маршрут без explore")
                 explore_text = ""
             else:
                 explore_text = str(explore["result"])
@@ -4391,7 +4605,7 @@ def _main(argv: list[str] | None = None) -> int:
                 "route": route["name"],
                 "model": route["model"],
                 "exit": None,
-                "error": str(exc),
+                "error": redact(str(exc)),
             }
         attempt.setdefault("kind", "route")
         attempt.setdefault("model", route["model"])
@@ -4416,7 +4630,7 @@ def _main(argv: list[str] | None = None) -> int:
         except ChainError as exc:
             attempt["error"] = redact(str(exc))
             patch_path.unlink(missing_ok=True)
-            log(f"route {route['name']} produced no patch: {exc}")
+            log(f"route {route['name']} produced no patch: {attempt['error']}")
             continue
 
         if verify_checks:
@@ -4426,7 +4640,7 @@ def _main(argv: list[str] | None = None) -> int:
                 attempt["error"] = redact(str(exc))
                 gate_rejected = True
                 patch_path.unlink(missing_ok=True)
-                log(f"route {route['name']} could not be verified: {exc}")
+                log(f"route {route['name']} could not be verified: {attempt['error']}")
                 continue
             attempt["verify"] = check_results
             failed = [c for c in check_results if not c["ok"]]
@@ -4466,12 +4680,22 @@ def _main(argv: list[str] | None = None) -> int:
             deadline=deadline - HANDOFF_RESERVE_SECONDS,
             caller_model=str(route["model"]),
         )
+        # review — ответ субагента (модель-управляемый текст): секреты
+        # маскируем до attempts/meta/log/handoff. review_text срезаем ПОСЛЕ
+        # redact, иначе секрет на границе [:500] утёк бы префиксом.
+        review_result = redact(str(review.get("result") or ""))
+        review_error = (
+            redact(str(review.get("error"))) if review.get("error") else ""
+        )
+        if "error" in review and review.get("error") is not None:
+            review = {**review, "error": review_error}
+        review = {**review, "result": review_result}
         attempt["review"] = review
-        review_text = str(review.get("result") or "").strip()
+        review_text = review_result.strip()
         if review.get("status") != "completed" or not review_text.upper().startswith("PASS"):
             attempt["error"] = (
                 "independent review rejected patch: "
-                + (review.get("error") or review_text[:500] or "no PASS verdict")
+                + (review_error or review_text[:500] or "no PASS verdict")
             )
             gate_rejected = True
             patch_path.unlink(missing_ok=True)
@@ -4624,9 +4848,10 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:  # noqa: BLE001
             out_dir = Path("artifact").resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
+        fatal = redact(f"{type(exc).__name__}: {exc}")
         meta = {
             "status": "failed",
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": fatal,
             "attempts": [],
             "subagents": load_subagent_stats(out_dir),
         }
@@ -4634,7 +4859,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir / "meta.json",
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
         )
-        print(f"[agent] fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"[agent] fatal: {fatal}", file=sys.stderr)
         return 1
 
 
