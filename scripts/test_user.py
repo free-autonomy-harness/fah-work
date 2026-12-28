@@ -990,6 +990,83 @@ REVIEW_MAX_TOKENS = 6144
 # Канонические env-имена — HARNESS_REVIEW_*; имена из дизайна
 # (HARNESS_TEST_USER_*) принимаются как алиасы.
 NVIDIA_MODELS_URL = NVIDIA_URL.removesuffix("/chat/completions") + "/models"
+# Review-цепочка (порядок = приоритет попыток) живёт в fah.config.yml:
+# test_user.review_models; env HARNESS_TEST_USER_MODELS перебивает список,
+# HARNESS_TEST_USER_REVIEW_CONFIG — путь к конфигу. Нет списка/мусор в нём —
+# fallback на DEFAULT_MODEL_CHAIN (единственный литерал модели в коде).
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "fah.config.yml"
+ENV_REVIEW_MODELS = "HARNESS_TEST_USER_MODELS"
+ENV_REVIEW_CONFIG = "HARNESS_TEST_USER_REVIEW_CONFIG"
+
+
+def _normalize_models(items: Iterable[str]) -> list[str]:
+    """Список моделей: strip, без пустых и дублей; порядок сохраняется."""
+    models: list[str] = []
+    for item in items:
+        model = str(item).strip()
+        if model and model not in models:
+            models.append(model)
+    return models
+
+
+def _split_models(raw: str) -> list[str]:
+    """CSV-строка моделей -> нормализованный список (порядок сохранён)."""
+    return _normalize_models(str(raw or "").split(","))
+
+
+def _review_models_from_config(path: Path) -> list[str]:
+    """test_user.review_models из fah.config.yml; пусто/мусор/битый YAML -> []."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    try:
+        import yaml  # type: ignore[import-not-found]  # optional in runtime
+    except Exception:  # noqa: BLE001 — без PyYAML конфиг недоступен, fallback
+        return []
+    try:
+        document = yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 — битый YAML = fallback на дефолт
+        return []
+    if not isinstance(document, Mapping):
+        return []
+    section = document.get("test_user")
+    if not isinstance(section, Mapping):
+        return []
+    raw = section.get("review_models")
+    if not isinstance(raw, list):
+        return []
+    if not all(isinstance(item, str) for item in raw):
+        return []  # мусор в списке -> весь список невалиден, fallback
+    return _normalize_models(raw)
+
+
+def load_review_models(
+    *,
+    environ: Mapping[str, str] | None = None,
+    config_path: Path | str | None = None,
+) -> list[str]:
+    """Review-цепочка test-user: env -> fah.config.yml -> DEFAULT_MODEL_CHAIN.
+
+    Приоритет источников: ``HARNESS_TEST_USER_MODELS`` (CSV) перебивает всё;
+    иначе ``test_user.review_models`` из fah.config.yml (путь можно задать
+    ``HARNESS_TEST_USER_REVIEW_CONFIG``); иначе существующий
+    ``DEFAULT_MODEL_CHAIN``. Пустой/недоступный/битый конфиг — не ошибка, а
+    fallback на дефолт; порядок моделей = порядок попыток.
+    """
+    env = os.environ if environ is None else environ
+    models = _split_models(str(env.get(ENV_REVIEW_MODELS) or ""))
+    if models:
+        return models
+    raw_path = (
+        str(config_path).strip()
+        if config_path is not None
+        else str(env.get(ENV_REVIEW_CONFIG) or "").strip()
+    )
+    models = _review_models_from_config(Path(raw_path or DEFAULT_CONFIG_PATH))
+    if models:
+        return models
+    return _split_models(DEFAULT_MODEL_CHAIN)
 
 
 def _env_number(names: tuple[str, ...], default: float, *, low: float, high: float) -> float:
@@ -1291,8 +1368,9 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
 
     Best-effort: 401/403 — fail-closed RuntimeError (вердикт всё равно
     невозможен); любой другой сбой (сеть/429/5xx/timeout/битый, недокачанный
-    или неожиданный по форме ответ, MemoryError/RecursionError) — одна строка
-    в лог и идём в цепочку: preflight никогда не роняет review.
+    или неожиданный по форме ответ, MemoryError/RecursionError, а также
+    пустой список advertised) — одна строка в лог и идём в цепочку:
+    preflight никогда не роняет review.
     """
     req = urllib.request.Request(
         NVIDIA_MODELS_URL,
@@ -1364,7 +1442,12 @@ def review_with_fallback(
     исходы (429/410/401, сеть, пустой content, невалидный вердикт) сбрасывают
     streak только своей модели: endpoint ответил, значит провайдер жив.
     Проверки 401/403/4xx в half-open не ретраятся (ключ/запрос отвергнуты).
-    Каждая попытка логируется без ключей и тел ответов.
+    Preflight (``preflight=True``): если /v1/models вернул непустое множество
+    advertised, модели не из него вычёркиваются из цепи (порядок оставшихся
+    сохраняется); пустая после фильтра цепь — fail fast RuntimeError с
+    причиной (advertised/configured counts), без вызова провайдера. Если
+    preflight вернул None (сеть/HTTP-сбой/пустой ответ) — цепь идёт целиком
+    (fail-open). Каждая попытка логируется без ключей и тел ответов.
     """
     digest = html_digest(html) if html else ""
     budget = float(REVIEW_CHAIN_BUDGET_SECONDS if budget_seconds is None else budget_seconds)
@@ -1372,14 +1455,36 @@ def review_with_fallback(
     deadline = started + max(0.0, budget)
     if preflight:
         advertised = preflight_models(api_key)
-        if advertised:
-            for model in models:
-                model = model.strip()
-                if model and model not in advertised:
-                    print(
-                        f"[test-user] preflight: model={model} not advertised by /v1/models",
-                        file=sys.stderr,
+        # preflight_models отдаёт None при сетевом сбое и на пустом/битом
+        # ответе — тогда цепь идёт целиком (fail-open, как раньше). Непустое
+        # множество advertised — источник истины: необъявленные модели
+        # вычёркиваем, чтобы не жечь breaker детерминированными 503/404.
+        configured = [m.strip() for m in models if m.strip()]
+        if advertised and configured:
+            kept = [m for m in configured if m in advertised]
+            pruned: list[str] = []
+            for model in configured:
+                if model not in advertised and model not in pruned:
+                    pruned.append(model)
+            if pruned:
+                print(
+                    redact(
+                        f"[test-user] preflight: pruned {len(pruned)} model(s) not "
+                        f"advertised by /v1/models: {', '.join(pruned)}"
+                    ),
+                    file=sys.stderr,
+                )
+            if not kept:
+                raise RuntimeError(
+                    redact(
+                        "preflight: no configured review model is advertised by "
+                        f"/v1/models (advertised={len(advertised)}, "
+                        f"configured={len(configured)}: "
+                        f"{', '.join(configured) or 'none'}); update "
+                        "test_user.review_models or HARNESS_TEST_USER_MODELS"
                     )
+                )
+            models = kept
     errors: list[str] = []
     retired: set[str] = set()
     key_rejected = False
@@ -3863,8 +3968,7 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
-    models = models_env.split(",")
+    models = load_review_models()
     attempt_errors: list[str] = []
     try:
         raw, model_used, attempt_errors = review_with_fallback(

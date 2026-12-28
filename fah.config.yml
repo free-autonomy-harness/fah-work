@@ -74,6 +74,18 @@ providers:
 # TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS, TEST_USER_SCHEME_MIN_EVIDENCE_STEPS.
 # Мусор в секции/env — ошибка (fail-closed).
 test_user:
+  # Review-цепочка scripts/test_user.py: порядок = порядок попыток.
+  # Первая — vision-модель (скриншоты), остальные — fallback по HTML-дайджесту.
+  # Preflight сверяет список с GET /v1/models и вычёркивает необъявленные
+  # модели; если не осталось ни одной — fail fast с причиной (не 503×N).
+  # Env-override: HARNESS_TEST_USER_MODELS (CSV перебивает список),
+  # HARNESS_TEST_USER_REVIEW_CONFIG (путь к этому файлу). Пустой/битый
+  # список здесь — fallback на DEFAULT_MODEL_CHAIN в коде.
+  review_models:
+    - nvidia/nemotron-3.5-super-vl-120b-a12b
+    - moonshotai/kimi-k3.1-pro
+    - minimaxai/minimax-m3.1-flash
+    - z-ai/glm-5.3-flash
   harness2:
     enabled: true
     parallel: true

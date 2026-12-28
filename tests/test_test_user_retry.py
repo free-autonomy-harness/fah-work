@@ -892,6 +892,124 @@ class PreflightFailOpenTest(_ReviewChainTestBase):
         self.assertEqual((content, used), ("ok", "m"))
         self.assertEqual(len(transport.calls), 1)
 
+    def test_empty_advertised_list_fails_open_keeps_chain(self) -> None:
+        # /v1/models вернул {"data": []} -> preflight None -> цепь целиком.
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            return_value=_FakeResponse(payload=b'{"data": []}'),
+        ):
+            transport, (content, used, errors) = self.run_chain(
+                ["ok"], models=("a", "b"), preflight=True,
+            )
+        self.assertEqual((content, used), ("ok", "a"))
+        self.assertEqual([call["model"] for call in transport.calls], ["a"])
+
+
+def _models_payload(*ids: str) -> _FakeResponse:
+    return _FakeResponse(
+        payload=(
+            '{"data": [' + ", ".join(f'{{"id": "{mid}"}}' for mid in ids) + "]}"
+        ).encode("utf-8")
+    )
+
+
+class PreflightPruneTest(_ReviewChainTestBase):
+    """Preflight вычёркивает модели, которых нет в /v1/models."""
+
+    def test_prunes_not_advertised_keeps_configured_order(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            return_value=_models_payload("c", "b"),
+        ), mock.patch.object(sys, "stderr", stderr):
+            transport, (content, used, errors) = self.run_chain(
+                ["ok"], models=("gone", "b", "c"), preflight=True,
+            )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual([call["model"] for call in transport.calls], ["b"])
+        log = stderr.getvalue()
+        self.assertIn("pruned 1 model(s)", log)
+        self.assertIn("gone", log)
+        self.assertNotIn("model=b", log)
+
+    def test_empty_after_prune_fails_fast_with_clear_error(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            return_value=_models_payload("other-1", "other-2"),
+        ), mock.patch.object(tu, "nvidia_vision_call") as call, \
+                mock.patch.object(sys, "stderr", stderr):
+            with self.assertRaises(RuntimeError) as ctx:
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=["a", "b"], preflight=True,
+                )
+        message = str(ctx.exception)
+        call.assert_not_called()
+        self.assertIn("no configured review model is advertised", message)
+        self.assertIn("advertised=2", message)
+        self.assertIn("configured=2", message)
+        self.assertIn("a", message)
+        self.assertIn("b", message)
+        # Никаких 503×N и открытия breaker: причина видна сразу.
+        self.assertNotIn("circuit breaker", message)
+        self.assertNotIn("503", message)
+
+    def test_preflight_none_keeps_full_chain(self) -> None:
+        with mock.patch.object(tu, "preflight_models", return_value=None):
+            transport, (content, used, errors) = self.run_chain(
+                [_http_error(503), _http_error(503), "ok"],
+                models=("a", "b"),
+                preflight=True,
+            )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+
+    def test_pruned_first_model_not_called(self) -> None:
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            return_value=_models_payload("b"),
+        ):
+            transport, (content, used, errors) = self.run_chain(
+                ["ok"], models=("gone", "b"), preflight=True,
+            )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual([call["model"] for call in transport.calls], ["b"])
+
+    def test_empty_configured_chain_still_regular_failure(self) -> None:
+        # Пустой список моделей не маскируется preflight-ошибкой.
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            return_value=_models_payload("a"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no models configured"):
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=[], preflight=True,
+                )
+
+
+class PreflightCircuitBreakerTest(_ReviewChainTestBase):
+    """Preflight + per-model breaker: 503 первой advertised модели -> вторая."""
+
+    BREAKER_THRESHOLD = 2
+
+    def test_503_on_first_advertised_then_second_succeeds(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(
+            tu.urllib.request, "urlopen",
+            return_value=_models_payload("a", "b"),
+        ), mock.patch.object(sys, "stderr", stderr):
+            transport, (content, used, errors) = self.run_chain(
+                [_http_error(503), _http_error(503), "ok"],
+                models=("gone", "a", "b"),
+                preflight=True,
+            )
+        self.assertEqual((content, used), ("ok", "b"))
+        self.assertEqual([call["model"] for call in transport.calls], ["a", "a", "b"])
+        self.assertIn("pruned 1 model(s)", stderr.getvalue())
+        self.assertIn("gone", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
