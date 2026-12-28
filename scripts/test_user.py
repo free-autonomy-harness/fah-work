@@ -3356,11 +3356,14 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
         verdict["browser_findings"] = meta
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        if verdict_path.is_file() or not Path(args.out_dir).exists():
-            verdict_path.write_text(
-                json.dumps(verdict, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+        # Контракт шага ingest: перезаписываем оба артефакта всегда (merged
+        # confirmed findings + counts); отсутствие verdict.json до шага не
+        # должно отменять запись — иначе confirmed-находки не попадут в
+        # артефакт вердикта.
+        verdict_path.write_text(
+            json.dumps(verdict, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         findings_path = out_dir / "test-user-findings.json"
         payload = {
             "version": 1,

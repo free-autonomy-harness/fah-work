@@ -496,6 +496,27 @@ class BrowserFindingsIngestTest(unittest.TestCase):
             verdict = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
             self.assertEqual(verdict["counts"]["mismatches"], 2)
 
+    def test_ingest_browser_only_writes_verdict_when_absent(self) -> None:
+        # Регрессия meta-review reject work#174: ingest перезаписывает оба
+        # артефакта ВСЕГДА — даже если verdict.json до шага не существовал
+        # (раньше условие записи после mkdir было всегда ложным).
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "test-user-browser-findings.json").write_text(
+                json.dumps(_browser_payload(["b1"])), encoding="utf-8"
+            )
+            self.assertFalse((out / "verdict.json").exists())
+            args = mock.Mock(issue_repo="o/core", out_dir=out)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = tu.ingest_browser_only(args)
+            self.assertEqual(rc, 0)
+            self.assertTrue((out / "verdict.json").is_file())
+            verdict = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["counts"]["mismatches"], 1)
+            self.assertEqual(
+                [f["id"] for f in verdict["findings"]], ["browser-1"]
+            )
+
 
 class _FakeGHForMain:
     def get_issue(self, repo: str, number: int) -> dict:
