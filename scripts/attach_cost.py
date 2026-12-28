@@ -25,11 +25,68 @@ import os
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from notify import attach_cost_report, update_state  # noqa: E402
+import notify  # noqa: E402
+from notify import attach_cost_report  # noqa: E402
+from scripts.redact import redact  # noqa: E402
+
+
+def _fetch_comments_strict(token: str, repo: str, issue: int) -> list[dict]:
+    """Комментарии issue без fail-soft: ошибка GET — исключение, не []."""
+    comments: list[dict] = []
+    for page in range(1, 11):
+        batch = notify.api(
+            "GET",
+            f"/repos/{repo}/issues/{issue}/comments?per_page=100&page={page}",
+            token,
+        )
+        if not isinstance(batch, list):
+            raise RuntimeError("cannot list issue comments")
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
+    return comments
+
+
+def _attach_report(token: str, repo: str, issue: int, markdown: str) -> None:
+    """Дописать cost-отчёт в state-комментарий с проверкой факта записи.
+
+    notify.update_state fail-soft глотает ошибки API, поэтому из attach_cost
+    нельзя узнать, записалось ли что-то (401/403 -> attached=True). Здесь те же
+    шаги update_state, но через notify.api напрямую: ошибка чтения/записи
+    поднимается исключением, и attached=True ставится только после успеха.
+    """
+    comments = _fetch_comments_strict(token, repo, issue)
+    state, comment_id = notify.load_marked(comments, notify.STATE_MARKER)
+    state.setdefault("iteration", 1)
+    state.setdefault("finished", False)
+    state.setdefault("plan", [])
+    body = notify.render_state(state)
+    tail = markdown.strip()
+    if tail:
+        body = body.rstrip() + "\n\n" + tail
+    if comment_id is not None:
+        response = notify.api(
+            "PATCH",
+            f"/repos/{repo}/issues/comments/{comment_id}",
+            token,
+            {"body": body},
+        )
+    else:
+        response = notify.api(
+            "POST",
+            f"/repos/{repo}/issues/{issue}/comments",
+            token,
+            {"body": body},
+        )
+    if not isinstance(response, dict):
+        raise RuntimeError("issue comment write failed")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -83,8 +140,18 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
         return 1
 
-    # update_state сам fail-soft: ошибка записи не должна ронять скрипт.
-    update_state(token, args.issue_repo, args.issue, {}, extra_body=markdown)
+    # update_state (notify.py) глотает все исключения и всегда «успешен»:
+    # attached=True/rc0 был бы ложью при 401/403. Пишем тем же контрактом,
+    # но проверяем факт записи; ошибка -> attached=False и rc!=0.
+    try:
+        _attach_report(token, args.issue_repo, args.issue, markdown)
+    except Exception as exc:  # noqa: BLE001
+        result["attached"] = False
+        result["reason"] = redact(str(exc))[:300]
+        print(f"[attach_cost] cannot attach cost report: {result['reason']}",
+              file=sys.stderr)
+        print(json.dumps(result, ensure_ascii=False))
+        return 1
     result["attached"] = True
     print(json.dumps(result, ensure_ascii=False))
     return 0

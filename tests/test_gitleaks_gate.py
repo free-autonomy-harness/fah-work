@@ -307,10 +307,97 @@ class HelperBehaviorTest(unittest.TestCase):
         self.assertEqual(report[0]["File"], "app.py")
 
     def test_no_patch_writes_empty_report_and_passes(self) -> None:
+        # Явный no-op success (meta.json status=success, пустой patch.diff) —
+        # законный «чисто, сканировать нечего».
+        (self.out / "meta.json").write_text(
+            json.dumps({"status": "success", "files": []}), encoding="utf-8")
         proc = self.run_helper()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.report(), [])
         self.assertEqual(self.modes(), "")
+
+    def test_missing_patch_without_success_confirmation_fails_closed(self) -> None:
+        # Патч пропал/не создан и успех не подтверждён: не clean, а ошибка.
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = self.report()
+        self.assertIsInstance(report, dict)
+        self.assertIn("error", report)
+        self.assertEqual(self.modes(), "")
+
+    def test_failed_meta_without_patch_fails_closed(self) -> None:
+        (self.out / "meta.json").write_text(
+            json.dumps({"status": "failed", "error": "x"}), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIsInstance(self.report(), dict)
+
+    def test_review_fix_result_success_noop_is_clean(self) -> None:
+        (self.out / "review-fix-result.json").write_text(
+            json.dumps({"status": "success", "patch": None}), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.report(), [])
+
+    def test_report_symlink_is_replaced_not_followed(self) -> None:
+        victim = self.tmp / "victim.json"
+        victim.write_text("ORIG\n", encoding="utf-8")
+        (self.out / "gitleaks.json").symlink_to(victim)
+        (self.out / "meta.json").write_text(
+            json.dumps({"status": "success", "files": []}), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "ORIG\n")
+        self.assertFalse((self.out / "gitleaks.json").is_symlink())
+        self.assertEqual(self.report(), [])
+
+    def test_patch_symlink_to_host_file_is_not_read(self) -> None:
+        victim = self.tmp / "host-secret.patch"
+        victim.write_text(
+            "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+            "@@ -1 +1 @@\n+LEAKMARKER-token\n",
+            encoding="utf-8",
+        )
+        (self.out / "patch.diff").symlink_to(victim)
+        (self.out / "meta.json").write_text(
+            json.dumps({"status": "success", "files": []}), encoding="utf-8")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = self.report()
+        self.assertIsInstance(report, dict)
+        self.assertIn("error", report)
+        self.assertNotIn("LEAKMARKER", proc.stdout + proc.stderr + json.dumps(report))
+
+    def test_c_quoted_non_ascii_binary_path_is_staged(self) -> None:
+        name = "секрет.bin"
+        quoted = "".join(f"\\{b:03o}" for b in name.encode("utf-8"))
+        patch = (
+            f'diff --git "a/{quoted}" "b/{quoted}"\n'
+            "new file mode 100644\n"
+            "index 0000000..1111111\n"
+            "GIT binary patch\n"
+            "literal 4\n"
+            "KwcmYh\n\n"
+        )
+        self.assertEqual(gitleaks_scan.binary_paths(patch), [name])
+        (self.out / "patch.diff").write_text(patch, encoding="utf-8")
+        blob = self.workspace / name
+        blob.write_bytes(b"\x00\x01LEAKMARKER\x00")
+        proc = self.run_helper()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("dir", self.modes())
+        report = self.report()
+        self.assertTrue(any(f["File"] == name for f in report), report)
+
+    def test_c_quoted_binary_files_differ_form(self) -> None:
+        name = "файл.bin"
+        quoted = "".join(f"\\{b:03o}" for b in name.encode("utf-8"))
+        patch = (
+            f'diff --git "a/{quoted}" "b/{quoted}"\n'
+            f'index 1111111..2222222 100644\n'
+            f'Binary files "a/{quoted}" and "b/{quoted}" differ\n'
+        )
+        self.assertEqual(gitleaks_scan.binary_paths(patch), [name])
 
     def test_empty_patch_diff_falls_back_to_partial(self) -> None:
         (self.out / "patch.diff").write_text("", encoding="utf-8")

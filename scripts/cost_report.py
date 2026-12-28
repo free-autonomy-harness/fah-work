@@ -120,9 +120,13 @@ def load_usage(path: Path) -> dict[str, Any]:
     cost_status = str(data.get("cost_status") or "").strip().lower()
     parsed_cost = _safe_optional_float(raw_cost)
     cost_known = parsed_cost is not None and cost_status not in UNKNOWN_COST_STATUSES
+    raw_route = str(data.get("route") or "").strip() or _route_from_name(path.name)
     return {
-        "route": str(data.get("route") or "").strip() or _route_from_name(path.name),
-        "model": str(data.get("model") or "").strip(),
+        # route/model приходят из usage-*.json (недоверенный артефакт) и
+        # попадают в markdown-таблицу issue-комментария: секрет-подобные
+        # токены (ghp_/nvapi-/sk-...) маскируются, как и failure.
+        "route": redact(raw_route),
+        "model": redact(str(data.get("model") or "").strip()),
         "api_calls": api_calls,
         "input_tokens": input_tokens or 0,
         "output_tokens": output_tokens or 0,
@@ -166,7 +170,7 @@ def _drop_copy(paths: list[Path]) -> list[Path]:
 def _empty_row(name: str) -> dict[str, Any]:
     """Строка с нулями для нечитаемого usage-файла: маршрут из имени, числа — 0, стоимость — None."""
     return {
-        "route": _route_from_name(name),
+        "route": redact(_route_from_name(name)),
         "model": "",
         "api_calls": 0,
         "input_tokens": 0,
@@ -191,8 +195,8 @@ def _load_meta(directory: Path) -> dict[str, Any]:
     attempts = data.get("attempts")
     return {
         "status": str(data.get("status") or "").strip(),
-        "route": str(data.get("route") or "").strip(),
-        "model": str(data.get("model") or "").strip(),
+        "route": redact(str(data.get("route") or "").strip()),
+        "model": redact(str(data.get("model") or "").strip()),
         "attempts_count": len(attempts) if isinstance(attempts, list) else 0,
     }
 
