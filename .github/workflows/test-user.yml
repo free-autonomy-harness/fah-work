@@ -274,9 +274,15 @@ jobs:
             --out-dir out
 
       # Потребление подтверждённых browser-findings в вердикт: тот же
-      # test_user.py (dry-run, read-only): merge confirmed в findings и
-      # перезапись out/test-user-findings.json + out/verdict.json с counts.
-      # Unconfirmed игнорируются; нет файла/битый JSON — прежний путь.
+      # test_user.py: merge confirmed в findings, перезапись
+      # out/test-user-findings.json + out/verdict.json с counts, и (вне
+      # dry-run) публикация полного вердикт-комментария с секцией
+      # «Подтверждено браузером» через тот же render_comment. Дедуп по
+      # каноническому тексту (verdict_comment_exists): повторный прогон с
+      # теми же находками не плодит комментарии. Unconfirmed игнорируются;
+      # нет файла/битый JSON — прежний путь (комментарий не трогаем).
+      # dry_run=true (вход workflow) — только артефакты, без GitHub-записей.
+      # LLM не вызывается.
       - name: Ingest confirmed browser findings
         if: github.event.inputs.browser_steps != 'false'
         env:
@@ -285,14 +291,17 @@ jobs:
           LIVE_URL: ${{ github.event.inputs.live_url }}
           ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
           ISSUE_NUMBER: ${{ github.event.inputs.issue }}
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
-          python scripts/test_user.py \
-            --live-url "$LIVE_URL" \
-            --issue-repo "$ISSUE_REPO_IN" \
-            --issue "$ISSUE_NUMBER" \
-            --out-dir out \
-            --dry-run \
-            --ingest-browser-only
+          ARGS=(--live-url "$LIVE_URL" \
+                --issue-repo "$ISSUE_REPO_IN" \
+                --issue "$ISSUE_NUMBER" \
+                --out-dir out \
+                --ingest-browser-only)
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python scripts/test_user.py "${ARGS[@]}"
 
       - name: Upload review artifacts
         if: always()

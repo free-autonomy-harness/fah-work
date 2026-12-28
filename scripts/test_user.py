@@ -3361,13 +3361,131 @@ def ingest_browser_findings(
     return merged, meta
 
 
+def load_dedup_context(
+    out_dir: Path, issue_repo: str
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Контекст подавлений/retry из out/test-user-dedup.json для перерендера.
+
+    ``render_comment`` печатает Retry-строки, witness-данные дублей задач и
+    сводку recreate-guard. Шаг ingest запускается отдельным процессом после
+    probe, ledger в памяти у него нет — берём уже записанный артефакт
+    review-прогона. Файла нет/битый/не та форма → пустые списки (комментарий
+    рендерится без этих строк, fail-safe).
+    """
+    path = Path(out_dir) / "test-user-dedup.json"
+    if not path.is_file():
+        return [], []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [], []
+    if not isinstance(raw, dict):
+        return [], []
+    duplicates: list[dict[str, Any]] = []
+    if isinstance(raw.get("duplicates"), list):
+        duplicates = [
+            item
+            for item in raw["duplicates"]
+            if isinstance(item, dict) and item.get("reason") != "open_duplicate"
+        ]
+    retries: list[str] = []
+    if isinstance(raw.get("retries"), list):
+        for item in raw["retries"]:
+            if not isinstance(item, dict):
+                continue
+            issue = item.get("issue")
+            if isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
+                retries.append(f"{issue_repo}#{issue}")
+    return duplicates, retries
+
+
+def render_browser_verdict_comment(
+    args: argparse.Namespace,
+    verdict: Mapping[str, Any],
+    findings: list[Finding],
+    counts: Mapping[str, int],
+    out_dir: Path,
+) -> str:
+    """Полный вердикт-комментарий с confirmed browser-findings (тот же рендер)."""
+    duplicates, retries = load_dedup_context(out_dir, args.issue_repo)
+    shots = sorted(Path(out_dir).glob("shot-*.png"))
+    return render_comment(
+        verdict,
+        live_url=args.live_url,
+        shots=shots,
+        findings=findings,
+        counts=counts,
+        retries=retries,
+        duplicates=duplicates,
+    )
+
+
+def publish_browser_verdict_comment(
+    args: argparse.Namespace,
+    verdict: Mapping[str, Any],
+    findings: list[Finding],
+    counts: Mapping[str, int],
+    out_dir: Path,
+) -> str:
+    """Опубликовать полный вердикт с merged browser-findings в issue.
+
+    Дедуп по каноническому тексту (``verdict_comment_exists``): повторный
+    прогон с тем же результатом не плодит комментарии. Никакого LLM-вызова.
+    Возвращает статус: ``published`` | ``duplicate`` | ``error``. Ошибки
+    токена/API логируются через redact() и не роняют запись артефактов
+    (она уже сделана до вызова); вызывающий код трактует ``error`` как
+    fail-closed (ненулевой exit code).
+    """
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if not token:
+        print(
+            "[test-user] browser verdict publish failed: GH_TOKEN missing",
+            file=sys.stderr,
+        )
+        return "error"
+    try:
+        comment = render_browser_verdict_comment(
+            args, verdict, findings, counts, out_dir
+        )
+        core = GitHub(token)
+        if verdict_comment_exists(core, args.issue_repo, args.issue, comment):
+            print(
+                f"[test-user] полный вердикт с browser-findings на #{args.issue} "
+                "уже опубликован — пропуск",
+                file=sys.stderr,
+            )
+            return "duplicate"
+        core.comment(args.issue_repo, args.issue, comment)
+    except Exception as exc:  # noqa: BLE001 — артефакты уже записаны, шаг падает явно
+        print(
+            redact(
+                f"[test-user] browser verdict publish failed: "
+                f"{type(exc).__name__}: {exc}"
+            ),
+            file=sys.stderr,
+        )
+        return "error"
+    print(
+        f"[test-user] полный вердикт с browser-findings опубликован: "
+        f"{args.issue_repo}#{args.issue}",
+        file=sys.stderr,
+    )
+    return "published"
+
+
 def ingest_browser_only(args: argparse.Namespace) -> int:
-    """Read-only ingest (шаг workflow после browser probe): тот же test_user.py.
+    """Ingest confirmed browser-findings (шаг workflow после browser probe).
 
     Читает out/verdict.json, out/test-user-findings.json (если есть) и
     out/test-user-browser-findings.json; confirmed-browser находки
     добавляются в findings, счётчики пересчитываются из статусов, оба
-    артефакта перезаписываются идемпотентно. В GitHub ничего не пишется.
+    артефакта перезаписываются идемпотентно. Без ``--dry-run`` и при
+    наличии confirmed browser-находок в текущем файле перерендеривает полный
+    вердикт-комментарий (render_comment с merged findings/counts) и
+    публикует его в issue, если такого канонического текста ещё нет
+    (verdict_comment_exists). ``--dry-run`` — только артефакты, ноль
+    GitHub-записей; битый/отсутствующий файл и unconfirmed — без изменений
+    комментария. LLM не вызывается.
     """
     out_dir = Path(args.out_dir)
     verdict: dict[str, Any] = {"verdict": "", "aligned_with_issue": None}
@@ -3414,6 +3532,7 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
     verdict["counts"] = counts
     if meta:
         verdict["browser_findings"] = meta
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         # Контракт шага ingest: перезаписываем оба артефакта всегда (merged
@@ -3428,7 +3547,7 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
         payload = {
             "version": 1,
             "repo": args.issue_repo,
-            "dry_run": True,
+            "dry_run": dry_run,
             "reconciled": False,
             "error": "",
             "findings": [item.as_dict() for item in merged],
@@ -3446,6 +3565,15 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    # Публикация полного вердикта с confirmed browser-findings: только
+    # не-dry-run и только когда в текущем browser-файле есть confirmed
+    # находки (битый/отсутствующий файл и unconfirmed — комментарий не
+    # трогаем). Идемпотентно: тот же канонический текст → пропуск.
+    publish_status = "skipped"
+    if not dry_run and browser:
+        publish_status = publish_browser_verdict_comment(
+            args, verdict, merged, counts, out_dir
+        )
     print(
         json.dumps(
             {
@@ -3453,11 +3581,12 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
                 "counts": counts,
                 "findings": [item.as_dict() for item in merged],
                 "ingested": meta.get("ingested", 0),
+                "published": publish_status,
             },
             ensure_ascii=False,
         )
     )
-    return 0
+    return 1 if publish_status == "error" else 0
 
 
 def _write_run_artifacts(
@@ -3597,9 +3726,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diary-issue", type=int, default=0,
                         help="issue-дневник: туда пишем сводку вердикта (A3)")
     parser.add_argument("--ingest-browser-only", action="store_true",
-                        help="read-only шаг workflow: влить confirmed browser-findings "
-                             "из out/test-user-browser-findings.json в артефакты, "
-                             "без LLM и GitHub-записей")
+                        help="шаг workflow после browser probe: влить confirmed "
+                             "browser-findings из out/test-user-browser-findings.json "
+                             "в артефакты и (без --dry-run) опубликовать полный "
+                             "вердикт-комментарий с ними; без LLM-вызова")
     args = parser.parse_args(argv)
     if args.ingest_browser_only:
         return ingest_browser_only(args)
