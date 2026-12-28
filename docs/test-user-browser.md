@@ -76,3 +76,42 @@ Observation шага: `url` (без query/fragment/userinfo), `title`,
 (alert/confirm закрываются автоматически и записываются). Скриншоты лежат
 файлами `browser-steps/step-NNN.png`; в trace/manifest только относительный
 путь и размер — без URL/query, base64 и data-URL.
+
+## Схема Harness² A/B/C (`test_user.harness2`)
+
+Модифицированная шаблонная схема Harness² (план, item 2): браузерный
+test-user запускается как три сеанса (`scripts/test_user_scheme.py`):
+
+- **A («голый»)** — браузерный сеанс БЕЗ задания (`strategy: explore`,
+  `knows_task: false`): свободное осмысленное исследование (клики, скролл,
+  переходы), в `reason` — что понятно/сломано/неудобно;
+- **B («знает задание»)** — тот же цикл, но с начальным заданием
+  (`strategy: goal`, `knows_task: true`): целенаправленные действия к цели;
+- **C (ассемблер)** — получает задание и сводки A и B, проводит СВОЙ
+  браузерный сеанс (`strategy: verify`, свой драйвер, `out/harness2/C/`),
+  затем отдельным вызовом модели возвращает JSON
+  `{confirmed, unconfirmed, rationale}` (парсинг fail-closed). В результаты
+  (`out/test-user-browser-findings.json`, `findings[]` со `status:
+  confirmed`) попадает только подтверждённое, прошедшее порог
+  `confirmation.min_evidence_steps`; спорное и неподтверждённое — только в
+  `unconfirmed`.
+
+Конфигурация — секция `test_user.harness2` в `fah.config.yml` (или файл из
+`TEST_USER_SCHEME_CONFIG`), все параметры обязательны и без хардкода в коде:
+`enabled`, `parallel`, `candidate_timeout_seconds`,
+`assembler_timeout_seconds`, `candidates` (ровно A/B: `name`, `strategy`,
+`knows_task`, `max_steps`, `model_route`), `assembler` (`strategy`,
+`knows_task`, `max_steps`, `model_route`), `confirmation.min_evidence_steps`.
+Env-override: `TEST_USER_SCHEME` (1/0), `TEST_USER_SCHEME_CONFIG`,
+`TEST_USER_SCHEME_PARALLEL`, `TEST_USER_SCHEME_CANDIDATE_TIMEOUT_SECONDS`,
+`TEST_USER_SCHEME_ASSEMBLER_TIMEOUT_SECONDS`, `TEST_USER_SCHEME_MAX_STEPS`,
+`TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS`, `TEST_USER_SCHEME_MIN_EVIDENCE_STEPS`.
+Мусор в секции/env — fail-closed ошибка (`source=config`). `enabled: false`
+или отсутствие секции — прежний одиночный сеанс байт-в-байт.
+
+Артефакты схемы: `out/harness2/A|B|C/` (манифест/трасса/скриншоты каждого
+сеанса), `out/harness2/scheme-report.json` (сводка: confirmed/unconfirmed/
+rationale/findings/demoted/ошибки), `out/test-user-browser-findings.json`
+(подтверждённые находки в форме Finding test-user). Начальное задание: CLI
+`--task-text`/`--task-file`, env `TEST_USER_TASK`, `out/task.txt` или
+`out/issue.json`; без задания схема падает fail-closed.
