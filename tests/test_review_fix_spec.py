@@ -576,6 +576,69 @@ class WorkflowStepsTest(unittest.TestCase):
             )
             self.assertEqual(written["head_sha"], HEAD)
 
+    def test_extract_artifact_error_does_not_echo_raw_untrusted_path(self) -> None:
+        # P4: путь из artifact'а -- недоверенный ввод. В ошибке ambiguous
+        # допустимы только [A-Za-z0-9._/-] (без control/ANSI/workflow-команд).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            for name in ("one.json", "two.json"):
+                (root / "artifact" / name).write_text(
+                    json.dumps({"review_fix_spec": spec()}), encoding="utf-8"
+                )
+            nasty = root / "artifact" / "bad\n::error::evil name.json"
+            nasty.write_text(
+                json.dumps({"review_fix_spec": spec()}), encoding="utf-8"
+            )
+            result = self.run_step("Extract spec from artifact", root)
+            self.assertNotEqual(result.returncode, 0)
+            output = result.stdout + result.stderr
+            self.assertIn("ambiguous artifact", output)
+            self.assertNotIn("bad\n", output)
+            self.assertNotIn("::error::", output)
+            self.assertIn("bad___error__evil_name.json", output)
+
+    def test_extract_artifact_success_prints_sanitized_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            (root / "artifact" / "ok name.json").write_text(
+                json.dumps({"review_fix_spec": spec()}), encoding="utf-8"
+            )
+            result = self.run_step("Extract spec from artifact", root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ok_name.json", result.stdout)
+            self.assertNotIn("ok name.json", result.stdout)
+
+    def test_extract_artifact_ignores_symlink_and_oversized_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            target = root / "outside.json"
+            target.write_text(
+                json.dumps({"review_fix_spec": spec()}), encoding="utf-8"
+            )
+            (root / "artifact" / "link.json").symlink_to(target)
+            (root / "artifact" / "huge.json").write_text(
+                "{\"review_fix_spec\": " + " " * (1048576 + 10) + "}",
+                encoding="utf-8",
+            )
+            result = self.run_step("Extract spec from artifact", root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no review-fix-spec found", result.stderr)
+
+    def test_extract_artifact_caps_json_file_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.fake_workspace(root)
+            for index in range(201):
+                (root / "artifact" / f"f{index:03d}.json").write_text(
+                    "{}", encoding="utf-8"
+                )
+            result = self.run_step("Extract spec from artifact", root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("more than 200 JSON files", result.stderr)
+
     def test_resolve_artifact_repository_resolves_work_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

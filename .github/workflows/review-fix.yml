@@ -260,6 +260,7 @@ jobs:
           mkdir -p out
           python3 - <<'PY'
           import json
+          import re
           import sys
           from pathlib import Path
 
@@ -270,10 +271,37 @@ jobs:
 
           from scripts.review_fix_spec import ReviewFixSpecError, extract_spec
 
+          MAX_ARTIFACT_JSON_FILES = 200
+          MAX_ARTIFACT_FILE_BYTES = 1048576
+
+          def safe_path(path: Path) -> str:
+              # Путь -- недоверенный ввод из artifact'а: печатаем только
+              # разрешённые символы, без control/ANSI и workflow-команд.
+              return re.sub(r"[^A-Za-z0-9._/-]", "_", str(path))[:200]
+
+          # Обход и список кандидатов ограничены: artifact не должен давать
+          # ни неограниченный rglob, ни неограниченное чтение файлов.
+          candidates = []
+          for path in Path("artifact").rglob("*.json"):
+              candidates.append(path)
+              if len(candidates) > MAX_ARTIFACT_JSON_FILES:
+                  sys.exit(
+                      "artifact contains more than %d JSON files"
+                      % MAX_ARTIFACT_JSON_FILES
+                  )
+
           matches = []
-          for path in sorted(Path("artifact").rglob("*.json")):
+          for path in sorted(candidates):
               try:
-                  payload = json.loads(path.read_text(encoding="utf-8"))
+                  if path.is_symlink() or not path.is_file():
+                      continue
+                  if path.stat().st_size > MAX_ARTIFACT_FILE_BYTES:
+                      continue
+                  with path.open("rb") as handle:
+                      raw = handle.read(MAX_ARTIFACT_FILE_BYTES + 1)
+                  if len(raw) > MAX_ARTIFACT_FILE_BYTES:
+                      continue
+                  payload = json.loads(raw)
               except (OSError, ValueError):
                   continue
               try:
@@ -286,14 +314,14 @@ jobs:
           if len(matches) > 1:
               sys.exit(
                   "ambiguous artifact: %d review-fix-spec files: %s"
-                  % (len(matches), [str(path) for path, _ in matches])
+                  % (len(matches), [safe_path(path) for path, _ in matches])
               )
           path, spec = matches[0]
           Path("out/spec.input.json").write_text(
               json.dumps(spec, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
               encoding="utf-8",
           )
-          print(f"review-fix spec extracted from {path}")
+          print(f"review-fix spec extracted from {safe_path(path)}")
           PY
 
       - name: Validate review-fix spec

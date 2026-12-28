@@ -34,7 +34,8 @@ COMPLEXITY_ARGS=()
 if [[ "${HARNESS_COMPLEXITY_GRADING:-0}" == "1" && -f "${OUT}/complexity.json" ]]; then
     COMPLEXITY_LEVEL="$(python3 -c "import json,sys
 try:
-    print(json.load(open(sys.argv[1], encoding='utf-8')).get('level', ''))
+    with open(sys.argv[1], encoding='utf-8') as handle:
+        print(json.load(handle).get('level', ''))
 except (OSError, ValueError):
     print('')" "$OUT/complexity.json" 2>/dev/null || true)"
     if [[ -n "${COMPLEXITY_LEVEL}" ]]; then
