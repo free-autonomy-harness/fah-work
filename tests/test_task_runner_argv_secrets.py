@@ -44,6 +44,28 @@ if len(sys.argv) > 1 and sys.argv[1] == "-":
             "monitor_api_key": os.environ.get("MONITOR_API_KEY"),
             "program_has_api_key_substitution": "--api-key" in program,
         }) + "\\n")
+    # Обёртка монитора реально живёт весь poll-цикл до SIGTERM от
+    # cleanup_monitor EXIT. Без ожидания быстрый run_chain (no-op здесь)
+    # позволял шагу завершиться и убить обёртку до записи py.log — флаки.
+    import signal
+    import time
+
+    stop = {"flag": False}
+
+    def _stop(signum, frame):
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    deadline = time.monotonic() + 5.0
+    while not stop["flag"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+else:
+    # run_chain.py в реальности работает долго; мгновенный no-op позволял
+    # шагу завершиться и trap cleanup_monitor EXIT убить фоновую обёртку
+    # раньше, чем она запишет py.log. Короткая пауза убирает гонку.
+    import time
+
+    time.sleep(0.5)
 sys.exit(0)
 '''
 

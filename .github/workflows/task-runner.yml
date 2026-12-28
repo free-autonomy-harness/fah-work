@@ -212,30 +212,55 @@ jobs:
 
           from scripts.task_spec import TaskSpecError, extract_spec
 
+          MAX_ARTIFACT_JSON_FILES = 200
+          MAX_ARTIFACT_FILE_BYTES = 1048576
+
+          def safe_path(path: Path) -> str:
+              # Путь -- недоверенный ввод из artifact'а: печатаем только
+              # разрешённые символы, без control/ANSI и workflow-команд.
+              return re.sub(r"[^A-Za-z0-9._/-]", "_", str(path))[:200]
+
+          # P4: обход и чтение ограничены (как в review-fix.yml): artifact не
+          # должен давать ни неограниченный rglob, ни неограниченное чтение
+          # файлов/симлинков.
+          candidates = []
+          for path in Path("artifact").rglob("*.json"):
+              candidates.append(path)
+              if len(candidates) > MAX_ARTIFACT_JSON_FILES:
+                  sys.exit(
+                      "artifact contains more than %d JSON files"
+                      % MAX_ARTIFACT_JSON_FILES
+                  )
+
           matches = []
-          for path in sorted(Path("artifact").rglob("*.json")):
+          for path in sorted(candidates):
               try:
-                  payload = json.loads(path.read_text(encoding="utf-8"))
+                  if path.is_symlink() or not path.is_file():
+                      continue
+                  if path.stat().st_size > MAX_ARTIFACT_FILE_BYTES:
+                      continue
+                  with path.open("rb") as handle:
+                      raw = handle.read(MAX_ARTIFACT_FILE_BYTES + 1)
+                  if len(raw) > MAX_ARTIFACT_FILE_BYTES:
+                      continue
+                  payload = json.loads(raw)
               except (OSError, ValueError):
                   continue
               try:
                   extract_spec(payload)
               except TaskSpecError:
                   continue
-              matches.append(path)
+              matches.append((path, raw))
           if not matches:
               sys.exit("no task-spec JSON found in the downloaded artifact")
           if len(matches) > 1:
               sys.exit(
-                  "ambiguous artifact: %d task-spec candidates" % len(matches)
+                  "ambiguous artifact: %d task-spec candidates: %s"
+                  % (len(matches), [safe_path(path) for path, _ in matches])
               )
-          Path("out/task-spec.input.json").write_text(
-              matches[0].read_text(encoding="utf-8"), encoding="utf-8"
-          )
-          # Путь -- недоверенный ввод из artifact'а: печатаем только
-          # разрешённые символы, без control/ANSI и workflow-команд.
-          safe = re.sub(r"[^A-Za-z0-9._/-]", "_", str(matches[0]))[:200]
-          print(f"task spec extracted from {safe}")
+          path, raw = matches[0]
+          Path("out/task-spec.input.json").write_bytes(raw)
+          print(f"task spec extracted from {safe_path(path)}")
           PY
 
       - name: Validate task spec
