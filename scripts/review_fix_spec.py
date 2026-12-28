@@ -381,9 +381,21 @@ def from_dispatch_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_spec(path: str | Path) -> dict[str, Any]:
-    """Прочитать JSON-файл спеки с лимитом размера (без эха содержимого)."""
+    """Прочитать JSON-файл спеки с лимитом размера (без эха содержимого).
+
+    Размер проверяется ДО чтения (stat), а чтение ограничено
+    MAX_SPEC_BYTES+1: огромный файл не попадает в память ни целиком, ни
+    при гонке «файл вырос между stat и read» (как load_task в
+    review_fix_run.py).
+    """
     spec_path = Path(path)
-    raw = spec_path.read_bytes()
+    size = spec_path.stat().st_size
+    _require(
+        size <= MAX_SPEC_BYTES,
+        f"spec file is too large ({size} bytes > {MAX_SPEC_BYTES})",
+    )
+    with spec_path.open("rb") as handle:
+        raw = handle.read(MAX_SPEC_BYTES + 1)
     _require(
         len(raw) <= MAX_SPEC_BYTES,
         f"spec file is too large ({len(raw)} bytes > {MAX_SPEC_BYTES})",
