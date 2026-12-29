@@ -341,6 +341,7 @@ class FailoverTest(unittest.TestCase):
                 "NVIDIA_API_KEY": "secret",
                 "HERMES_BASE_URL": "",
                 "HARNESS_SUBQ_BASE_URL": "",
+                "HARNESS2_ENABLED": "0",
             }
             with mock.patch.dict(os.environ, env, clear=False), \
                     mock.patch.object(run_chain, "preflight_route", side_effect=preflight), \
