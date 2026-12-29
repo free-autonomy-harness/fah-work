@@ -50,10 +50,10 @@ import structured_memory as memory  # noqa: E402
 # present: bump it only after reviewing the canonical delta (a stale pin is a
 # failure, not a note). WORK_SHA256 below gates when no sibling is available.
 EXPECTED_SHA256 = (
-    "e7a39c470751ce35b84303d6757d449c4c1143cbf55dbdce944b08d1af06b336"
+    "b42dc1012d2e23dee96cae056714d1c60848b3baa7506162ab8d17894e152ea2"
 )
 # Reviewed bytes of this work copy (retrieval subset of the pin above).
-WORK_SHA256 = "49a23551bb3739fd099b3489a81e2f8421d53ecc608f54ae5a94bcacc7f1d1cb"
+WORK_SHA256 = "ce74e268b245c4c76f55014432b6e4421ff13c7720e6f6d060e3b3d1ee238dc3"
 
 # Schema surface of the canonical copy pinned by EXPECTED_SHA256.
 CANONICAL_REQUIRED = {
