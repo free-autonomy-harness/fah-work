@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 WORKTREE_PREFIX = "harness-coding-"
@@ -144,8 +145,47 @@ def collect_patch(worktree: Path, out_patch: Path) -> tuple[Path, list[str]]:
     ]
     out_patch = Path(out_patch)
     out_patch.parent.mkdir(parents=True, exist_ok=True)
-    out_patch.write_text(diff, encoding="utf-8")
+    _write_atomic_no_follow(out_patch, diff.encode("utf-8"))
     return out_patch, names
+
+
+def _write_atomic_no_follow(path: Path, data: bytes) -> None:
+    """Записать patch artifact атомарно, не разыменовывая симлинки.
+
+    Artifact-каталог может быть доступен недоверенному контейнеру: symlink
+    ``patch-subagent-<id>.patch`` -> файл хоста раньше перезаписывался бы
+    через Path.write_text. Уникальный tmp O_CREAT|O_EXCL|O_NOFOLLOW через
+    dir_fd родителя + os.replace (rename не следит финальный компонент).
+    """
+    dir_fd = os.open(
+        path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    )
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    try:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dir_fd)
 
 
 def _file_digest(path: Path) -> str:

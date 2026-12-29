@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.error
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -287,15 +288,57 @@ class SubagentMonitor:
         self.stats: dict[str, Any] = {"calls": 0, "failed": 0, "by_type": {}, "requests": []}
         self._write_stats()
 
+    @staticmethod
+    def _write_json_atomic(path: Path, text: str) -> None:
+        """Атомарная запись без следования симлинкам.
+
+        out/ (artifact dir) смонтирован в недоверенный контейнер как /out:
+        предсказуемый ``<name>.tmp`` мог быть симлинком на файл хоста, и
+        Path.write_text(os.replace) перезаписывал бы его цель. Пишем в
+        уникальный O_CREAT|O_EXCL|O_NOFOLLOW через dir_fd открытого родителя
+        и подменяем rename'ом (он не разыменовывает финальный компонент).
+        """
+        dir_fd = os.open(
+            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+        tmp_name = f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+        data = text.encode("utf-8")
+        try:
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o644,
+                dir_fd=dir_fd,
+            )
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write")
+                    view = view[written:]
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(dir_fd)
+
     def _write_stats(self) -> None:
         if self.stats_file is None:
             return
         with self._lock:
             try:
                 self.stats_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.stats_file.with_suffix(".tmp")
-                tmp.write_text(json.dumps(self.stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                os.replace(tmp, self.stats_file)
+                self._write_json_atomic(
+                    self.stats_file,
+                    json.dumps(self.stats, indent=2, ensure_ascii=False) + "\n",
+                )
             except OSError as exc:
                 print(f"[subagent-monitor] cannot write stats: {redact(str(exc))}", file=sys.stderr)
 
@@ -332,9 +375,10 @@ class SubagentMonitor:
                         "estimated_cost_usd": None,
                         "cost_status": "unknown",
                     }
-                    tmp = path.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                    os.replace(tmp, path)
+                    self._write_json_atomic(
+                        path,
+                        json.dumps(body, indent=2, ensure_ascii=False) + "\n",
+                    )
                 except OSError as exc:
                     print(f"[subagent-monitor] cannot write usage: {redact(str(exc))}", file=sys.stderr)
 
