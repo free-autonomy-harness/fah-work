@@ -17,9 +17,12 @@ NVIDIA_API_KEY=... python scripts/test_user_browser.py \
 текущий URL fain из `core/targets/fain.yml`), `--model`, `--timeout`,
 `--no-stream`.
 
-CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
-(default `false`); при `true` выполняется отдельный шаг после ревью,
-артефакты попадают в тот же upload `out/`.
+CI: workflow `work / test-user` выполняет browser-шаги по умолчанию
+(`browser_steps` default `true`; opt-out -- `browser_steps: false`) отдельным
+шагом после ревью, артефакты попадают в тот же upload `out/`. Шагу передаётся
+allowlist из base-пути live_url проекта (`scripts/live_url_prefix.py`), иначе
+не-fain проект (console) упирался бы в default-префикс fain Pages; отсутствие
+browser runtime -- честный skip (см. ниже), а не красный прогон.
 
 ## Цикл и артефакты
 
@@ -41,8 +44,10 @@ CI: workflow `work / test-user` имеет opt-in вход `browser_steps`
 
 - Allowlist действий: `click`, `scroll`, `back`, `stop`, `goto` (read-only
   навигация). Неизвестное действие → fail-closed, без попытки исполнения.
-- Target allowlist: только `https://`-префиксы fain Pages; `goto` на чужой URL
-  и переход после `click` вне списка → fail-closed, сессия останавливается.
+- Target allowlist: только `https://`-префиксы; по умолчанию fain Pages,
+  в CI — base-путь live_url проекта (`scripts/live_url_prefix.py` →
+  `--allow-prefix`); `goto` на чужой URL и переход после `click` вне списка →
+  fail-closed, сессия останавливается.
 - Credential/destructive селекторы (`password`, `payment`, `token`, …)
   блокируются по подсказке, до исполнения.
 - Cookies/localStorage/заголовки не читаются; URL в артефактах без
@@ -119,7 +124,7 @@ rationale/findings/demoted/ошибки), `out/test-user-browser-findings.json`
 ## Проводка в workflow и вердикт (daily-ready)
 
 - Шаг `Browser scheme task (issue title+body)` (до browser-probe, при
-  `browser_steps == 'true'`) запускает `scripts/test_user_task.py`:
+  `browser_steps != 'false'`) запускает `scripts/test_user_task.py`:
   читает учредительное issue issue-токеном (`steps.issue-token`) и пишет
   `out/task.txt` (`# title\n\nbody`, run-сводка вырезана) и
   `out/issue.json` (`{title, body}`). Fail-soft: issue не прочитан/пуст →
@@ -136,5 +141,6 @@ rationale/findings/demoted/ошибки), `out/test-user-browser-findings.json`
   `unconfirmed` игнорируются; битый/отсутствующий файл — прежний путь.
   Основной запуск `test_user.py` также вливает confirmed-находки, если файл
   уже есть в `out/`.
-- `browser_steps` остаётся `false` по умолчанию для ручных запусков;
-  daily-dispatch из core передаёт `browser_steps: "true"`.
+- `browser_steps` — `true` по умолчанию (владелец 2026-12-23): daily-dispatch
+  из core (передаёт `browser_steps: "true"`, fah-core#461) и ручной запуск без
+  входа выполняют browser-шаги; явный opt-out — `browser_steps: false`.

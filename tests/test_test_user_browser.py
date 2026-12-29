@@ -3,7 +3,8 @@
 Покрытие: полный цикл click→scroll→back→stop (каждый шаг — trace+screenshot),
 fail-closed на неизвестном действии/чужом URL/credential-селекторе, машинная
 таксономия ошибок (transport/model/non_stream/action), redaction, bounded loop,
-отсутствие browser runtime, интеграция с workflow (opt-in вход).
+отсутствие browser runtime, интеграция с workflow (browser-шаги по умолчанию,
+opt-out browser_steps: false, allowlist из live_url проекта).
 """
 from __future__ import annotations
 
@@ -741,26 +742,62 @@ class ModuleBoundariesTest(unittest.TestCase):
 
 
 class WorkflowIntegrationTest(unittest.TestCase):
-    """Интеграция opt-in: default false, отдельный шаг, артефакты в out/."""
+    """Интеграция: browser-шаги по умолчанию, отдельный шаг, артефакты в out/."""
 
     def setUp(self) -> None:
         text = (ROOT / ".github" / "workflows" / "test-user.yml").read_text(encoding="utf-8")
         self.text = text
         self.doc = yaml.safe_load(text)
 
-    def test_browser_steps_input_defaults_false(self) -> None:
-        triggers = self.doc[True] if True in self.doc else self.doc["on"]
-        inputs = triggers["workflow_dispatch"]["inputs"]
-        self.assertEqual(inputs["browser_steps"]["type"], "boolean")
-        self.assertIs(inputs["browser_steps"]["default"], False)
-
-    def test_probe_step_exists_and_is_opt_in(self) -> None:
+    def _probe(self) -> dict:
         steps = self.doc["jobs"]["review"]["steps"]
         probe = [s for s in steps if s.get("name") == "Browser-driven multi-step probe"]
         self.assertEqual(len(probe), 1)
-        self.assertEqual(probe[0]["if"], "github.event.inputs.browser_steps == 'true'")
-        self.assertIn("scripts/test_user_browser.py", probe[0]["run"])
-        self.assertNotIn("continue-on-error", probe[0])
+        return probe[0]
+
+    def test_browser_steps_input_defaults_true(self) -> None:
+        # Владелец 2026-12-23: browser-driven test-user -- не opt-in,
+        # ручной запуск без browser_steps тоже идёт с пробой.
+        triggers = self.doc[True] if True in self.doc else self.doc["on"]
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["browser_steps"]["type"], "boolean")
+        self.assertIs(inputs["browser_steps"]["default"], True)
+
+    def test_probe_step_runs_by_default_and_has_opt_out(self) -> None:
+        probe = self._probe()
+        # Default-on: шаг идёт, пока input явно не false (browser_steps: false).
+        # schedule/repository_dispatch не задают input: пустая строка != 'false'.
+        self.assertEqual(probe["if"], "github.event.inputs.browser_steps != 'false'")
+        self.assertIn("scripts/test_user_browser.py", probe["run"])
+        self.assertNotIn("continue-on-error", probe)
+
+    def test_all_browser_steps_are_default_on(self) -> None:
+        steps = self.doc["jobs"]["review"]["steps"]
+        for name in (
+            "Browser scheme task (issue title+body)",
+            "Browser-driven multi-step probe",
+            "Ingest confirmed browser findings",
+        ):
+            step = next(s for s in steps if s.get("name") == name)
+            self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
+
+    def test_probe_receives_live_url_key_and_project_allowlist(self) -> None:
+        # Нужные inputs: live_url, Q2-ключ (без новых секретов) и allowlist
+        # проекта, иначе не-fain проект (console) падал бы на default fain.
+        probe = self._probe()
+        # Значения, а не только наличие ключей: probe обязан получить live_url
+        # прогона и тот же Q2-ключ, что и review-шаг.
+        self.assertEqual(
+            probe["env"]["LIVE_URL"], "${{ github.event.inputs.live_url }}"
+        )
+        self.assertEqual(
+            probe["env"]["NVIDIA_API_KEY"],
+            "${{ secrets[steps.nvidia-key.outputs.name] }}",
+        )
+        self.assertIn('PREFIX=$(python scripts/live_url_prefix.py "$LIVE_URL")', probe["run"])
+        self.assertIn('--live-url "$LIVE_URL"', probe["run"])
+        self.assertIn('--allow-prefix "$PREFIX"', probe["run"])
+        self.assertIn("--out-dir out", probe["run"])
 
     def test_review_step_and_artifacts_untouched(self) -> None:
         # Существующие шаги ревью и upload не изменились семантически.
@@ -1185,6 +1222,51 @@ class ReviewFixes47Test(unittest.TestCase):
         self.assertIn("[test-user-browser]", output)
         for leak in ("bob", "p4ssw0rd", "tok12345"):
             self.assertNotIn(leak, output)
+
+    def test_main_allow_prefix_permits_non_fain_project(self) -> None:
+        """Ревью #122: allowlist из live_url проекта, не только fain Pages."""
+        import tempfile
+
+        prefix = "https://host.example/fah-console/"
+        live = prefix + "index.html"
+        with tempfile.TemporaryDirectory() as tmp:
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(tub, "PlaywrightDriver", return_value=FakeDriver()),
+                mock.patch.object(
+                    tub,
+                    "NvidiaDecisionModel",
+                    return_value=FakeModel([{"action": "stop", "reason": "done"}]),
+                ),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = tub.main(
+                    [
+                        "--live-url",
+                        live,
+                        "--allow-prefix",
+                        prefix,
+                        "--out-dir",
+                        tmp,
+                    ]
+                )
+            self.assertEqual(rc, 0, stdout.getvalue())
+            manifest = json.loads(
+                (Path(tmp) / tub.MANIFEST_NAME).read_text(encoding="utf-8")
+            )
+            self.assertTrue(manifest["ok"])
+            self.assertEqual(manifest["allowed_url_prefixes"], [prefix])
+
+    def test_main_non_fain_url_without_allow_prefix_is_fail_closed(self) -> None:
+        # Без --allow-prefix default остаётся fain Pages и чужой проект
+        # отклоняется fail-closed до запуска браузера.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = tub.main(
+                ["--live-url", "https://host.example/fah-console/", "--out-dir", "/tmp/opencode/tub-never"]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("outside allowlist", err.getvalue())
 
 
 class RereviewFixes47Test(unittest.TestCase):

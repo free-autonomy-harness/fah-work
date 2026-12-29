@@ -853,6 +853,69 @@ class CliSchemeHookTest(unittest.TestCase):
                 if path.is_file() and path.suffix in (".json", ".jsonl"):
                     self.assertNotIn(SECRET, path.read_text(encoding="utf-8"), str(path))
 
+    def test_enabled_scheme_uses_allow_prefix_from_cli(self) -> None:
+        # Ревью #122: --allow-prefix (base-путь live_url проекта) должен
+        # доходить и до кандидатов A/B, и до ассемблера C, а не только в
+        # одиночный сеанс.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            cfg = write_config(Path(tmp) / "fah.config.yml", valid_section(enabled=True))
+            prefix = "https://host.example/fah-console/"
+            seen_prefixes: list[list[str]] = []
+
+            def fake_model(api_key, *, model, timeout, stream, allowed_prefixes,
+                           prompt_strategy="default", task_text=None, context=""):
+                seen_prefixes.append(list(allowed_prefixes))
+                decisions = {
+                    "explore": [{"action": "stop", "reason": "A ok"}],
+                    "goal": [{"action": "stop", "reason": "B ok"}],
+                    "verify": [{"action": "stop", "reason": "C ok"}],
+                }[prompt_strategy]
+                final = (
+                    json.dumps({"confirmed": [], "unconfirmed": [], "rationale": "ok"})
+                    if prompt_strategy == "verify"
+                    else ""
+                )
+                return ScriptedModel(decisions, final)
+
+            stdout = io.StringIO()
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "TEST_USER_SCHEME_CONFIG": str(cfg),
+                        "TEST_USER_SCHEME": "1",
+                        "TEST_USER_TASK": TASK,
+                        "NVIDIA_API_KEY": SECRET,
+                    },
+                    clear=False,
+                ),
+                mock.patch.object(tub, "PlaywrightDriver", side_effect=lambda: FakeDriver()),
+                mock.patch.object(tub, "NvidiaDecisionModel", side_effect=fake_model),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = tub.main(
+                    [
+                        "--live-url",
+                        prefix + "index.html",
+                        "--allow-prefix",
+                        prefix,
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0, stdout.getvalue())
+            self.assertEqual(len(seen_prefixes), 3)
+            for prefixes in seen_prefixes:
+                self.assertEqual(prefixes, [prefix])
+            for role in ("A", "B", "C"):
+                manifest = json.loads(
+                    (out_dir / "harness2" / role / tub.MANIFEST_NAME).read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(manifest["allowed_url_prefixes"], [prefix], role)
+
     def test_enabled_scheme_without_task_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"

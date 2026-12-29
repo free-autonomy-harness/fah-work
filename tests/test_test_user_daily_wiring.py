@@ -12,8 +12,9 @@
   битый/отсутствующий файл — прежний путь без падений, дубли не считаются
   дважды; read-only CLI --ingest-browser-only идемпотентен;
 - workflow test-user.yml: шаг задачи стоит до browser-probe, probe получает
-  TEST_USER_TASK_OPTIONAL, после — ingest шаг; workflow принимает
-  browser_steps=true (daily-dispatch передаёт его из core/daily.yml).
+  TEST_USER_TASK_OPTIONAL, после — ingest шаг; browser_steps default true
+  (daily-dispatch передаёт browser_steps=true из core/daily.yml, opt-out —
+  browser_steps: false).
 """
 from __future__ import annotations
 
@@ -592,7 +593,7 @@ class WorkflowWiringTest(unittest.TestCase):
 
     def test_task_step_uses_existing_issue_env_fail_soft(self) -> None:
         step = self._step("Browser scheme task (issue title+body)")
-        self.assertEqual(step["if"], "github.event.inputs.browser_steps == 'true'")
+        self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
         env = step["env"]
         self.assertEqual(env["GH_TOKEN"], "${{ steps.issue-token.outputs.token }}")
         self.assertIn("github.event.inputs.issue_repo", env["ISSUE_REPO_IN"])
@@ -605,7 +606,7 @@ class WorkflowWiringTest(unittest.TestCase):
 
     def test_probe_step_gets_task_optional_and_scheme_vars(self) -> None:
         step = self._step("Browser-driven multi-step probe")
-        self.assertEqual(step["if"], "github.event.inputs.browser_steps == 'true'")
+        self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
         env = step["env"]
         self.assertEqual(env["TEST_USER_SCHEME"], "${{ vars.TEST_USER_SCHEME }}")
         self.assertEqual(env["TEST_USER_TASK_OPTIONAL"], "1")
@@ -621,7 +622,7 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertLess(probe_idx, ingest_idx)
         self.assertLess(ingest_idx, upload_idx)
         step = self._step("Ingest confirmed browser findings")
-        self.assertEqual(step["if"], "github.event.inputs.browser_steps == 'true'")
+        self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
         self.assertIn("scripts/test_user.py", step["run"])
         self.assertIn("--ingest-browser-only", step["run"])
         self.assertIn("--dry-run", step["run"])
@@ -629,19 +630,20 @@ class WorkflowWiringTest(unittest.TestCase):
 
     def test_daily_browser_steps_flag_accepted(self) -> None:
         # core/daily.yml диспатчит test-user.yml с browser_steps: "true" —
-        # input объявлен, boolean, default false для ручных запусков.
+        # input объявлен, boolean, default true (владелец 2026-12-23:
+        # browser probe по умолчанию, opt-out browser_steps: false).
         triggers = self.doc[True] if True in self.doc else self.doc["on"]
         bs = triggers["workflow_dispatch"]["inputs"]["browser_steps"]
         self.assertEqual(bs["type"], "boolean")
-        self.assertIs(bs["default"], False)
-        # Все три шага (task/probe/ingest) — под одним opt-in условием.
+        self.assertIs(bs["default"], True)
+        # Все три шага (task/probe/ingest) — под одним default-on условием.
         for name in (
             "Browser scheme task (issue title+body)",
             "Browser-driven multi-step probe",
             "Ingest confirmed browser findings",
         ):
             self.assertEqual(
-                self._step(name)["if"], "github.event.inputs.browser_steps == 'true'"
+                self._step(name)["if"], "github.event.inputs.browser_steps != 'false'"
             )
 
 

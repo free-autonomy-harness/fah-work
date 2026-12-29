@@ -22,7 +22,19 @@ class TestUserWorkflowTimeoutTest(unittest.TestCase):
 
     def test_review_job_timeout_covers_worst_case(self) -> None:
         timeout = self.doc["jobs"]["review"]["timeout-minutes"]
+        # 60: browser-шаги теперь идут по умолчанию (+ Harness² A/B/C),
+        # старых 45 минут на них не хватало.
+        self.assertEqual(timeout, 60)
         self.assertGreaterEqual(timeout, 45)
+
+    def test_probe_step_passes_allow_prefix_from_live_url(self) -> None:
+        steps = self.doc["jobs"]["review"]["steps"]
+        probe = next(
+            s for s in steps if s.get("name") == "Browser-driven multi-step probe"
+        )
+        self.assertEqual(probe["if"], "github.event.inputs.browser_steps != 'false'")
+        self.assertIn('PREFIX=$(python scripts/live_url_prefix.py "$LIVE_URL")', probe["run"])
+        self.assertIn('--allow-prefix "$PREFIX"', probe["run"])
 
 
 if __name__ == "__main__":
