@@ -100,9 +100,41 @@ class ProgressTest(unittest.TestCase):
         with mock.patch.object(progress, "API", f"http://127.0.0.1:{redirector.server_port}"):
             with self.assertRaises(progress.urllib.error.HTTPError) as ctx:
                 progress.api("GET", "/x", SECRET)
-        self.assertEqual(ctx.exception.code, 302)
-        self.assertEqual(seen, [])
-        self.assertNotIn(SECRET, str(ctx.exception))
+        try:
+            self.assertEqual(ctx.exception.code, 302)
+            self.assertEqual(seen, [])
+            self.assertNotIn(SECRET, str(ctx.exception))
+        finally:
+            ctx.exception.close()
+
+    def test_api_invalid_utf8_body_is_value_error_not_unicode_decode_error(self) -> None:
+        class Resp:
+            def __init__(self, data: bytes):
+                self.data = data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n=-1):
+                return self.data[:n]
+
+        cases = [
+            (b'{"ok": "\xff"}', {"ok": "\ufffd"}),
+            (b'{"ok": "\xd0\xb0"}', {"ok": "а"}),
+        ]
+        for data, expected in cases:
+            with self.subTest(data=data):
+                with mock.patch.object(progress, "_open", return_value=Resp(data)):
+                    self.assertEqual(progress.api("GET", "/x", "tok"), expected)
+        with mock.patch.object(
+            progress, "_open", return_value=Resp(b"\xff\xfe\x00broken")
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                progress.api("GET", "/x", "tok")
+            self.assertNotIsInstance(ctx.exception, UnicodeDecodeError)
 
     def test_api_reads_bounded_body(self) -> None:
         limits: list[int] = []

@@ -164,7 +164,14 @@ def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) 
     )
     with _open(req, timeout=30) as resp:
         payload = _read_limited(resp)
-        return loads_bounded(payload.decode("utf-8"), max_chars=MAX_HTTP_BODY_BYTES) if payload else None
+        return (
+            loads_bounded(
+                payload.decode("utf-8", errors="replace"),
+                max_chars=MAX_HTTP_BODY_BYTES,
+            )
+            if payload
+            else None
+        )
 
 
 def render(progress: dict[str, Any]) -> str:
