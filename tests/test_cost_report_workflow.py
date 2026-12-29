@@ -6,16 +6,25 @@
 
 Правило: в `repositories:` всегда ИМЯ репо (после `##*/`), а `owner:`
 задаётся отдельно. Проверяем это по тексту workflow, чтобы регрессия
-не вернулась тихо.
+не вернулась тихо. Immune-список берётся из repo_scope.py
+(DEFAULT_IMMUNE_LIST), а не из литерала в YAML.
 """
 from __future__ import annotations
 
+import sys
 import unittest
 from pathlib import Path
 
 import yaml
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "cost-report.yml"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import repo_scope  # noqa: E402
+
+WORKFLOW = ROOT / ".github" / "workflows" / "cost-report.yml"
 
 
 class CostReportWorkflowTest(unittest.TestCase):
@@ -49,8 +58,24 @@ class CostReportWorkflowTest(unittest.TestCase):
         validate = next(step for step in steps if step.get("id") == "core")
         self.assertEqual(validate["env"]["ISSUE_REPO"], "${{ inputs.issue_repo }}")
         self.assertEqual(validate["env"]["OWNER"], "${{ github.repository_owner }}")
-        self.assertIn("fah-verify", validate["env"]["IMMUNE_LIST"])
-        self.assertIn("fah-manage-settings", validate["env"]["IMMUNE_LIST"])
+        # Единый источник immune-списка: DEFAULT_IMMUNE_LIST из repo_scope.py.
+        self.assertEqual(
+            validate["env"]["IMMUNE_LIST"], "${{ steps.immune.outputs.list }}"
+        )
+        immune = next(step for step in steps if step.get("id") == "immune")
+        self.assertIn("--print-immune-list", immune["run"])
+        self.assertIn("scripts/repo_scope.py", immune["run"])
+        self.assertLess(ids.index("immune"), ids.index("core"))
+        entries = repo_scope.DEFAULT_IMMUNE_REPOS
+        for role_repo in (
+            "free-autonomy-harness/fah-verify",
+            "free-autonomy-harness/fah-manage-settings",
+            "free-autonomy-harness/fah-proxy",
+        ):
+            self.assertIn(role_repo, entries)
+        self.assertEqual(
+            repo_scope.DEFAULT_IMMUNE_LIST, ",".join(repo_scope.DEFAULT_IMMUNE_REPOS)
+        )
 
     def test_token_step_declares_owner_separately(self) -> None:
         steps = self.doc["jobs"]["report"]["steps"]

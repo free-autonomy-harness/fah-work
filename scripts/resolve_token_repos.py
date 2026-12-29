@@ -13,7 +13,7 @@ target,issue с дедупликацией).
 
 Валидация (любой сбой -> сообщение в stderr и exit 2) общая с
 ``repo_scope.py``: формат ``owner/name``, совпадение owner, immune-list
-(fah-verify, fah-manage-settings). Наружу отдаются имена без owner: action
+(дефолтные гейт-репо из ``DEFAULT_IMMUNE_REPOS``). Наружу отдаются имена без owner: action
 ``create-github-app-token`` с параметром ``owner`` ожидает именно имена —
 ``owner/name`` он превращает в ``/repos/<owner>/<owner>%2F<name>/installation``
 (живой баг: все dispatch'и work/agent падали с 404, run 47694918907).

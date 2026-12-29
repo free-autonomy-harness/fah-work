@@ -62,12 +62,21 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifact
 
+      # Единый источник immune-списка — DEFAULT_IMMUNE_LIST из repo_scope.py;
+      # литерал в YAML не дублируем (третья роль fah-proxy живёт в repo_scope).
+      - name: Resolve immune list
+        id: immune
+        run: |
+          set -euo pipefail
+          list=$(python3 scripts/repo_scope.py --print-immune-list)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
       - name: Validate issue repo
         id: core
         env:
           ISSUE_REPO: ${{ inputs.issue_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
+          IMMUNE_LIST: ${{ steps.immune.outputs.list }}
         run: |
           # Единый helper (repo_scope.py): owner/name формат, owner, immune-list.
           name=$(python3 scripts/repo_scope.py \

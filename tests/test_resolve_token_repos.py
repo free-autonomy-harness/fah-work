@@ -5,7 +5,8 @@
 для токена агента. Статический YAML-тест
 (``test_agent_token_scope.py``) фиксирует проводку workflow; этот модуль
 исполняет сам скрипт и проверяет runtime-инвариант: immune-репозитории
-(``fah-verify``, ``fah-manage-settings``) в токен попасть не могут.
+(дефолтный список ``DEFAULT_IMMUNE_LIST``: ``fah-verify``,
+``fah-manage-settings``, ``fah-proxy``) в токен попасть не могут.
 """
 from __future__ import annotations
 
@@ -14,12 +15,18 @@ import sys
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "resolve_token_repos.py"
-IMMUNE = "free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "resolve_token_repos.py"
+IMMUNE = (
+    "free-autonomy-harness/fah-manage-settings,"
+    "free-autonomy-harness/fah-verify,"
+    "free-autonomy-harness/fah-proxy"
+)
 TARGET = "free-autonomy-harness/harness-sandbox"
 ISSUE = "free-autonomy-harness/harness-core"
 VERIFY = "free-autonomy-harness/fah-verify"
 MANAGE = "free-autonomy-harness/fah-manage-settings"
+PROXY = "free-autonomy-harness/fah-proxy"
 
 
 def run_resolver(*args: str) -> subprocess.CompletedProcess[str]:
@@ -128,11 +135,47 @@ class ResolveTokenReposTest(unittest.TestCase):
         result = resolve("free-autonomy-harness/Fah-Verify", ISSUE)
         self.assertEqual(result.returncode, 2)
         self.assertIn("immune", result.stderr.lower())
+        proxy = resolve("free-autonomy-harness/Fah-Proxy", ISSUE)
+        self.assertEqual(proxy.returncode, 2)
+        self.assertIn("immune", proxy.stderr.lower())
+
+    def test_normal_work_repo_target_still_passes_with_default_list(self) -> None:
+        result = run_resolver(
+            "--target-repo", "free-autonomy-harness/fah-work",
+            "--issue-repo", ISSUE,
+            "--owner", OWNER,
+            "--emit", "target",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "fah-work")
 
     def test_custom_immune_list_is_enforced(self) -> None:
         result = resolve("acme/secret", ISSUE, immune="acme/secret")
         self.assertEqual(result.returncode, 2)
         self.assertIn("acme/secret", result.stderr)
+
+    def test_immune_proxy_as_target_rejected(self) -> None:
+        result = resolve(PROXY, ISSUE)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("immune", result.stderr.lower())
+        self.assertIn(PROXY, result.stderr)
+
+    def test_immune_proxy_as_issue_rejected(self) -> None:
+        result = resolve(TARGET, PROXY)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("immune", result.stderr.lower())
+        self.assertIn(PROXY, result.stderr)
+
+    def test_default_immune_list_rejects_proxy_without_flag(self) -> None:
+        """Прод-путь workflow не передаёт свой список: default = DEFAULT_IMMUNE_LIST."""
+        result = run_resolver(
+            "--target-repo", PROXY,
+            "--issue-repo", ISSUE,
+            "--owner", OWNER,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("immune", result.stderr.lower())
+        self.assertIn(PROXY, result.stderr)
 
     def test_empty_immune_entry_fails_closed(self) -> None:
         result = resolve(TARGET, ISSUE, immune="free-autonomy-harness/fah-verify,," + MANAGE)
