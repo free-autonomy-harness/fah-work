@@ -212,29 +212,31 @@ def eligible_lessons(
     def skip(reason: str) -> None:
         skipped[reason] = skipped.get(reason, 0) + 1
 
-    # supersedes: какие id замещены другим валидным уроком с более поздней датой.
-    superseded: set[str] = set()
+    # Единственный проход валидации: validate_lesson(raw) вызывается РОВНО
+    # один раз на урок. Невалидный raw (включая битую created_at) здесь же
+    # явно учитывается через skip("invalid") и не попадает в valid — поэтому
+    # он никогда не участвует ни в supersedes, ни в выдаче.
+    valid: list[tuple[dict[str, Any], datetime]] = []
     for raw in lessons:
-        if not isinstance(raw, dict):
-            continue
-        target_id = raw.get("supersedes")
-        if not isinstance(target_id, str):
-            continue
         try:
-            newer = parse_created_at(raw.get("created_at"))
+            lesson = validate_lesson(raw)
+            created = parse_created_at(lesson["created_at"])
         except (ValueError, TypeError, OverflowError):
+            # Битый урок не должен ронять весь snapshot: он просто не выдаётся.
+            skip("invalid")
             continue
-        if target_id in superseded:
+        valid.append((lesson, created))
+
+    # supersedes: какие id замещены другим ВАЛИДНЫМ уроком с более поздней датой.
+    # Работаем только по valid: невалидный raw сюда не попадает (fail-closed),
+    # повторной валидации нет.
+    superseded: set[str] = set()
+    for lesson, newer in valid:
+        target_id = lesson.get("supersedes")
+        if not isinstance(target_id, str) or target_id in superseded:
             continue
-        for other in lessons:
-            if not isinstance(other, dict) or other.get("id") != target_id:
-                continue
-            try:
-                older = parse_created_at(other.get("created_at"))
-            except (ValueError, TypeError, OverflowError):
-                # Дата замещаемого урока битая: замещение по дате не
-                # подтверждается, а retrieve() не должен падать на таком
-                # снапшоте (fail-closed, как и остальные уроки).
+        for other, older in valid:
+            if other["id"] != target_id:
                 continue
             if older < newer:
                 # Замещает только строго более поздний момент: один и тот же
@@ -243,14 +245,7 @@ def eligible_lessons(
                 break
 
     usable: list[dict[str, Any]] = []
-    for raw in lessons:
-        try:
-            lesson = validate_lesson(raw)
-            created = parse_created_at(lesson["created_at"])
-        except (ValueError, OverflowError):
-            # Битый урок не должен ронять весь snapshot: он просто не выдаётся.
-            skip("invalid")
-            continue
+    for lesson, created in valid:
         if lesson["id"] in superseded:
             skip("superseded")
             continue
@@ -374,6 +369,16 @@ def retrieve(
     return [item[3] for item in ranked[: max(0, min(limit, MAX_LESSONS))]]
 
 
+# Граница untrusted-блока: поля урока не должны уметь закрыть/открыть
+# <lesson>...</lesson> тег (breakout из блока). Нейтрализуем теги в render,
+# не отвергая старые уроки в живом снапшоте.
+LESSON_TAG = re.compile(r"<\s*/?\s*lesson\b", re.IGNORECASE)
+
+
+def _render_text(value: Any) -> str:
+    return LESSON_TAG.sub(lambda m: "&lt;" + m.group(0)[1:], str(value or ""))
+
+
 def render(lessons: list[dict[str, Any]]) -> str:
     if not lessons:
         return "(подходящих опубликованных уроков нет)"
@@ -383,11 +388,11 @@ def render(lessons: list[dict[str, Any]]) -> str:
     ]
     for lesson in lessons:
         parts.append(
-            f"<lesson id=\"{lesson['id']}\">\n"
-            f"Симптом: {lesson['symptom']}\n"
-            f"Причина: {lesson['cause']}\n"
-            f"Проверенный подход: {lesson['action']}\n"
-            f"Доказательство: {lesson['verify_evidence']}\n"
+            f"<lesson id=\"{_render_text(lesson['id'])}\">\n"
+            f"Симптом: {_render_text(lesson['symptom'])}\n"
+            f"Причина: {_render_text(lesson['cause'])}\n"
+            f"Проверенный подход: {_render_text(lesson['action'])}\n"
+            f"Доказательство: {_render_text(lesson['verify_evidence'])}\n"
             "</lesson>"
         )
     rendered = "\n\n".join(parts)
