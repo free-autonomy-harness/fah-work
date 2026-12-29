@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.json_bounds import loads_bounded  # noqa: E402
 from scripts.redact import redact  # noqa: E402
 
 MARKER = "<!-- harness-progress v1 -->"
@@ -27,6 +28,52 @@ API = "https://api.github.com"
 STAGES = ["queued", "dispatch", "agent", "patch", "verify", "pr", "external", "merge", "done"]
 MAX_DETAIL_CHARS = 300
 ALLOWED_URL_PREFIX = "https://github.com/"
+MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
+MAX_PREVIOUS_RUN_DEPTH = 8
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def _open(req: urllib.request.Request, timeout: int):
+    """Opener для GitHub API; тесты могут патчить эту точку."""
+    return _OPENER.open(req, timeout=timeout)
+
+
+def _read_limited(resp, limit: int = MAX_HTTP_BODY_BYTES) -> bytes:
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"GitHub API response exceeds {limit} bytes")
+    return data
 
 
 def safe_url(url: Any) -> str:
@@ -75,12 +122,17 @@ def sanitize_detail(value: Any) -> str:
     return text[:MAX_DETAIL_CHARS]
 
 
-def _sanitized_progress(progress: dict[str, Any]) -> dict[str, Any]:
+def _sanitized_progress(
+    progress: dict[str, Any], _depth: int = 0
+) -> dict[str, Any]:
     """Копия progress с очищенными state/detail/url для рендера и JSON-блока."""
     cleaned: dict[str, Any] = {}
     for key, value in progress.items():
         if key == "previous_run" and isinstance(value, dict):
-            cleaned[key] = _sanitized_progress(value)
+            if _depth >= MAX_PREVIOUS_RUN_DEPTH:
+                cleaned[key] = {}
+            else:
+                cleaned[key] = _sanitized_progress(value, _depth + 1)
             continue
         if key not in STAGES or not isinstance(value, dict):
             cleaned[key] = value
@@ -110,9 +162,9 @@ def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) 
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = resp.read()
-        return json.loads(payload) if payload else None
+    with _open(req, timeout=30) as resp:
+        payload = _read_limited(resp)
+        return loads_bounded(payload.decode("utf-8"), max_chars=MAX_HTTP_BODY_BYTES) if payload else None
 
 
 def render(progress: dict[str, Any]) -> str:
@@ -209,10 +261,12 @@ def main() -> int:
         start, end = payload.find("{"), payload.rfind("}")
         if start >= 0 and end > start:
             try:
-                parsed = json.loads(payload[start : end + 1])
+                parsed = loads_bounded(
+                    payload[start : end + 1], max_chars=MAX_HTTP_BODY_BYTES
+                )
                 if isinstance(parsed, dict):
                     progress = parsed
-            except json.JSONDecodeError:
+            except ValueError:
                 pass
         comment_id = int(comment["id"])
         break

@@ -67,6 +67,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import structured_memory  # noqa: E402  # единственный источник схемы урока
+from json_bounds import loads_bounded  # noqa: E402
 from redact import redact  # noqa: E402
 from repo_scope import canonical_repo  # noqa: E402
 
@@ -357,8 +358,10 @@ class GitHubAPI:
         if not payload:
             return None
         try:
-            return json.loads(payload)
-        except json.JSONDecodeError as exc:
+            return loads_bounded(
+                payload.decode("utf-8", "replace"), max_chars=MAX_HTTP_BODY_BYTES
+            )
+        except (ValueError, RecursionError) as exc:
             raise ExtractError(
                 f"invalid JSON from {url}: {redact_text(repr(payload[:200]))}"
             ) from exc
@@ -427,13 +430,15 @@ class GitHubAPI:
 # ----------------------------------------------------------------------- facts
 def _read_json(path: Path) -> Any:
     try:
-        return json.loads(
-            _read_bounded_bytes(
-                path, MAX_JSON_BYTES, what=path.name
-            ).decode("utf-8")
-        )
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = _read_bounded_bytes(path, MAX_JSON_BYTES, what=path.name)
+    except OSError as exc:
         raise ExtractError(f"cannot read JSON {path}: {exc}") from exc
+    try:
+        return loads_bounded(raw.decode("utf-8"), max_chars=MAX_JSON_BYTES)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ExtractError(
+            f"cannot read JSON {path}: {type(exc).__name__}"
+        ) from exc
 
 
 def _verify_rows(meta: dict[str, Any]) -> list[dict[str, Any]]:
@@ -730,9 +735,7 @@ def post_json(
     )
     try:
         with _opener.open(req, timeout=timeout) as resp:
-            data = json.loads(
-                _read_limited(resp, MAX_NIM_BODY_BYTES, what="NVIDIA API response")
-            )
+            raw = _read_limited(resp, MAX_NIM_BODY_BYTES, what="NVIDIA API response")
     except urllib.error.HTTPError as exc:
         detail = _read_error_detail(exc)
         raise ExtractError(
@@ -742,7 +745,11 @@ def post_json(
         raise ExtractError(
             f"NVIDIA API unavailable: {redact_text(str(exc.reason))}"
         ) from exc
-    except json.JSONDecodeError as exc:
+    try:
+        data = loads_bounded(
+            raw.decode("utf-8", "replace"), max_chars=MAX_NIM_BODY_BYTES
+        )
+    except (ValueError, RecursionError) as exc:
         raise ExtractError(f"NVIDIA API returned invalid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ExtractError("NVIDIA API returned a non-object payload")
@@ -796,8 +803,8 @@ def parse_lessons(raw: str) -> list[dict[str, Any]]:
     if not text:
         raise ExtractError("model response is empty")
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
+        data = loads_bounded(text, max_chars=MAX_NIM_BODY_BYTES)
+    except (ValueError, RecursionError) as exc:
         raise ExtractError(f"model response is not valid JSON: {exc}") from exc
     if isinstance(data, dict):
         lessons = data.get("lessons")

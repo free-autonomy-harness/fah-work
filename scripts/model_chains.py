@@ -10,11 +10,16 @@ publish_smoke) обязаны видеть ВСЕ маршруты: иначе �
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Callable
 
+try:  # imported as ``scripts.model_chains`` from the repo root
+    from scripts.json_bounds import loads_bounded
+except ImportError:  # pragma: no cover - direct script dir import
+    from json_bounds import loads_bounded
+
 CHAIN_DIR = Path(__file__).resolve().parent
+CHAIN_FILE_MAX_CHARS = 1024 * 1024
 CHAIN_GLOB = "model_chain*.json"
 PRIMARY_CHAIN_NAME = "model_chain.json"
 
@@ -41,8 +46,14 @@ def chain_files(chain_dir: Path | None = None) -> list[Path]:
 
 
 def load_chain(path: Path) -> list[dict[str, Any]]:
-    """Прочитать один chain-файл (битый JSON падает явно, без тихого skip)."""
-    return json.loads(path.read_text(encoding="utf-8"))
+    """Прочитать один chain-файл (битый JSON падает явно, без тихого skip).
+
+    Границы JSON (глубина/числа/размер) — чтобы глубоко вложенный chain-файл
+    давал ValueError, а не RecursionError мимо обработчиков вызывающих.
+    """
+    return loads_bounded(
+        path.read_text(encoding="utf-8"), max_chars=CHAIN_FILE_MAX_CHARS
+    )
 
 
 def chains(

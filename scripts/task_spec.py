@@ -75,6 +75,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:  # imported as ``scripts.task_spec`` from the repo root
+    from scripts.json_bounds import loads_bounded
+except ImportError:  # pragma: no cover - direct scripts dir import
+    from json_bounds import loads_bounded
+
 MAX_SPEC_BYTES = 65536
 # Как у merger'а (#138): title и summary режутся одним лимитом 2000.
 MAX_TITLE_CHARS = 2000
@@ -945,8 +950,8 @@ def parse_artifact_locator(raw: object) -> tuple[int, str]:
     )
     assert isinstance(raw, str)
     try:
-        payload = json.loads(raw)
-    except ValueError:
+        payload = loads_bounded(raw)
+    except (ValueError, RecursionError):
         raise TaskSpecError("spec_artifact is not valid JSON") from None
     _require(
         isinstance(payload, dict),
@@ -1001,13 +1006,19 @@ def load_spec_file(path: str | Path) -> Any:
         f"spec file is too large ({len(raw)} bytes > {MAX_SPEC_BYTES})",
     )
     try:
-        return json.loads(raw)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise TaskSpecError(
+            f"spec is not valid UTF-8 JSON ({type(exc).__name__})"
+        ) from None
+    try:
+        return loads_bounded(text, max_chars=MAX_SPEC_BYTES)
     except json.JSONDecodeError as exc:
         raise TaskSpecError(
             f"spec is not valid JSON: {exc.msg} at line {exc.lineno} "
             f"column {exc.colno}"
         ) from None
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise TaskSpecError(
             f"spec is not valid UTF-8 JSON ({type(exc).__name__})"
         ) from None
@@ -1067,10 +1078,20 @@ def _cmd_new_head(args: argparse.Namespace) -> int:
 def _load_json_object(path: Path, what: str) -> dict[str, Any]:
     """Прочитать JSON-объект без эха содержимого (API-payload)."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        size = path.stat().st_size
     except OSError as exc:
         raise TaskSpecError(f"cannot read {what}: {type(exc).__name__}") from None
-    except (UnicodeDecodeError, ValueError) as exc:
+    _require(
+        size <= MAX_SPEC_BYTES,
+        f"{what} is too large ({size} bytes > {MAX_SPEC_BYTES})",
+    )
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise TaskSpecError(f"cannot read {what}: {type(exc).__name__}") from None
+    try:
+        payload = loads_bounded(raw.decode("utf-8"), max_chars=MAX_SPEC_BYTES)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise TaskSpecError(f"{what} is not valid JSON ({type(exc).__name__})") from None
     _require(isinstance(payload, dict), f"{what} must be a JSON object")
     return payload

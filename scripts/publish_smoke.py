@@ -37,6 +37,7 @@ if str(ROOT) not in sys.path:
 # Ожидаем результат smoke по каждому маршруту ВСЕХ chain-файлов: plan
 # диспатчит объединение, и пропавший результат дополнительной цепочки
 # (freellmapi и т.п.) не должен остаться незамеченным.
+from scripts.json_bounds import loads_bounded  # noqa: E402
 from scripts.model_chains import route_names  # noqa: E402
 
 
@@ -91,7 +92,11 @@ def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) 
     try:
         with _open(req, timeout=30) as resp:
             payload = _read_limited(resp, RESPONSE_READ_LIMIT, "GitHub API response")
-            return json.loads(payload) if payload else None
+            return (
+                loads_bounded(payload.decode("utf-8"), max_chars=RESPONSE_READ_LIMIT)
+                if payload
+                else None
+            )
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"GitHub API {exc.code} for {path}: {exc.read(4096).decode('utf-8', 'replace')[:400]}") from exc
 
@@ -142,8 +147,10 @@ def main(argv: list[str] | None = None) -> int:
             raw = path.read_bytes()
             if len(raw) > RESULT_FILE_LIMIT:
                 raise ValueError(f"result file exceeds {RESULT_FILE_LIMIT} bytes")
-            data = json.loads(raw.decode("utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            data = loads_bounded(
+                raw.decode("utf-8"), max_chars=RESULT_FILE_LIMIT
+            )
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError) as exc:
             print(f"[gate] failed: {route}: unreadable result ({exc})")
             all_ok = False
             continue

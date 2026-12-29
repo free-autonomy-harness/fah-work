@@ -36,6 +36,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+try:  # imported as ``scripts.review_fix_spec`` from the repo root
+    from scripts.json_bounds import loads_bounded
+except ImportError:  # pragma: no cover - direct scripts dir import
+    from json_bounds import loads_bounded
+
 SPEC_VERSION = 1
 SPEC_KIND = "review-fix-spec"
 TASK_VERSION = 1
@@ -401,14 +406,21 @@ def load_spec(path: str | Path) -> dict[str, Any]:
         f"spec file is too large ({len(raw)} bytes > {MAX_SPEC_BYTES})",
     )
     try:
-        payload = json.loads(raw)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # Байты могут быть не UTF-8; содержимое не эхуем.
+        raise ReviewFixSpecError(
+            f"spec is not valid UTF-8 JSON ({type(exc).__name__})"
+        ) from None
+    try:
+        payload = loads_bounded(text, max_chars=MAX_SPEC_BYTES)
     except json.JSONDecodeError as exc:
         raise ReviewFixSpecError(
             f"spec is not valid JSON: {exc.msg} at line {exc.lineno} "
             f"column {exc.colno}"
         ) from None
-    except (UnicodeDecodeError, ValueError) as exc:
-        # Байты могут быть не UTF-8; содержимое не эхуем.
+    except (ValueError, RecursionError) as exc:
+        # Содержимое не эхуем.
         raise ReviewFixSpecError(
             f"spec is not valid UTF-8 JSON ({type(exc).__name__})"
         ) from None
