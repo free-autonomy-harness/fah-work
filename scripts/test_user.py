@@ -69,6 +69,7 @@ MAX_TASKS_PER_RUN = int(os.environ.get("HARNESS_TEST_USER_MAX_TASKS", "1"))
 # at most this many GETs per run). Budget exhaustion fails closed (block).
 MAX_WITNESS_COMMENT_FETCHES = 10
 MAX_PAGE_BYTES = 2_000_000
+MAX_ERROR_BYTES = 64 * 1024  # тело HTTP-ошибки: detail нужен только короткий
 MAX_IMAGE_BYTES = 3_500_000  # data URL скриншота в запросе: тяжёлое не прикрепляем
 VERDICTS = ("done", "continue", "new_tasks")
 # Доказательства из пайплайна: маркеры комментариев бота и кап на блок.
@@ -679,6 +680,63 @@ def _is_http_url(url: str) -> bool:
     return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
 
 
+def _read_http_body(resp: Any, limit: int, *, what: str = "HTTP response") -> bytes:
+    """Прочитать тело ответа не больше ``limit`` байт (fail-closed).
+
+    Читает порциями, но за весь вызов не больше ``limit + 1`` байта:
+    гигантский ответ провайдера/GitHub не материализуется в памяти.
+    Превышение лимита — RuntimeError. Поток с ``read()`` без аргумента
+    (тест-фейки, legacy-обёртки) читается один раз и тоже проверяется капом.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    while total <= limit:
+        want = min(1 << 20, limit + 1 - total)
+        noarg = False
+        try:
+            chunk = resp.read(want)
+        except TypeError:
+            chunk = resp.read()
+            noarg = True
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if noarg:
+            break
+    data = b"".join(chunks)
+    if len(data) > limit:
+        raise RuntimeError(f"{what} exceeds {limit} bytes")
+    return data
+
+
+def _read_error_body(exc: urllib.error.HTTPError) -> bytes:
+    """Тело HTTP-ошибки не больше ``MAX_ERROR_BYTES`` (обрезаем, не читаем всё)."""
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while total < MAX_ERROR_BYTES:
+            want = min(1 << 15, MAX_ERROR_BYTES - total)
+            noarg = False
+            try:
+                chunk = exc.read(want)
+            except TypeError:
+                chunk = exc.read()
+                noarg = True
+            if not chunk:
+                break
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            chunk = bytes(chunk)
+            chunks.append(chunk)
+            total += len(chunk)
+            if noarg or total >= MAX_ERROR_BYTES:
+                break
+    except Exception:  # noqa: BLE001 — тело ошибки best-effort
+        pass
+    return b"".join(chunks)[:MAX_ERROR_BYTES]
+
+
 def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
     """Живая страница; сетевой сбой не роняет прогон: (0, b"") + лог."""
     if not _is_http_url(url):
@@ -901,7 +959,8 @@ def nvidia_vision_call(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read())
+        raw = _read_http_body(resp, MAX_PAGE_BYTES, what="NVIDIA response")
+    data = json.loads(raw)
     choices = data.get("choices") or [{}]
     message = choices[0].get("message") or {}
     finish = str((choices[0].get("finish_reason") or "")).strip()
@@ -1032,7 +1091,7 @@ def _http_error_detail(
     """detail/error.message из тела HTTP-ошибки, без ключей и полного тела."""
     body = ""
     try:
-        raw = exc.read()
+        raw = _read_error_body(exc)
         body = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     except Exception:  # noqa: BLE001 — тело ошибки best-effort
         body = ""
@@ -1246,7 +1305,8 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
+            raw = _read_http_body(resp, MAX_PAGE_BYTES, what="NVIDIA models response")
+        data = json.loads(raw)
         items = data.get("data") if isinstance(data, dict) else None
         advertised = {
             str(item["id"]) for item in (items if isinstance(items, list) else [])
@@ -2803,7 +2863,7 @@ class GitHub:
             method=method,
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
-            payload = resp.read()
+            payload = _read_http_body(resp, MAX_PAGE_BYTES, what="GitHub response")
         return json.loads(payload) if payload else None
 
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
