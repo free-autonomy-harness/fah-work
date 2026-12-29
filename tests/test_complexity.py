@@ -327,7 +327,7 @@ class RunChainComplexityTest(unittest.TestCase):
             path.write_text("diff --git a/README.md b/README.md\n", encoding="utf-8")
             return path, ["README.md"]
 
-        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), \
                 mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
                 mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
                 mock.patch.object(run_chain, "make_patch", side_effect=fake_patch), \

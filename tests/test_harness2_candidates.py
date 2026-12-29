@@ -198,12 +198,14 @@ class Harness2Test(unittest.TestCase):
 
     # ------------------------------------------------------------- flag
     def test_enabled_flag_values(self) -> None:
+        # fah.config.yml включает harness2 по умолчанию (канон владельца):
+        # пустой env не перебивает конфиг (True), явный "0" — opt-out.
         for value, expected in (
             ("1", True),
             ("true", True),
             ("on", True),
             ("0", False),
-            ("", False),
+            ("", True),
             ("maybe", False),
         ):
             with self.subTest(value=value):
