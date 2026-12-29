@@ -20,6 +20,9 @@ except ImportError:  # pragma: no cover - direct script execution
 
 QUEUE_DIR = ".harness-subagents"
 ID_PATTERN = re.compile(r"req-[A-Za-z0-9-]{1,64}")
+# request.json/response.json пишет недоверенная сторона (агент в контейнере
+# или хост-монитор): без границы файл в сотни МБ читается целиком в память.
+QUEUE_JSON_MAX_BYTES = 8 * 1024 * 1024
 
 # --- Роли субагентов (P5.3, стек 2026-12-14) -------------------------------
 # Явный список моделей, которые агент может звать субагентами, с тегами
@@ -396,10 +399,17 @@ def _read_json_at(dir_fd: int, name: str) -> Any:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, f"not a regular file: {name}")
         chunks: list[bytes] = []
+        total = 0
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > QUEUE_JSON_MAX_BYTES:
+                raise OSError(
+                    errno.EFBIG,
+                    f"queue file exceeds {QUEUE_JSON_MAX_BYTES} bytes: {name}",
+                )
             chunks.append(chunk)
         return json.loads(b"".join(chunks).decode("utf-8"))
     finally:
