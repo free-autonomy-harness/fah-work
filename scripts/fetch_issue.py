@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -28,6 +29,43 @@ PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / "memory" / "playbook.md"
 # redact() (и до среза).
 MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
 MAX_HTTP_ERROR_BYTES = 64 * 1024
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def _open(request: urllib.request.Request, timeout: int):
+    return _OPENER.open(request, timeout=timeout)
+
 
 # P5.5: задача и инструкции — на английском, ответ агента — на русском.
 # Флаг по умолчанию выключен: baseline-промпт остаётся байт-в-байт прежним.
@@ -164,7 +202,7 @@ def api_get(path: str, token: str) -> dict:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _open(req, timeout=30) as resp:
             raw = _read_limited(resp, MAX_HTTP_BODY_BYTES)
     except urllib.error.HTTPError as exc:
         # Тело ответа GitHub внешнее (может отражать untrusted-данные или

@@ -618,7 +618,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
             "https://api.github.com/x", 401, "Unauthorized", {}, stream
         )
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(fetch_issue, "_open", side_effect=error):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", secret)
         message = str(ctx.exception)
@@ -639,7 +639,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
             "https://api.github.com/x", 500, "Server Error", {}, stream
         )
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(fetch_issue, "_open", side_effect=error):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", secret)
         message = str(ctx.exception)
@@ -656,7 +656,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
             "https://api.github.com/x", 502, "Bad Gateway", {}, stream
         )
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(fetch_issue, "_open", side_effect=error):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", secret)
         message = str(ctx.exception)
@@ -671,7 +671,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
         secret = "ghp_" + "e" * 36
         error = urllib.error.URLError(f"proxy fb {secret}")
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", side_effect=error):
+                mock.patch.object(fetch_issue, "_open", side_effect=error):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", secret)
         message = str(ctx.exception)
@@ -683,7 +683,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
         secret = "ghp_" + "r" * 36
         resp = _FakeResponse(f'{{"bad": {secret}}}'.encode("utf-8"))
         with mock.patch.dict(os.environ, {"GH_TOKEN": secret}, clear=False), \
-                mock.patch("urllib.request.urlopen", return_value=resp):
+                mock.patch.object(fetch_issue, "_open", return_value=resp):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", secret)
         message = str(ctx.exception)
@@ -692,7 +692,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
 
     def test_response_declared_too_large_fails_closed(self) -> None:
         resp = _FakeResponse(b"{}", content_length=fetch_issue.MAX_HTTP_BODY_BYTES + 1)
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch.object(fetch_issue, "_open", return_value=resp):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", "tok")
         self.assertIn("declares", str(ctx.exception))
@@ -700,7 +700,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
 
     def test_response_stream_over_cap_fails_closed_without_unbounded_read(self) -> None:
         resp = _FakeResponse(b"x" * (fetch_issue.MAX_HTTP_BODY_BYTES + 1024))
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch.object(fetch_issue, "_open", return_value=resp):
             with self.assertRaises(fetch_issue.FetchIssueError) as ctx:
                 fetch_issue.api_get("/repos/o/r/issues/1", "tok")
         self.assertIn("exceeds", str(ctx.exception))
@@ -710,7 +710,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
 
     def test_normal_json_response_still_parsed(self) -> None:
         resp = _FakeResponse(json.dumps({"number": 7}).encode("utf-8"))
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        with mock.patch.object(fetch_issue, "_open", return_value=resp):
             data = fetch_issue.api_get("/repos/o/r/issues/7", "tok")
         self.assertEqual(data, {"number": 7})
 
@@ -730,7 +730,7 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
                 os.environ,
                 {"GH_TOKEN": secret, "HARNESS_MEMORY_ENABLED": "false"},
                 clear=False,
-            ), mock.patch("urllib.request.urlopen", side_effect=error), \
+            ), mock.patch.object(fetch_issue, "_open", side_effect=error), \
                     contextlib.redirect_stderr(stderr):
                 code = fetch_issue.main(
                     [
