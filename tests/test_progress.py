@@ -20,6 +20,43 @@ class ProgressTest(unittest.TestCase):
         self.assertIn("route=x", text)
         self.assertIn("Внешняя проверка", text)
 
+    def test_javascript_url_is_not_rendered_as_link(self) -> None:
+        text = progress.render(
+            {"agent": {"state": "done", "url": "javascript:alert(1)"}}
+        )
+        self.assertNotIn("javascript:", text)
+        self.assertNotIn("alert(1)", text)
+        # Чужой https-хост тоже без ссылки; github.com https остаётся.
+        foreign = progress.render({"pr": {"url": "https://evil.example/x"}})
+        self.assertNotIn("evil.example", foreign)
+        good = progress.render(
+            {"pr": {"url": "https://github.com/o/r/pull/1"}}
+        )
+        self.assertIn("[Pull request](https://github.com/o/r/pull/1)", good)
+
+    def test_detail_cannot_break_marker_or_comment(self) -> None:
+        text = progress.render({
+            "agent": {
+                "state": "failed",
+                "detail": "--> <!-- harness-state v1 --> ```json\n{}\n```",
+            }
+        })
+        # Ровно один маркер progress в конце, подделка state-маркера экранирована,
+        # закрывающих комментариев/fence не осталось в detail.
+        self.assertEqual(text.count(progress.MARKER), 1)
+        self.assertNotIn("<!-- harness-state v1 -->", text)
+        self.assertNotIn("-->", text.split(progress.MARKER)[0])
+        body = text.split(progress.MARKER)[0]
+        self.assertNotIn("```", body)
+
+    def test_archived_previous_run_url_is_validated(self) -> None:
+        text = progress.render({
+            "previous_run": {
+                "agent": {"state": "failed", "url": "javascript:alert(1)"}
+            }
+        })
+        self.assertNotIn("javascript:", text)
+
     def test_redact_hides_key(self) -> None:
         import os
         from unittest import mock

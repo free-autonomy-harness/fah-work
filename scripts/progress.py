@@ -22,8 +22,78 @@ if str(ROOT) not in sys.path:
 from scripts.redact import redact  # noqa: E402
 
 MARKER = "<!-- harness-progress v1 -->"
+STATE_MARKER = "<!-- harness-state v1 -->"
 API = "https://api.github.com"
 STAGES = ["queued", "dispatch", "agent", "patch", "verify", "pr", "external", "merge", "done"]
+MAX_DETAIL_CHARS = 300
+ALLOWED_URL_PREFIX = "https://github.com/"
+
+
+def safe_url(url: Any) -> str:
+    """Только https-ссылка на github.com без userinfo/порта/опасных символов.
+
+    url приходит из workflow/событий и попадает в `[label](url)`: javascript:
+    или чужой хост превратили бы markdown-комментарий в XSS/phishing; скобка
+    или пробел ломают ссылку. Невалидный/чужой URL -> "" (рендерится без
+    ссылки). Значение редактируется redact до проверки.
+    """
+    text = redact(str(url or "")).strip()
+    if not text.startswith(ALLOWED_URL_PREFIX):
+        return ""
+    if any(ch in text for ch in "()<>\"'`\\ \t\r\n"):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return ""
+    if (
+        parts.scheme != "https"
+        or parts.netloc != "github.com"
+        or parts.hostname != "github.com"
+        or parts.username is not None
+        or parts.password is not None
+        or port is not None
+    ):
+        return ""
+    return text
+
+
+def sanitize_detail(value: Any) -> str:
+    """detail для комментария: без поломки markdown/маркеров и без секретов.
+
+    detail может нести недоверенный текст (stderr/ответ модели): `-->` или
+    `<!-- harness-state v1 -->` подделали бы/разорвали комментарий, ``` —
+    закрыл бы json-блок маркера, переводы строк ломают пункт списка. HTML-
+    комментарии экранируются, backtick-заборы заменяются, управляющие
+    символы -> пробел, длина ограничена.
+    """
+    text = redact(str(value or ""))
+    text = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
+    text = text.replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+    text = text.replace("```", "'''")
+    return text[:MAX_DETAIL_CHARS]
+
+
+def _sanitized_progress(progress: dict[str, Any]) -> dict[str, Any]:
+    """Копия progress с очищенными state/detail/url для рендера и JSON-блока."""
+    cleaned: dict[str, Any] = {}
+    for key, value in progress.items():
+        if key == "previous_run" and isinstance(value, dict):
+            cleaned[key] = _sanitized_progress(value)
+            continue
+        if key not in STAGES or not isinstance(value, dict):
+            cleaned[key] = value
+            continue
+        item = dict(value)
+        state = "".join(
+            ch for ch in str(item.get("state") or "pending") if ch.isalnum() or ch in "_-"
+        )[:32] or "pending"
+        item["state"] = state
+        item["detail"] = sanitize_detail(item.get("detail") or "")
+        item["url"] = safe_url(item.get("url") or "")
+        cleaned[key] = item
+    return cleaned
 
 
 def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) -> Any:
@@ -46,6 +116,7 @@ def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) 
 
 
 def render(progress: dict[str, Any]) -> str:
+    progress = _sanitized_progress(progress)
     icons = {"done": "✅", "running": "🔄", "failed": "❌", "skipped": "⏭️", "pending": "⏳"}
     labels = {
         "queued": "Issue в очереди",
@@ -152,8 +223,8 @@ def main() -> int:
         url = f"{server}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
     progress[args.stage] = {
         "state": args.state,
-        "detail": redact(args.detail)[:300],
-        "url": url,
+        "detail": sanitize_detail(args.detail),
+        "url": safe_url(url),
     }
     body = render(progress)
     if comment_id is not None:

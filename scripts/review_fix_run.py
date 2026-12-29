@@ -952,12 +952,22 @@ def _phase_class_label(phase: dict[str, Any]) -> str:
 
 
 def read_phase_answer(out_dir: Path, route_name: str) -> str:
-    """Финальный ответ маршрута (его пишет run_chain.write_route_outputs)."""
+    """Финальный ответ маршрута (его пишет run_chain.write_route_outputs).
+
+    out_dir смонтирован в недоверенный контейнер: симлинк
+    route-<name>-answer.md -> /host/file читать нельзя. run_chain._read_no_follow
+    открывает каждый компонент пути O_NOFOLLOW и только S_ISREG; симлинк/каталог
+    дают OSError -> пустой ответ -> контрактный ReviewFixRunError.
+    """
     path = out_dir / f"route-{route_name}-answer.md"
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        raw = run_chain._read_no_follow(
+            path, max_bytes=4 * 1024 * 1024, truncate=True
+        )
     except OSError:
         text = ""
+    else:
+        text = raw.decode("utf-8", errors="replace")
     text = text.strip()
     _require(
         bool(text),

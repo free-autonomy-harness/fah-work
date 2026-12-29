@@ -339,6 +339,40 @@ class RenderTest(unittest.TestCase):
             self.assertIn("| alpha | 3 | 100 | 50 | 0.25 |", md)
             self.assertNotIn("неизвестно", md)
 
+    def test_route_and_model_are_redacted_in_markdown(self) -> None:
+        """route/model из usage-*.json — недоверенный артефакт: секреты -> ***."""
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0" + "KLMNOP"
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "artifact"
+            artifact.mkdir()
+            write_json(artifact / "usage-evil.json", {
+                "route": f"route-{token}",
+                "model": f"model-{token}",
+                "api_calls": 1,
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "estimated_cost_usd": 0.01,
+            })
+            summary = cost_report.summarize(artifact)
+            self.assertNotIn(token, summary["rows"][0]["route"])
+            self.assertNotIn(token, summary["rows"][0]["model"])
+            self.assertIn("***", summary["rows"][0]["route"])
+            md = cost_report.render_markdown(summary)
+            self.assertNotIn(token, md)
+            self.assertIn("***", md)
+
+    def test_meta_route_and_model_are_redacted(self) -> None:
+        token = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0" + "ONMLKJ"
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "artifact"
+            artifact.mkdir()
+            write_json(artifact / "meta.json", {
+                "status": "success", "route": f"r-{token}", "model": f"m-{token}",
+            })
+            meta = cost_report.summarize(artifact)["meta"]
+            self.assertNotIn(token, meta["route"])
+            self.assertNotIn(token, meta["model"])
+
     def test_work_run_url(self) -> None:
         """При work_run_url появляется ссылка «Прогон: {url}», без него — нет."""
         summary = {
