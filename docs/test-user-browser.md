@@ -139,12 +139,21 @@ rationale/findings/demoted/ошибки), `out/test-user-browser-findings.json`
   схема деградирует — кандидат A (explore) и ассемблер C (verify) идут без
   цели, goal-кандидат B пропускается (`scheme-report.json:
   skipped_candidates`). Без флага пустое задание остаётся fail-closed.
-- Шаг `Ingest confirmed browser findings` (после probe, read-only) вызывает
-  `python scripts/test_user.py ... --dry-run --ingest-browser-only`:
+- Шаг `Ingest confirmed browser findings` (после probe) вызывает
+  `python scripts/test_user.py ... --ingest-browser-only` (при входе
+  workflow `dry_run: true` добавляется `--dry-run`):
   `confirmed` из `out/test-user-browser-findings.json` вливаются в
   `out/test-user-findings.json` и `out/verdict.json` как находки
   `kind: "browser"`, `status: "confirmed"` (считаются в `mismatches`);
   `unconfirmed` игнорируются; битый/отсутствующий файл — прежний путь.
+  Если confirmed-находки есть и это не dry-run, перерендеривается полный
+  вердикт-комментарий (`render_comment` с merged findings/counts, секция
+  «Подтверждено браузером», тем же контекстом dedup/retry из
+  `out/test-user-dedup.json`) и публикуется в учредительное issue, если
+  такого канонического текста ещё нет (`verdict_comment_exists`): повторный
+  прогон с теми же находками комментарий не дублирует; LLM не вызывается.
+  Ошибка публикации (нет токена/API) — fail-closed (шаг падает, артефакты
+  уже записаны). В `dry_run` — только артефакты, ноль GitHub-записей.
   Основной запуск `test_user.py` также вливает confirmed-находки, если файл
   уже есть в `out/`.
 - `browser_steps` — `true` по умолчанию (владелец 2026-12-23): daily-dispatch

@@ -481,7 +481,10 @@ class BrowserFindingsIngestTest(unittest.TestCase):
             (out / "test-user-browser-findings.json").write_text(
                 json.dumps(_browser_payload(["b1", "b2"])), encoding="utf-8"
             )
-            args = mock.Mock(issue_repo="o/core", out_dir=out)
+            args = mock.Mock(
+                issue_repo="o/core", out_dir=out, dry_run=True,
+                live_url="https://x.test/", issue=13,
+            )
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
                 rc1 = tu.ingest_browser_only(args)
@@ -492,6 +495,7 @@ class BrowserFindingsIngestTest(unittest.TestCase):
             self.assertEqual((rc1, rc2), (0, 0))
             self.assertEqual(first, second)
             payload = json.loads(first.decode("utf-8"))
+            self.assertTrue(payload["dry_run"])
             self.assertEqual([f["id"] for f in payload["findings"]], ["browser-1", "browser-2"])
             self.assertEqual(payload["counts"]["mismatches"], 2)
             verdict = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
@@ -534,6 +538,251 @@ class _FakeGHForMain:
 
     def comment(self, repo: str, number: int, body: str) -> dict:
         return {}
+
+
+class _FakePublishGH:
+    """Fake GitHub для ingest+publish: хранит комментарии, считает POST."""
+
+    def __init__(self, comments: list[dict] | None = None) -> None:
+        self.comments = list(comments or [])
+        self.posted: list[str] = []
+
+    def get_comments(self, repo: str, number: int) -> list:
+        return list(self.comments)
+
+    def comment(self, repo: str, number: int, body: str) -> dict:
+        self.posted.append(body)
+        self.comments.append({"body": body})
+        return {"id": len(self.comments)}
+
+
+class BrowserVerdictPublishTest(unittest.TestCase):
+    """Сквозной gap: confirmed browser findings → опубликованный вердикт."""
+
+    VERDICT = {
+        "verdict": "continue",
+        "aligned_with_issue": False,
+        "good": ["главная открывается"],
+        "broken": ["старая поломка"],
+        "missing": [],
+        "tasks": [],
+    }
+
+    def _out(self, tmp: str) -> Path:
+        out = Path(tmp)
+        (out / "verdict.json").write_text(json.dumps(self.VERDICT), encoding="utf-8")
+        (out / "test-user-findings.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "repo": "o/core",
+                    "dry_run": False,
+                    "reconciled": True,
+                    "error": "",
+                    "findings": [
+                        {
+                            "id": "broken-1", "kind": "broken", "text": "старая поломка",
+                            "status": "confirmed", "reason": "", "witness": "",
+                            "badge": "[confirmed]",
+                        }
+                    ],
+                    "counts": {"mismatches": 1},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out / "test-user-dedup.json").write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "repo": "o/core",
+                    "dry_run": False,
+                    "reconciled": True,
+                    "duplicates": [
+                        {
+                            "key": "k", "reason": "open_key", "match": "key",
+                            "duplicate_of": "o/core#7", "state": "open",
+                            "completed": False, "url": "https://x/7",
+                        }
+                    ],
+                    "retries": [{"issue": 77, "reason": "harness:retry"}],
+                    "recreate_guard": {"blocked": 0, "escalated": 0},
+                    "verified_resolved": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return out
+
+    def _write_browser(self, out: Path, payload: object) -> None:
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        (out / "test-user-browser-findings.json").write_text(text, encoding="utf-8")
+
+    def _run(self, out: Path, *extra: str, gh: object | None = None,
+             token: str = "tok-test") -> tuple[int, dict, object]:
+        gh = gh if gh is not None else _FakePublishGH()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {"GH_TOKEN": token} if token else {"GH_TOKEN": ""}
+        with (
+            mock.patch.object(tu, "GitHub", lambda _tok: gh),
+            mock.patch.dict(os.environ, env, clear=False),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = tu.main([
+                "--live-url", "https://x.test/", "--issue-repo", "o/core",
+                "--issue", "13", "--out-dir", str(out),
+                "--ingest-browser-only", *extra,
+            ])
+        summary = json.loads(stdout.getvalue().strip().splitlines()[-1])
+        return rc, summary, gh
+
+    def test_confirmed_merged_and_comment_published_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(
+                out, _browser_payload(["кнопка не работает", "текст не читается"], ["слух"])
+            )
+            rc, summary, gh = self._run(out)
+            self.assertEqual(rc, 0, summary)
+            self.assertEqual(summary["published"], "published")
+            self.assertEqual(summary["browser_findings"]["confirmed"], 2)
+            self.assertEqual(summary["browser_findings"]["ingested"], 2)
+            self.assertEqual(summary["counts"]["mismatches"], 3)
+            # Артефакты содержат merged findings (kind=browser, confirmed).
+            payload = json.loads((out / "test-user-findings.json").read_text(encoding="utf-8"))
+            self.assertFalse(payload["dry_run"])
+            kinds = [(f["kind"], f["status"]) for f in payload["findings"]]
+            self.assertEqual(kinds, [("broken", "confirmed"), ("browser", "confirmed"),
+                                     ("browser", "confirmed")])
+            self.assertEqual(payload["counts"]["mismatches"], 3)
+            verdict = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["counts"]["mismatches"], 3)
+            # Опубликован полный вердикт с секцией «Подтверждено браузером».
+            self.assertEqual(len(gh.posted), 1)
+            body = gh.posted[0]
+            self.assertIn("### Подтверждено браузером", body)
+            self.assertIn("кнопка не работает [confirmed]", body)
+            self.assertIn("текст не читается [confirmed]", body)
+            self.assertIn("### Сломано/раздражает", body)
+            self.assertIn("- старая поломка [confirmed]", body)
+            # Контекст dedup-артефакта сохранён при перерендере.
+            self.assertIn("- Retry: o/core#77 (harness:retry)", body)
+            self.assertIn("- Подавлено дублей: 0", body)
+            # Unconfirmed никогда не публикуется.
+            self.assertNotIn("слух", body)
+            self.assertNotIn("слух", json.dumps(payload, ensure_ascii=False))
+
+    def test_second_run_same_result_does_not_post_duplicate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(out, _browser_payload(["b1"]))
+            rc1, first, gh = self._run(out)
+            self.assertEqual((rc1, first["published"]), (0, "published"))
+            self.assertEqual(len(gh.posted), 1)
+            rc2, second, _ = self._run(out, gh=gh)
+            self.assertEqual((rc2, second["published"]), (0, "duplicate"))
+            self.assertEqual(len(gh.posted), 1)
+            self.assertEqual(gh.comments, [{"body": gh.posted[0]}])
+
+    def test_dry_run_no_github_writes_or_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(out, _browser_payload(["b1"]))
+            gh = mock.Mock()
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(tu, "GitHub", side_effect=AssertionError("no GitHub in dry-run")),
+                mock.patch.dict(os.environ, {"GH_TOKEN": "tok-test"}, clear=False),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = tu.main([
+                    "--live-url", "https://x.test/", "--issue-repo", "o/core",
+                    "--issue", "13", "--out-dir", str(out),
+                    "--ingest-browser-only", "--dry-run",
+                ])
+            self.assertEqual(rc, 0)
+            summary = json.loads(stdout.getvalue().strip().splitlines()[-1])
+            self.assertEqual(summary["published"], "skipped")
+            payload = json.loads((out / "test-user-findings.json").read_text(encoding="utf-8"))
+            self.assertTrue(payload["dry_run"])
+            self.assertEqual(payload["counts"]["mismatches"], 2)
+            gh.comment.assert_not_called()
+
+    def test_malformed_browser_file_ignored_no_comment(self) -> None:
+        for raw in ("{broken", "[]", '"str"', "null"):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as tmp:
+                out = self._out(tmp)
+                self._write_browser(out, raw)
+                rc, summary, gh = self._run(out)
+                self.assertEqual(rc, 0)
+                self.assertEqual(summary["published"], "skipped")
+                self.assertEqual(gh.posted, [])
+                payload = json.loads((out / "test-user-findings.json").read_text(encoding="utf-8"))
+                self.assertEqual([f["kind"] for f in payload["findings"]], ["broken"])
+
+    def test_absent_file_and_unconfirmed_only_do_not_touch_comment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            rc, summary, gh = self._run(out)
+            self.assertEqual((rc, summary["published"], gh.posted), (0, "skipped", []))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(out, _browser_payload([], ["слух"]))
+            rc, summary, gh = self._run(out)
+            self.assertEqual((rc, summary["published"], gh.posted), (0, "skipped", []))
+
+    def test_publish_without_token_or_with_api_error_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(out, _browser_payload(["b1"]))
+            rc, summary, gh = self._run(out, token="")
+            self.assertEqual(rc, 1)
+            self.assertEqual(summary["published"], "error")
+            self.assertEqual(gh.posted, [])
+            # Артефакты всё равно записаны (merge не потерян).
+            payload = json.loads((out / "test-user-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["counts"]["mismatches"], 2)
+
+        secret = "ghp_publish_secret_token_1234567890"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(out, _browser_payload(["b1"]))
+            gh = mock.Mock()
+            gh.get_comments.return_value = []
+            gh.comment.side_effect = RuntimeError(f"boom {secret}")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(tu, "GitHub", lambda _tok: gh),
+                mock.patch.dict(os.environ, {"GH_TOKEN": "tok-test", "TEST_SECRET_TOKEN": secret}, clear=False),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = tu.main([
+                    "--live-url", "https://x.test/", "--issue-repo", "o/core",
+                    "--issue", "13", "--out-dir", str(out),
+                    "--ingest-browser-only",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertNotIn(secret, stderr.getvalue())
+            self.assertIn("***", stderr.getvalue())
+            gh.comment.assert_called_once()
+            # Артефакты записаны до публикации (merge не потерян).
+            payload = json.loads((out / "test-user-findings.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["counts"]["mismatches"], 2)
+
+    def test_partial_run_keeps_previous_verdict_fields(self) -> None:
+        """verdict.json не меняется, кроме findings/counts/browser_findings."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._out(tmp)
+            self._write_browser(out, _browser_payload(["b1"]))
+            self._run(out)
+            verdict = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["verdict"], "continue")
+            self.assertIs(verdict["aligned_with_issue"], False)
+            self.assertEqual(verdict["good"], ["главная открывается"])
+            self.assertEqual(verdict["broken"], ["старая поломка"])
 
 
 def _run_main_with_browser_file(browser_payload) -> tuple[int, dict, dict]:
@@ -612,7 +861,7 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertEqual(env["TEST_USER_TASK_OPTIONAL"], "1")
         self.assertEqual(env["NVIDIA_API_KEY"], "${{ secrets[steps.nvidia-key.outputs.name] }}")
 
-    def test_ingest_step_after_probe_read_only(self) -> None:
+    def test_ingest_step_after_probe_publishes_unless_dry_run(self) -> None:
         probe_idx = self.names.index("Browser-driven multi-step probe")
         ingest_idx = self.names.index("Ingest confirmed browser findings")
         upload_idx = next(
@@ -623,10 +872,40 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertLess(ingest_idx, upload_idx)
         step = self._step("Ingest confirmed browser findings")
         self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
+        self.assertEqual(
+            step["env"]["DRY_RUN"], "${{ github.event.inputs.dry_run }}"
+        )
+        self.assertEqual(
+            step["env"]["GH_TOKEN"], "${{ steps.issue-token.outputs.token }}"
+        )
         self.assertIn("scripts/test_user.py", step["run"])
         self.assertIn("--ingest-browser-only", step["run"])
-        self.assertIn("--dry-run", step["run"])
+        # Публикация вердикта с browser-findings: без безусловного --dry-run,
+        # только при входе dry_run=true.
+        self.assertIn('if [ "$DRY_RUN" = "true" ]; then', step["run"])
+        self.assertIn("ARGS+=(--dry-run)", step["run"])
         self.assertNotIn("continue-on-error", step)
+        # Никаких захардкоженных имён репозиториев в шаге.
+        self.assertNotIn("free-autonomy-harness/", json.dumps(step))
+
+    def test_workflow_dry_run_never_publishes(self) -> None:
+        """Сквозной контракт workflow: ingest публикует только вне dry-run."""
+        doc = yaml.safe_load(WF.read_text(encoding="utf-8"))
+        review = next(
+            s for s in doc["jobs"]["review"]["steps"]
+            if s.get("name") == "Test user review"
+        )
+        ingest = next(
+            s for s in doc["jobs"]["review"]["steps"]
+            if s.get("name") == "Ingest confirmed browser findings"
+        )
+        # Оба шага получают один и тот же вход dry_run.
+        self.assertEqual(
+            review["env"]["DRY_RUN"], "${{ github.event.inputs.dry_run }}"
+        )
+        self.assertEqual(
+            ingest["env"]["DRY_RUN"], "${{ github.event.inputs.dry_run }}"
+        )
 
     def test_daily_browser_steps_flag_accepted(self) -> None:
         # core/daily.yml диспатчит test-user.yml с browser_steps: "true" —
