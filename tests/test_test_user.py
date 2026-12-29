@@ -925,7 +925,8 @@ class FallbackChainTest(unittest.TestCase):
         self.calls: list[str] = []
 
     def fake_call(self, content_by_model: dict[str, str | Exception]):
-        def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="", timeout=180):
+        def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="",
+                  digest="", timeout=180, attach_images=True):
             self.calls.append(model)
             value = content_by_model[model]
             if isinstance(value, Exception):
@@ -975,7 +976,8 @@ class FallbackChainTest(unittest.TestCase):
     def test_vision_model_gets_images_text_model_gets_digest(self) -> None:
         seen: dict[str, list] = {}
 
-        def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="", timeout=180):
+        def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="",
+                  digest="", timeout=180, attach_images=True):
             seen[model] = list(screenshots)
             # VL возвращает прозу (невалидный вердикт) -> цепочка идёт дальше.
             return "мне всё понравилось" if "vl" in model else '{"verdict": "done"}'
@@ -1322,8 +1324,8 @@ class EvidenceTest(unittest.TestCase):
     def test_review_chain_passes_evidence_through(self) -> None:
         seen: dict[str, str] = {}
 
-        def _call(api_key, *, prompt, issue_text, screenshots, evidence="", model=None,
-                  timeout=180):
+        def _call(api_key, *, prompt, issue_text, screenshots, evidence="", digest="",
+                  model=None, timeout=180, attach_images=True):
             seen[model] = evidence
             return '{"verdict": "done"}'
 

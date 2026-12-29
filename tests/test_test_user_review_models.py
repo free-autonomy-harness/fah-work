@@ -1,13 +1,15 @@
-"""Config-driven review-цепочка test-user (root cause daily test-user 503×N).
+"""Config-driven review-цепочка test-user (канон: одна Nemotron).
 
-Ежедневный `work / test-user` падал: цепочка была из одной захардкоженной
-модели, preflight только предупреждал о необъявленных в /v1/models моделях и
-всё равно вызывал их -> детерминированные 503×N -> circuit breaker open ->
-шаг «Test user review completed» красный.
+Ежедневный `work / test-user` падал step-11: NVIDIA hosted API отдаёт
+HTTP 503 «content safety screening is temporarily unavailable» на КАЖДЫЙ
+запрос с image_url (скриншотом) с 2026-12-19; text-only запросы к той же
+модели работают. Канон владельца 2026-12-22/23: одна Nemotron везде.
 
 Покрывает:
 - test_user.review_models в fah.config.yml — источник списка моделей
-  (порядок = порядок попыток); env HARNESS_TEST_USER_MODELS перебивает;
+  (порядок = порядок попыток), дефолт = ровно одна Nemotron; чужие id
+  только явным env HARNESS_TEST_USER_MODELS;
+- env HARNESS_TEST_USER_MODELS перебивает конфиг;
   HARNESS_TEST_USER_REVIEW_CONFIG — путь к конфигу;
 - отсутствие/мусор/битый конфиг -> существующий DEFAULT_MODEL_CHAIN;
 - C0 anti-hardcode: в scripts/test_user.py нет литералов моделей цепочки,
@@ -49,17 +51,104 @@ def _write_config(tmp: str, document) -> Path:
 
 
 class ReviewModelsConfigTest(unittest.TestCase):
-    def test_real_repo_config_declares_review_models(self) -> None:
+    def test_real_repo_config_declares_only_nemotron(self) -> None:
         # fah.config.yml — декларативный источник цепочки (не константа кода).
+        # Канон 2026-12-22/23: в дефолте ровно одна Nemotron, без чужих id.
         with mock.patch.dict(os.environ, {}, clear=True):
             models = tu.load_review_models()
         configured = tu._review_models_from_config(ROOT / "fah.config.yml")
-        self.assertTrue(configured, "fah.config.yml: test_user.review_models пуст")
-        self.assertEqual(models, configured)
-        # Vision-модель Nemotron первой (скриншоты), остальные — fallback.
-        self.assertEqual(models[0], "nvidia/nemotron-3.5-super-vl-120b-a12b")
-        # Снятая провайдером mistral-large-4 не возвращается.
-        self.assertNotIn("mistralai/mistral-large-4-1t-a52b", models)
+        nemotron = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        self.assertEqual(configured, [nemotron])
+        self.assertEqual(models, [nemotron])
+        self.assertEqual(tu._split_models(tu.DEFAULT_MODEL_CHAIN), [nemotron])
+        for foreign in (
+            "moonshotai/", "minimaxai/", "z-ai/glm", "mistralai/", "inkling",
+        ):
+            self.assertNotIn(foreign, " ".join(models), foreign)
+
+    def test_real_repo_config_declares_image_fallback(self) -> None:
+        # Декларативный knob text-only повтора после image-503.
+        document = yaml.safe_load((ROOT / "fah.config.yml").read_text(encoding="utf-8"))
+        review = document["test_user"].get("review")
+        self.assertIsInstance(review, dict)
+        self.assertIs(review.get("image_fallback"), True)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIs(tu.load_image_fallback(), True)
+
+    def test_image_fallback_env_overrides_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_config(tmp, {
+                "test_user": {"review": {"image_fallback": False}},
+            })
+            self.assertFalse(
+                tu.load_image_fallback(environ={}, config_path=path)
+            )
+            for raw, expected in (
+                ("1", True), ("true", True), ("yes", True), ("on", True),
+                ("0", False), ("false", False), ("no", False), ("off", False),
+            ):
+                with self.subTest(env=raw):
+                    self.assertIs(
+                        tu.load_image_fallback(
+                            environ={"HARNESS_TEST_USER_IMAGE_FALLBACK": raw},
+                            config_path=path,
+                        ),
+                        expected,
+                    )
+
+    def test_image_fallback_empty_env_keeps_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_config(tmp, {
+                "test_user": {"review": {"image_fallback": False}},
+            })
+            for empty in ("", "  "):
+                with self.subTest(env=empty):
+                    self.assertFalse(
+                        tu.load_image_fallback(
+                            environ={"HARNESS_TEST_USER_IMAGE_FALLBACK": empty},
+                            config_path=path,
+                        )
+                    )
+
+    def test_image_fallback_garbage_env_or_config_uses_default(self) -> None:
+        default = tu.DEFAULT_IMAGE_FALLBACK
+        self.assertIs(default, True)
+        cases = {
+            "not_bool": {"test_user": {"review": {"image_fallback": "maybe"}}},
+            "int": {"test_user": {"review": {"image_fallback": 7}}},
+            "list": {"test_user": {"review": {"image_fallback": [True]}}},
+            "null": {"test_user": {"review": {"image_fallback": None}}},
+            "no_review": {"test_user": {"review_models": ["m"]}},
+            "no_section": {"providers": {}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, doc in cases.items():
+                with self.subTest(case=name):
+                    path = _write_config(tmp, doc)
+                    self.assertIs(
+                        tu.load_image_fallback(environ={}, config_path=path), default
+                    )
+            for garbage in ("maybe", "2", "yep"):
+                with self.subTest(env=garbage):
+                    self.assertIs(
+                        tu.load_image_fallback(
+                            environ={"HARNESS_TEST_USER_IMAGE_FALLBACK": garbage},
+                            config_path=Path(tmp) / "absent.yml",
+                        ),
+                        default,
+                    )
+
+    def test_image_fallback_short_section_form_and_env_config_path(self) -> None:
+        # Краткая форма test_user.image_fallback и путь из HARNESS_TEST_USER_REVIEW_CONFIG.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_config(tmp, {
+                "test_user": {"image_fallback": "off"},
+            })
+            self.assertFalse(
+                tu.load_image_fallback(environ={
+                    "HARNESS_TEST_USER_REVIEW_CONFIG": str(path),
+                })
+            )
 
     def test_config_list_read_in_order_with_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,6 +292,7 @@ class MainReviewModelsWiringTest(unittest.TestCase):
                 "GH_TOKEN": "t",
                 "HARNESS_TEST_USER_MODELS": "",
                 "HARNESS_TEST_USER_REVIEW_CONFIG": "",
+                "HARNESS_TEST_USER_IMAGE_FALLBACK": "",
             }
             base_env.update(env)
             stack.enter_context(mock.patch.dict(os.environ, base_env, clear=False))
@@ -225,6 +315,14 @@ class MainReviewModelsWiringTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(captured["models"], ["env-a", "env-b"])
         self.assertIs(captured["preflight"], tu.PREFLIGHT_ENABLED)
+        self.assertIs(captured["image_fallback"], True)
+
+    def test_main_passes_image_fallback_from_env(self) -> None:
+        rc, captured, _, _ = self._run_main({
+            "HARNESS_TEST_USER_IMAGE_FALLBACK": "0",
+        })
+        self.assertEqual(rc, 0)
+        self.assertIs(captured["image_fallback"], False)
 
     def test_main_uses_config_models(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
