@@ -1187,6 +1187,8 @@ def transcript_supported(image: str, out_dir: Path) -> bool:
         data = _loads_json(_read_text_no_follow(path, max_bytes=64 * 1024))
     except (OSError, ValueError):
         return True
+    if not isinstance(data, dict):
+        return True
     return bool(data.get("supported"))
 
 

@@ -93,6 +93,27 @@ class ReadersBoundedTest(unittest.TestCase):
             marker.write_text(NAN, encoding="utf-8")
             self.assertTrue(run_chain.transcript_supported("img", out))
 
+    def test_transcript_supported_non_dict_marker_uses_default(self) -> None:
+        for text in ("[1]", '"x"', "123", "null"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                marker = run_chain.transcript_marker("img", out)
+                marker.write_text(text, encoding="utf-8")
+                self.assertTrue(run_chain.transcript_supported("img", out))
+
+    def test_transcript_supported_dict_and_broken_markers_unchanged(self) -> None:
+        cases = [
+            ('{"supported": false}', False),
+            ('{"supported": true}', True),
+            ("{broken", True),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                marker = run_chain.transcript_marker("img", out)
+                marker.write_text(text, encoding="utf-8")
+                self.assertEqual(run_chain.transcript_supported("img", out), expected)
+
     def test_parse_verify_json_rejects_hostile_json_as_chain_error(self) -> None:
         for text in (DEEP_ARRAY, HUGE_INT, INFINITY):
             with self.subTest(text=text[:20]):
