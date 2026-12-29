@@ -910,6 +910,12 @@ def collect_evidence(
     return "\n\n".join(lines)
 
 
+def _is_vision_model(model: str) -> bool:
+    """VL-модель (принимает image_url): единый предикат для вызова и fallback."""
+    name = str(model or "").lower()
+    return ".vl" in name or "vl-" in name
+
+
 def nvidia_vision_call(
     api_key: str,
     *,
@@ -917,30 +923,56 @@ def nvidia_vision_call(
     issue_text: str,
     screenshots: list[Path],
     evidence: str = "",
+    digest: str = "",
     model: str = DEFAULT_MODEL,
     timeout: int = 180,
+    attach_images: bool = True,
 ) -> str:
-    """Один вызов: рубрика + ишью + доказательства пайплайна + скриншоты/дайджест."""
+    """Один вызов: рубрика + ишью + доказательства + скриншоты/дайджест.
+
+    VL-модель получает image_url скриншотов (если ``attach_images=True``);
+    когда изображений нет (нет скриншотов, они слишком тяжёлые или сняты
+    text-only повтором после 503) — в текстовую часть добавляется выжимка
+    HTML (``digest``). Текстовая модель всегда получает ``digest`` вместо
+    скриншотов.
+    """
     content: list[dict[str, Any]] = [
         {"type": "text", "text": f"{prompt}\n\n## Изначальное ишью (requirements)\n{issue_text[:12000]}"}
     ]
     if evidence.strip():
         content[0]["text"] += f"\n\n{evidence.strip()}"
+    is_vision = _is_vision_model(model)
     attached = 0
-    if ".vl" in model.lower() or "vl-" in model.lower():
+    if is_vision and attach_images:
         for shot in screenshots:
             data_url = image_data_url(shot)
             if data_url:
                 content.append({"type": "image_url", "image_url": {"url": data_url}})
                 attached += 1
-        if not attached:
-            content[0]["text"] += "\n\n(скриншоты не приложены: слишком тяжёлые)"
-    else:
+    digest_text = digest.strip()
+    if not attached:
+        # Единый блок «нет изображений -> оценивай по выжимке HTML»: раньше
+        # для текстовой модели и VL без скриншотов заголовок обещал выжимку
+        # ниже, но digest не передавался и не добавлялся (баг daily-ревью).
+        if not is_vision:
+            reason = "Скриншоты недоступны для этой текстовой модели"
+        elif not attach_images:
+            reason = "Скриншоты сняты: text-only повтор без изображений"
+        elif screenshots:
+            reason = "Скриншоты не приложены: слишком тяжёлые"
+        else:
+            reason = "Скриншоты не приложены: скриншотов нет"
         content[0]["text"] += (
-            "\n\n## Скриншоты недоступны для этой текстовой модели\n"
+            f"\n\n## {reason}\n"
             "Оценивай по выжимке HTML живой страницы ниже (title/заголовки/"
             "кнопки/ссылки/видимый текст):\n"
         )
+        if digest_text:
+            content[0]["text"] += digest_text
+        else:
+            content[0]["text"] += (
+                "(выжимка HTML недоступна: страница пуста или не получена)"
+            )
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
@@ -973,14 +1005,17 @@ def nvidia_vision_call(
         )
     print(
         f"[test-user] model={model} screenshots_attached={attached} "
+        f"text_only={int(not attached)} digest_chars={len(digest_text)} "
         f"finish_reason={finish!r} content_len={len(str(message.get('content') or ''))}",
         file=sys.stderr,
     )
     return str(message.get("content") or "")
 
 
-# Решение владельца 2026-12-22: все NVIDIA-модели харнеса заменены одной
+# Решение владельца 2026-12-22/23: все NVIDIA-модели харнеса заменены одной
 # Nemotron. Один id покрывает и vision (скриншоты), и текст (дайджест HTML).
+# Fallback — не другая модель, а text-only повтор той же модели после 503
+# на image_url (NVIDIA content safety screening, 2026-12-19).
 DEFAULT_MODEL_CHAIN = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 # Nemotron VL — reasoning-модель: при max_tokens=2048 всё съедало мышление
 # (finish_reason=length, content пустой). Даём запас.
@@ -990,6 +1025,160 @@ REVIEW_MAX_TOKENS = 6144
 # Канонические env-имена — HARNESS_REVIEW_*; имена из дизайна
 # (HARNESS_TEST_USER_*) принимаются как алиасы.
 NVIDIA_MODELS_URL = NVIDIA_URL.removesuffix("/chat/completions") + "/models"
+# Review-цепочка (порядок = приоритет попыток) живёт в fah.config.yml:
+# test_user.review_models; env HARNESS_TEST_USER_MODELS перебивает список,
+# HARNESS_TEST_USER_REVIEW_CONFIG — путь к конфигу. Нет списка/мусор в нём —
+# fallback на DEFAULT_MODEL_CHAIN (единственный литерал модели в коде).
+# Канон: в конфиге только Nemotron; чужие id — лишь явным env-override.
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "fah.config.yml"
+ENV_REVIEW_MODELS = "HARNESS_TEST_USER_MODELS"
+ENV_REVIEW_CONFIG = "HARNESS_TEST_USER_REVIEW_CONFIG"
+# Text-only повтор после 503 на запросе с картинками (NVIDIA content safety
+# screening 503 для image_url с 2026-12-19): test_user.review.image_fallback
+# в fah.config.yml (bool, default true) или env HARNESS_TEST_USER_IMAGE_FALLBACK;
+# пустой/мусорный env или конфиг -> дефолт (true).
+ENV_IMAGE_FALLBACK = "HARNESS_TEST_USER_IMAGE_FALLBACK"
+DEFAULT_IMAGE_FALLBACK = True
+_TRUE_VALUES = ("1", "true", "yes", "on")
+_FALSE_VALUES = ("0", "false", "no", "off")
+
+
+def _normalize_models(items: Iterable[str]) -> list[str]:
+    """Список моделей: strip, без пустых и дублей; порядок сохраняется."""
+    models: list[str] = []
+    for item in items:
+        model = str(item).strip()
+        if model and model not in models:
+            models.append(model)
+    return models
+
+
+def _split_models(raw: str) -> list[str]:
+    """CSV-строка моделей -> нормализованный список (порядок сохранён)."""
+    return _normalize_models(str(raw or "").split(","))
+
+
+def _load_yaml_document(path: Path) -> Any:
+    """fah.config.yml -> документ; битый/недоступный/без PyYAML -> None."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        import yaml  # type: ignore[import-not-found]  # optional in runtime
+    except Exception:  # noqa: BLE001 — без PyYAML конфиг недоступен, fallback
+        return None
+    try:
+        return yaml.safe_load(text)
+    except Exception:  # noqa: BLE001 — битый YAML = fallback на дефолт
+        return None
+
+
+def _review_models_from_config(path: Path) -> list[str]:
+    """test_user.review_models из fah.config.yml; пусто/мусор/битый YAML -> []."""
+    document = _load_yaml_document(path)
+    if not isinstance(document, Mapping):
+        return []
+    section = document.get("test_user")
+    if not isinstance(section, Mapping):
+        return []
+    raw = section.get("review_models")
+    if not isinstance(raw, list):
+        return []
+    if not all(isinstance(item, str) for item in raw):
+        return []  # мусор в списке -> весь список невалиден, fallback
+    return _normalize_models(raw)
+
+
+def _parse_bool(raw: Any) -> bool | None:
+    """bool/строка из конфига или env -> True/False; мусор -> None."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw) if raw in (0, 1) else None
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in _TRUE_VALUES:
+            return True
+        if value in _FALSE_VALUES:
+            return False
+    return None
+
+
+def _image_fallback_from_config(path: Path) -> bool | None:
+    """test_user.review.image_fallback из fah.config.yml; нет/мусор -> None.
+
+    Поддерживается и краткая форма test_user.image_fallback (на случай
+    будущей реструктуризации секции). Значение bool (или 0/1/строка
+    true/false/yes/no/on/off); всё остальное — мусор -> None (дефолт).
+    """
+    document = _load_yaml_document(path)
+    if not isinstance(document, Mapping):
+        return None
+    section = document.get("test_user")
+    if not isinstance(section, Mapping):
+        return None
+    review = section.get("review")
+    if isinstance(review, Mapping) and "image_fallback" in review:
+        return _parse_bool(review.get("image_fallback"))
+    if "image_fallback" in section:
+        return _parse_bool(section.get("image_fallback"))
+    return None
+
+
+def load_image_fallback(
+    *,
+    environ: Mapping[str, str] | None = None,
+    config_path: Path | str | None = None,
+) -> bool:
+    """Text-only повтор при 503 на запросе с картинками: env -> config -> default.
+
+    Приоритет: ``HARNESS_TEST_USER_IMAGE_FALLBACK`` (bool-строка) перебивает
+    всё; иначе ``test_user.review.image_fallback`` из fah.config.yml (путь
+    ``HARNESS_TEST_USER_REVIEW_CONFIG``); иначе ``DEFAULT_IMAGE_FALLBACK``
+    (true). Пустой env не перебивает конфиг; мусор в env/конфиге -> дефолт.
+    """
+    env = os.environ if environ is None else environ
+    env_value = _parse_bool(str(env.get(ENV_IMAGE_FALLBACK) or ""))
+    if env_value is not None:
+        return env_value
+    raw_path = (
+        str(config_path).strip()
+        if config_path is not None
+        else str(env.get(ENV_REVIEW_CONFIG) or "").strip()
+    )
+    config_value = _image_fallback_from_config(Path(raw_path or DEFAULT_CONFIG_PATH))
+    if config_value is not None:
+        return config_value
+    return DEFAULT_IMAGE_FALLBACK
+
+
+def load_review_models(
+    *,
+    environ: Mapping[str, str] | None = None,
+    config_path: Path | str | None = None,
+) -> list[str]:
+    """Review-цепочка test-user: env -> fah.config.yml -> DEFAULT_MODEL_CHAIN.
+
+    Приоритет источников: ``HARNESS_TEST_USER_MODELS`` (CSV) перебивает всё;
+    иначе ``test_user.review_models`` из fah.config.yml (путь можно задать
+    ``HARNESS_TEST_USER_REVIEW_CONFIG``); иначе существующий
+    ``DEFAULT_MODEL_CHAIN``. Пустой/недоступный/битый конфиг — не ошибка, а
+    fallback на дефолт; порядок моделей = порядок попыток.
+    """
+    env = os.environ if environ is None else environ
+    models = _split_models(str(env.get(ENV_REVIEW_MODELS) or ""))
+    if models:
+        return models
+    raw_path = (
+        str(config_path).strip()
+        if config_path is not None
+        else str(env.get(ENV_REVIEW_CONFIG) or "").strip()
+    )
+    models = _review_models_from_config(Path(raw_path or DEFAULT_CONFIG_PATH))
+    if models:
+        return models
+    return _split_models(DEFAULT_MODEL_CHAIN)
 
 
 def _env_number(names: tuple[str, ...], default: float, *, low: float, high: float) -> float:
@@ -1291,8 +1480,9 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
 
     Best-effort: 401/403 — fail-closed RuntimeError (вердикт всё равно
     невозможен); любой другой сбой (сеть/429/5xx/timeout/битый, недокачанный
-    или неожиданный по форме ответ, MemoryError/RecursionError) — одна строка
-    в лог и идём в цепочку: preflight никогда не роняет review.
+    или неожиданный по форме ответ, MemoryError/RecursionError, а также
+    пустой список advertised) — одна строка в лог и идём в цепочку:
+    preflight никогда не роняет review.
     """
     req = urllib.request.Request(
         NVIDIA_MODELS_URL,
@@ -1333,6 +1523,29 @@ def preflight_models(api_key: str, *, timeout: int = 10) -> set[str] | None:
     return advertised or None
 
 
+def _has_attachable_images(screenshots: Iterable[Path]) -> bool:
+    """Есть ли хоть один скриншот, который реально уйдёт в image_url.
+
+    Та же граница, что у ``image_data_url``: файл читаем, непустой и не
+    тяжелее MAX_IMAGE_BYTES. Несуществующие/битые пути не считаются.
+    """
+    for shot in screenshots:
+        try:
+            size = shot.stat().st_size
+        except OSError:
+            continue
+        if 0 < size <= MAX_IMAGE_BYTES:
+            return True
+    return False
+
+
+def _is_image_fallback_error(status: int | None, detail: str) -> bool:
+    """Повод для text-only повтора: HTTP 503 с картинками или content safety screening."""
+    if status == 503:
+        return True
+    return "content safety screening" in str(detail or "").lower()
+
+
 def review_with_fallback(
     api_key: str,
     *,
@@ -1345,6 +1558,7 @@ def review_with_fallback(
     is_valid: Any = None,
     budget_seconds: float | None = None,
     preflight: bool = False,
+    image_fallback: bool | None = None,
 ) -> tuple[str, str, list[str]]:
     """Цепочка моделей с retry/backoff и жёстким бюджетом времени.
 
@@ -1352,6 +1566,21 @@ def review_with_fallback(
     timeout/сеть) повторяются до REVIEW_ATTEMPTS раз с паузой
     ``_backoff_delay``; permanent (410/404, 400/422, 401/403) сразу переходят
     к следующей модели; пустой content/невалидный вердикт (is_valid) — тоже.
+
+    Digest HTML (``html_digest(html)``) передаётся в каждый вызов
+    ``nvidia_vision_call`` и попадает в текстовую часть, когда картинки не
+    приложены (текстовая модель, тяжёлые/отсутствующие скриншоты, text-only
+    повтор).
+
+    Image fallback (``image_fallback``; по умолчанию из
+    ``load_image_fallback()`` = env ``HARNESS_TEST_USER_IMAGE_FALLBACK`` ->
+    ``test_user.review.image_fallback`` -> true): если вызов С ПРИЛОЖЕННЫМИ
+    картинками падает HTTP 503 (включая «content safety screening», который
+    NVIDIA отдаёт на image_url с 2026-12-19) или ошибкой с этим текстом,
+    та же модель ОДИН раз вызывается повторно text-only (без image_url,
+    с HTML-дайджестом). Успешный text-only повтор возвращает вердикт и не
+    считается provider-сбоем для breaker'а; если и text-only упал — это
+    обычная ошибка (retry/backoff/breaker как раньше).
 
     Circuit breaker ведётся per model: provider-сбои (HTTP 5xx/timeout)
     считаются отдельно для каждой модели, и после ``REVIEW_BREAKER_THRESHOLD``
@@ -1364,22 +1593,152 @@ def review_with_fallback(
     исходы (429/410/401, сеть, пустой content, невалидный вердикт) сбрасывают
     streak только своей модели: endpoint ответил, значит провайдер жив.
     Проверки 401/403/4xx в half-open не ретраятся (ключ/запрос отвергнуты).
-    Каждая попытка логируется без ключей и тел ответов.
+    Preflight (``preflight=True``): если /v1/models вернул непустое множество
+    advertised, модели не из него вычёркиваются из цепи (порядок оставшихся
+    сохраняется); пустая после фильтра цепь — fail fast RuntimeError с
+    причиной (advertised/configured counts), без вызова провайдера. Если
+    preflight вернул None (сеть/HTTP-сбой/пустой ответ) — цепь идёт целиком
+    (fail-open). Каждая попытка логируется без ключей и тел ответов.
     """
     digest = html_digest(html) if html else ""
+    image_fallback = (
+        load_image_fallback() if image_fallback is None else bool(image_fallback)
+    )
     budget = float(REVIEW_CHAIN_BUDGET_SECONDS if budget_seconds is None else budget_seconds)
     started = _now()
     deadline = started + max(0.0, budget)
+
+    images_failed: set[str] = set()
+
+    def _call_model(model: str, timeout: int):
+        """Один логический вызов модели; text-only повтор после image-503.
+
+        Возвращает (content, error_info, error_exc): успех — error_info и
+        error_exc равны None; ошибка — error_info=(kind, status, detail) и
+        исключение для retry/backoff/breaker-логики вызывающего цикла. Для
+        упавшего text-only повтора возвращается именно его ошибка (обычный
+        retry/backoff/breaker, как для любого одиночного сбоя), а модель
+        запоминается в ``images_failed``: повторные попытки этой модели в
+        этом же вызове review идут сразу text-only (без второго image-503).
+        """
+        nonlocal attempts_total
+        call_kwargs = {
+            "prompt": prompt,
+            "issue_text": issue_text,
+            "evidence": evidence,
+            "digest": digest,
+            "model": model,
+        }
+        vision = _is_vision_model(model)
+        dropped = vision and model in images_failed
+        # Текстовая модель скриншоты не прикладывает (решает nvidia_vision_call);
+        # VL после снятия картинок получает пустой список и attach_images=False.
+        has_images = (
+            vision and not dropped and _has_attachable_images(screenshots)
+        )
+        try:
+            content = nvidia_vision_call(
+                api_key,
+                screenshots=[] if dropped else screenshots,
+                timeout=timeout,
+                attach_images=vision and not dropped,
+                **call_kwargs,
+            )
+            return content, None, None
+        except Exception as exc:  # noqa: BLE001 — классифицируем ниже
+            info = _classify_review_error(exc, extra_secrets=(api_key,))
+            kind, status, detail = info
+            if not (
+                image_fallback
+                and has_images
+                and _is_image_fallback_error(status, detail)
+            ):
+                return "", info, exc
+            status_label = f"HTTP {status}" if status is not None else "no HTTP status"
+            print(
+                redact(
+                    f"[test-user] review attempt model={model}: image request "
+                    f"failed ({kind}, {status_label}: {detail}); retrying same "
+                    "model ONCE text-only without images (HTML digest)"
+                ),
+                file=sys.stderr,
+            )
+            remaining = deadline - _now()  # остаток бюджета на text-only повтор
+            if remaining <= MIN_ATTEMPT_SECONDS:
+                print(
+                    f"[test-user] image fallback: no budget for text-only retry "
+                    f"model={model}",
+                    file=sys.stderr,
+                )
+                return "", info, exc
+            text_timeout = max(1, min(ATTEMPT_TIMEOUT_SECONDS, int(remaining)))
+            attempts_total += 1
+            try:
+                content = nvidia_vision_call(
+                    api_key,
+                    screenshots=[],
+                    timeout=text_timeout,
+                    attach_images=False,
+                    **call_kwargs,
+                )
+            except Exception as text_exc:  # noqa: BLE001 — классифицируем ниже
+                images_failed.add(model)
+                text_info = _classify_review_error(
+                    text_exc, extra_secrets=(api_key,)
+                )
+                text_kind, text_status, text_detail = text_info
+                text_status_label = (
+                    f"HTTP {text_status}" if text_status is not None else "no HTTP status"
+                )
+                print(
+                    redact(
+                        f"[test-user] review attempt model={model} text-only "
+                        f"retry failed -> {text_detail} ({text_kind}, "
+                        f"{text_status_label})"
+                    ),
+                    file=sys.stderr,
+                )
+                return "", text_info, text_exc
+            print(
+                redact(
+                    f"[test-user] review attempt model={model} text-only retry "
+                    "succeeded (images not used, HTML digest used)"
+                ),
+                file=sys.stderr,
+            )
+            return content, None, None
     if preflight:
         advertised = preflight_models(api_key)
-        if advertised:
-            for model in models:
-                model = model.strip()
-                if model and model not in advertised:
-                    print(
-                        f"[test-user] preflight: model={model} not advertised by /v1/models",
-                        file=sys.stderr,
+        # preflight_models отдаёт None при сетевом сбое и на пустом/битом
+        # ответе — тогда цепь идёт целиком (fail-open, как раньше). Непустое
+        # множество advertised — источник истины: необъявленные модели
+        # вычёркиваем, чтобы не жечь breaker детерминированными 503/404.
+        configured = [m.strip() for m in models if m.strip()]
+        if advertised and configured:
+            kept = [m for m in configured if m in advertised]
+            pruned: list[str] = []
+            for model in configured:
+                if model not in advertised and model not in pruned:
+                    pruned.append(model)
+            if pruned:
+                print(
+                    redact(
+                        f"[test-user] preflight: pruned {len(pruned)} model(s) not "
+                        f"advertised by /v1/models: {', '.join(pruned)}"
+                    ),
+                    file=sys.stderr,
+                )
+            if not kept:
+                raise RuntimeError(
+                    redact(
+                        "preflight: no configured review model is advertised by "
+                        f"/v1/models (advertised={len(advertised)}, "
+                        f"configured={len(configured)}: "
+                        f"{', '.join(configured) or 'none'}); update "
+                        "test_user.review_models or HARNESS_TEST_USER_MODELS"
                     )
+                )
+            models = kept
     errors: list[str] = []
     retired: set[str] = set()
     key_rejected = False
@@ -1459,20 +1818,10 @@ def review_with_fallback(
             timeout = max(1, min(ATTEMPT_TIMEOUT_SECONDS, int(remaining)))
             attempt_started = _now()
             attempts_total += 1
-            try:
-                content = nvidia_vision_call(
-                    api_key,
-                    prompt=prompt,
-                    issue_text=issue_text,
-                    screenshots=screenshots,
-                    evidence=evidence,
-                    model=model,
-                    timeout=timeout,
-                )
-            except Exception as exc:  # noqa: BLE001 — классифицируем ниже
-                kind, status, detail = _classify_review_error(
-                    exc, extra_secrets=(api_key,)
-                )
+            content, error_info, exc = _call_model(model, timeout)
+            if error_info is not None:
+                assert exc is not None
+                kind, status, detail = error_info
                 elapsed = _now() - attempt_started
                 print(
                     f"[test-user] review attempt model={model} "
@@ -1606,20 +1955,10 @@ def review_with_fallback(
             attempt_started = _now()
             attempts_total += 1
             half_open_attempts += 1
-            try:
-                content = nvidia_vision_call(
-                    api_key,
-                    prompt=prompt,
-                    issue_text=issue_text,
-                    screenshots=screenshots,
-                    evidence=evidence,
-                    model=model,
-                    timeout=timeout,
-                )
-            except Exception as exc:  # noqa: BLE001 — классифицируем ниже
-                kind, status, detail = _classify_review_error(
-                    exc, extra_secrets=(api_key,)
-                )
+            content, error_info, exc = _call_model(model, timeout)
+            if error_info is not None:
+                assert exc is not None
+                kind, status, detail = error_info
                 attempt_elapsed = _now() - attempt_started
                 print(
                     f"[test-user] review attempt model={model} half-open "
@@ -3863,8 +4202,8 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
-    models = models_env.split(",")
+    models = load_review_models()
+    image_fallback = load_image_fallback()
     attempt_errors: list[str] = []
     try:
         raw, model_used, attempt_errors = review_with_fallback(
@@ -3877,6 +4216,7 @@ def main(argv: list[str] | None = None) -> int:
             evidence=evidence,
             is_valid=verdict_is_parseable,
             preflight=PREFLIGHT_ENABLED,
+            image_fallback=image_fallback,
         )
     except RuntimeError as exc:
         message = redact(str(exc))

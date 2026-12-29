@@ -74,6 +74,24 @@ providers:
 # TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS, TEST_USER_SCHEME_MIN_EVIDENCE_STEPS.
 # Мусор в секции/env — ошибка (fail-closed).
 test_user:
+  # Review-цепочка scripts/test_user.py: порядок = порядок попыток.
+  # Канон владельца 2026-12-22/23: одна Nemotron (vision + текст через
+  # HTML-дайджест). Другие модели в дефолт не добавляются; чужой id может
+  # прийти только явным env-override HARNESS_TEST_USER_MODELS (CSV).
+  # Preflight сверяет список с GET /v1/models и вычёркивает необъявленные
+  # модели; если не осталось ни одной — fail fast с причиной (не 503×N).
+  # Env-override: HARNESS_TEST_USER_MODELS (CSV перебивает список),
+  # HARNESS_TEST_USER_REVIEW_CONFIG (путь к этому файлу). Пустой/битый
+  # список здесь — fallback на DEFAULT_MODEL_CHAIN в коде (та же Nemotron).
+  review_models:
+    - nvidia/nemotron-3.5-super-vl-120b-a12b
+  review:
+    # Text-only повтор той же модели после HTTP 503 на запросе с картинками
+    # (NVIDIA content safety screening 503 для image_url с 2026-12-19):
+    # один повтор без image_url, с HTML-дайджестом; успех не открывает
+    # breaker. Env-override: HARNESS_TEST_USER_IMAGE_FALLBACK (1/0/true/false);
+    # пустой/мусорный env или значение -> default true.
+    image_fallback: true
   harness2:
     enabled: true
     parallel: true
