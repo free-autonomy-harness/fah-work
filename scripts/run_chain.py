@@ -2666,8 +2666,23 @@ def export_harness_state(workspace: Path, out_dir: Path) -> bool:
         )
     except OSError:
         return False
+    # Битый/не-объектный JSON (в т.ч. обрезанный по лимиту) не экспортируем:
+    # core прочитает его как доменную ошибку, а fail-closed должен остаться
+    # «state не прислан», а не «state повреждён».
     try:
-        _write_out_text(out_dir / HARNESS_STATE_FILE, redact(text))
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    redacted = redact(text)
+    try:
+        if not isinstance(json.loads(redacted), dict):
+            return False
+    except (ValueError, RecursionError):
+        return False
+    try:
+        _write_out_text(out_dir / HARNESS_STATE_FILE, redacted)
     except OSError:
         return False
     return True
@@ -4141,15 +4156,6 @@ def run_harness2(
     patch_path.unlink(missing_ok=True)
     if publishable and final_patch is not None and final_patch.is_file():
         _copy_out_file(final_patch, patch_path)
-        # State берём ТОЛЬКО из workspace-источника финального патча
-        # (кандидат A/B или assembler): чужой state молча не подменяем.
-        if selection["final_patch_source"] == "assembler":
-            state_workspace = assembler_workspace
-        else:
-            state_workspace = workspace.parent / (
-                f"{workspace.name}-harness2-{selection['final_patch_source']}"
-            )
-        export_harness_state(state_workspace, out_dir)
         meta.update(
             {
                 "status": "success",
@@ -4226,6 +4232,17 @@ def run_harness2(
     if enforce_budget_abort(meta, patch_path, skipped=budget_missed):
         meta["harness2"]["budget_abort"] = True
     if meta["status"] == "success":
+        # State берём ТОЛЬКО из workspace-источника финального патча
+        # (кандидат A/B или assembler): чужой state молча не подменяем.
+        # Assembler-промпт может не просить harness-state.json — тогда файла
+        # нет, и state остаётся отсутствующим (fail-closed).
+        if selection["final_patch_source"] == "assembler":
+            state_workspace = assembler_workspace
+        else:
+            state_workspace = workspace.parent / (
+                f"{workspace.name}-harness2-{selection['final_patch_source']}"
+            )
+        export_harness_state(state_workspace, out_dir)
         winner_entry = next(
             (
                 entry

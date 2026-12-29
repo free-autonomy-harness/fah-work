@@ -882,6 +882,99 @@ class Harness2Test(unittest.TestCase):
             [(row["name"], row["ok"]) for row in assembler_verify], [("tests", True)]
         )
 
+    # ------------------------------------------- harness-state.json artifact export
+    def test_state_exported_from_assembler_workspace_own_version(self) -> None:
+        """own_version: state берётся из workspace assembler'а, не кандидатов."""
+        def fake(route_cfg, *, prompt, base, workspace, out_dir, **kwargs):
+            workspace = Path(workspace)
+            if not workspace.exists():
+                run_chain.reset_workspace(base, workspace)
+            name = route_cfg["name"]
+            if "Harness² assembler" in prompt:
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: own_version\nown version\n", encoding="utf-8"
+                )
+                (workspace / "own.txt").write_text("own result\n", encoding="utf-8")
+                (workspace / "harness-state.json").write_text(
+                    json.dumps({"iteration": 2, "finished": True, "summary": "assembled"}),
+                    encoding="utf-8",
+                )
+            else:
+                (workspace / f"{name}.txt").write_text(f"work by {name}\n", encoding="utf-8")
+                (workspace / "harness-state.json").write_text(
+                    json.dumps({"iteration": 1, "finished": False, "summary": f"cand {name}"}),
+                    encoding="utf-8",
+                )
+            return {"route": name, "exit": 0, "error": None}
+
+        self.assertEqual(self.run_main(fake), 0)
+        meta = self.read_meta()
+        self.assertEqual(meta["harness2"]["final_patch_source"], "assembler")
+        state = json.loads((self.out / "harness-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["summary"], "assembled")
+        self.assertIs(state["finished"], True)
+        self.assertNotIn("harness-state.json", (self.out / "patch.diff").read_text(encoding="utf-8"))
+
+    def test_state_exported_from_candidate_workspace_fallback(self) -> None:
+        """fallback на кандидата: state из workspace победившего кандидата A."""
+        def fake(route_cfg, *, prompt, base, workspace, out_dir, **kwargs):
+            workspace = Path(workspace)
+            if not workspace.exists():
+                run_chain.reset_workspace(base, workspace)
+            name = route_cfg["name"]
+            if "Harness² assembler" in prompt:
+                # Невалидное решение -> детерминированный fallback на кандидата.
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: own_version\n", encoding="utf-8"
+                )
+                # Пустой патч assembler'а -> own_version не принимается.
+            else:
+                (workspace / f"{name}.txt").write_text(f"work by {name}\n", encoding="utf-8")
+                (workspace / "harness-state.json").write_text(
+                    json.dumps(
+                        {
+                            "iteration": 1,
+                            "finished": name == "cand-a",
+                            "summary": f"cand {name}",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return {"route": name, "exit": 0, "error": None}
+
+        self.assertEqual(self.run_main(fake), 0)
+        meta = self.read_meta()
+        source = meta["harness2"]["final_patch_source"]
+        self.assertIn(source, ("A", "B"))
+        state = json.loads((self.out / "harness-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["summary"], f"cand {'cand-a' if source == 'A' else 'cand-b'}")
+
+    def test_assembler_without_state_does_not_borrow_candidate_state(self) -> None:
+        """Assembler может не писать harness-state.json — чужой state не подставляем."""
+        def fake(route_cfg, *, prompt, base, workspace, out_dir, **kwargs):
+            workspace = Path(workspace)
+            if not workspace.exists():
+                run_chain.reset_workspace(base, workspace)
+            name = route_cfg["name"]
+            if "Harness² assembler" in prompt:
+                (workspace / run_chain.HARNESS2_DECISION_FILE).write_text(
+                    "DECISION: own_version\nown version\n", encoding="utf-8"
+                )
+                (workspace / "own.txt").write_text("own result\n", encoding="utf-8")
+                # harness-state.json assembler намеренно не пишет.
+            else:
+                (workspace / f"{name}.txt").write_text(f"work by {name}\n", encoding="utf-8")
+                (workspace / "harness-state.json").write_text(
+                    json.dumps({"finished": True, "summary": f"cand {name}"}),
+                    encoding="utf-8",
+                )
+            return {"route": name, "exit": 0, "error": None}
+
+        self.assertEqual(self.run_main(fake), 0)
+        meta = self.read_meta()
+        self.assertEqual(meta["harness2"]["final_patch_source"], "assembler")
+        self.assertFalse((self.out / "harness-state.json").exists())
+
     # ------------------------------------------------------------- report
     def test_candidate_report_is_invoked_when_configured(self) -> None:
         report = self.root / "candidate_report_stub.py"
