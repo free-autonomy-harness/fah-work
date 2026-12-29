@@ -2214,6 +2214,7 @@ class SpecMergeTest(unittest.TestCase):
             manage_repo="o/manage",
             target_repo="o/sandbox",
             pr_number=42,
+            head_sha="a" * 40,
         )
         self.assertTrue(result["dispatched"])
         method, path, data = calls[0]
@@ -2222,7 +2223,30 @@ class SpecMergeTest(unittest.TestCase):
             path,
             "/repos/o/manage/actions/workflows/spec-merge.yml/dispatches",
         )
-        self.assertEqual(data["inputs"], {"repo": "o/sandbox", "pr": "42"})
+        self.assertEqual(
+            data["inputs"],
+            {"repo": "o/sandbox", "pr": "42", "head_sha": "a" * 40},
+        )
+
+    def test_dispatch_spec_merge_rejects_bad_head_sha(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class GH:
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                return {}
+
+        for bad in ("", "abc", "A" * 40, "g" * 40, "a" * 39, "a" * 41):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    tu.dispatch_spec_merge(
+                        GH(),  # type: ignore[arg-type]
+                        manage_repo="o/manage",
+                        target_repo="o/sandbox",
+                        pr_number=42,
+                        head_sha=bad,
+                    )
+        self.assertEqual(calls, [])
 
     def test_wait_pr_merged_returns_merged_state(self) -> None:
         class GH:
