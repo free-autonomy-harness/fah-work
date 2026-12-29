@@ -89,8 +89,9 @@ class RedirectAuthTest(unittest.TestCase):
                 pass
 
         tut.API_BASE = f"http://127.0.0.1:{self._serve(Redirector)}"
-        with self.assertRaises(tut.urllib.error.HTTPError):
+        with self.assertRaises(tut.urllib.error.HTTPError) as ctx:
             tut.fetch_issue("o/core", 13, SECRET)
+        ctx.exception.close()
         self.assertEqual(leaked, [])
 
     def test_same_origin_redirect_keeps_auth(self) -> None:
@@ -178,6 +179,65 @@ class RedirectAuthTest(unittest.TestCase):
             self.assertFalse((Path(tmp) / "task.txt").exists())
             self.assertNotIn(SECRET, stderr.getvalue())
             self.assertIn("fail-soft", stderr.getvalue())
+
+    def test_broken_port_redirect_is_not_same_origin(self) -> None:
+        self.assertFalse(tut._same_origin("http://127.0.0.1:80/x", "http://127.0.0.1:bad/x"))
+        self.assertFalse(tut._same_origin("http://127.0.0.1:bad/x", "http://127.0.0.1:80/x"))
+        self.assertFalse(tut._same_origin("http://127.0.0.1:80/x", "http://127.0.0.1:99999/x"))
+
+        class BadLocation(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:bad/x")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        tut.API_BASE = f"http://127.0.0.1:{self._serve(BadLocation)}"
+        with self.assertRaises(tut.urllib.error.HTTPError) as ctx:
+            tut.fetch_issue("o/core", 13, SECRET)
+        ctx.exception.close()
+
+
+class ReadLimitedFallbackTest(unittest.TestCase):
+    """_read_limited: объект без read(size) читается один раз, но с лимитом."""
+
+    class _NoArgResponse:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self.calls = 0
+
+        def read(self) -> bytes:
+            self.calls += 1
+            return self._payload
+
+    def test_no_arg_read_within_limit_ok(self) -> None:
+        resp = self._NoArgResponse(b'{"title": "T"}')
+        self.assertEqual(tut._read_limited(resp, 100), b'{"title": "T"}')
+        self.assertEqual(resp.calls, 1)
+
+    def test_no_arg_read_over_limit_raises(self) -> None:
+        resp = self._NoArgResponse(b"x" * 101)
+        with self.assertRaises(ValueError):
+            tut._read_limited(resp, 100)
+        self.assertEqual(resp.calls, 1)
+
+    def test_sized_read_chunks_over_limit_raises(self) -> None:
+        class _Stream:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = payload
+
+            def read(self, size: int = -1) -> bytes:
+                if size < 0:
+                    out, self._buf = self._buf, b""
+                    return out
+                out, self._buf = self._buf[:size], self._buf[size:]
+                return out
+
+        self.assertEqual(tut._read_limited(_Stream(b"abc"), 3), b"abc")
+        with self.assertRaises(ValueError):
+            tut._read_limited(_Stream(b"abcd"), 3)
 
 
 if __name__ == "__main__":

@@ -46,13 +46,15 @@ def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:
-    a = urllib.parse.urlsplit(url_a)
-    b = urllib.parse.urlsplit(url_b)
-    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
-        b.scheme.lower(),
-        (b.hostname or "").lower(),
-        _effective_port(b),
-    )
+    try:
+        a = urllib.parse.urlsplit(url_a)
+        b = urllib.parse.urlsplit(url_b)
+        a_origin = (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a))
+        b_origin = (b.scheme.lower(), (b.hostname or "").lower(), _effective_port(b))
+    except ValueError:
+        # Битый URL/порт в Location — fail-closed: не same-origin.
+        return False
+    return a_origin == b_origin
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -83,12 +85,23 @@ def _read_limited(resp: Any, limit: int) -> bytes:
         if declared_int is not None and declared_int > limit:
             raise ValueError(f"GitHub API response exceeds {limit} bytes")
     try:
-        raw = resp.read(limit + 1)
+        chunk = resp.read(min(1 << 20, limit + 1))
     except TypeError:
+        # Объект без read(size) (фейк/старый поток): одно чтение, но размер
+        # всё равно проверяется — гигантский ответ даёт ValueError.
         raw = resp.read()
-    if len(raw) > limit:
-        raise ValueError(f"GitHub API response exceeds {limit} bytes")
-    return raw
+        if len(raw) > limit:
+            raise ValueError(f"GitHub API response exceeds {limit} bytes")
+        return raw
+    chunks: list[bytes] = []
+    total = 0
+    while chunk:
+        total += len(chunk)
+        if total > limit:
+            raise ValueError(f"GitHub API response exceeds {limit} bytes")
+        chunks.append(chunk)
+        chunk = resp.read(min(1 << 20, limit + 1 - total))
+    return b"".join(chunks)
 
 
 def issue_task_text(issue: Mapping[str, Any]) -> str:
