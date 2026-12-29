@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,6 +32,63 @@ TASK_NAME = "task.txt"
 ISSUE_JSON_NAME = "issue.json"
 API_BASE = "https://api.github.com"
 USER_AGENT = "harness-test-user/1.0"
+MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
+
+
+def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
+    if parts.port is not None:
+        return parts.port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    a = urllib.parse.urlsplit(url_a)
+    b = urllib.parse.urlsplit(url_b)
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+
+
+def _open(request: urllib.request.Request, timeout: int):
+    return _OPENER.open(request, timeout=timeout)
+
+
+def _read_limited(resp: Any, limit: int) -> bytes:
+    """Прочитать ответ не больше limit байт: гигантский ответ — ValueError."""
+    headers = getattr(resp, "headers", None)
+    declared = headers.get("Content-Length") if headers is not None else None
+    if declared is not None:
+        try:
+            declared_int = int(declared)
+        except (TypeError, ValueError):
+            declared_int = None
+        if declared_int is not None and declared_int > limit:
+            raise ValueError(f"GitHub API response exceeds {limit} bytes")
+    try:
+        raw = resp.read(limit + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > limit:
+        raise ValueError(f"GitHub API response exceeds {limit} bytes")
+    return raw
 
 
 def issue_task_text(issue: Mapping[str, Any]) -> str:
@@ -82,9 +140,9 @@ def fetch_issue(
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or _open
     with open_fn(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read())
+        payload = json.loads(_read_limited(resp, MAX_HTTP_BODY_BYTES))
     if not isinstance(payload, dict):
         raise ValueError("issue response is not an object")
     return payload
