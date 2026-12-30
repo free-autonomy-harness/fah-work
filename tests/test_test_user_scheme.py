@@ -171,16 +171,40 @@ class ParseSectionTest(unittest.TestCase):
         assert config is not None
         return config
 
-    def test_real_repo_config_parses_disabled_by_default(self) -> None:
+    def test_real_repo_config_parses_enabled(self) -> None:
+        # Схема A/B/C включена в fah.config.yml по умолчанию: daily
+        # browser-probe идёт A/B/C, opt-out — конфиг/ env TEST_USER_SCHEME=0.
         config = tus.load_config(env={})
         self.assertIsNotNone(config)
-        self.assertFalse(config.enabled)
+        self.assertTrue(config.enabled)
         self.assertEqual([c.name for c in config.candidates], ["A", "B"])
         self.assertEqual([c.strategy for c in config.candidates], ["explore", "goal"])
         self.assertFalse(config.candidates[0].knows_task)
         self.assertTrue(config.candidates[1].knows_task)
         # Модели маршрутов резолвятся из model_chain*.json.
         self.assertTrue(tus.resolve_model_route(config.candidates[0].model_route))
+
+    def test_empty_env_var_means_not_set_config_wins(self) -> None:
+        # Workflow передаёт TEST_USER_SCHEME: ${{ vars.TEST_USER_SCHEME }}:
+        # пустая/пробельная переменная (var не задана) не должен перебивать
+        # enabled=true из конфига; непустой мусор — fail-closed.
+        with mock.patch.dict(os.environ, {"TEST_USER_SCHEME": ""}):
+            config = tus.load_config()
+        self.assertIsNotNone(config)
+        self.assertTrue(config.enabled)
+        for empty in ("", "   ", "\t"):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as tmp:
+                path = write_config(Path(tmp) / "fah.config.yml", valid_section(enabled=True))
+                config = tus.load_config(path, env={"TEST_USER_SCHEME": empty})
+                assert config is not None
+                self.assertTrue(config.enabled)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp) / "fah.config.yml", valid_section(enabled=True))
+            config = tus.load_config(path, env={"TEST_USER_SCHEME": " 0 "})
+            assert config is not None
+            self.assertFalse(config.enabled)  # явный opt-out перебивает конфиг
+            with self.assertRaises(tus.SchemeError):
+                tus.load_config(path, env={"TEST_USER_SCHEME": "maybe"})
 
     def test_missing_section_means_disabled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -915,6 +939,55 @@ class CliSchemeHookTest(unittest.TestCase):
                     )
                 )
                 self.assertEqual(manifest["allowed_url_prefixes"], [prefix], role)
+
+    def test_cli_uses_repo_config_scheme_by_default(self) -> None:
+        """Daily: env var пустая, конфиг репо enabled=true → CLI идёт A/B/C."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            strategies: list[str] = []
+
+            def fake_model(api_key, *, model, timeout, stream, allowed_prefixes,
+                           prompt_strategy="default", task_text=None, context=""):
+                strategies.append(prompt_strategy)
+                decisions = {
+                    "explore": [{"action": "stop", "reason": "A ok"}],
+                    "goal": [{"action": "stop", "reason": "B ok"}],
+                    "verify": [{"action": "stop", "reason": "C ok"}],
+                }[prompt_strategy]
+                final = (
+                    json.dumps({"confirmed": [], "unconfirmed": [], "rationale": "ok"})
+                    if prompt_strategy == "verify"
+                    else ""
+                )
+                return ScriptedModel(decisions, final)
+
+            stdout = io.StringIO()
+            env = os.environ.copy()
+            env.pop("TEST_USER_SCHEME_CONFIG", None)
+            env.pop("TEST_USER_SCHEME", None)
+            env.pop("TEST_USER_TASK", None)
+            env["NVIDIA_API_KEY"] = SECRET
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(tub, "PlaywrightDriver", side_effect=lambda: FakeDriver()),
+                mock.patch.object(tub, "NvidiaDecisionModel", side_effect=fake_model),
+                contextlib.redirect_stdout(stdout),
+            ):
+                rc = tub.main(
+                    [
+                        "--live-url",
+                        FAIN_URL,
+                        "--task-text",
+                        TASK,
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0, stdout.getvalue())
+            summary = json.loads(stdout.getvalue().strip().splitlines()[-1])
+            self.assertEqual(summary["scheme"], "harness2")
+            self.assertEqual(sorted(strategies), ["explore", "goal", "verify"])
+            self.assertTrue((out_dir / "harness2" / "scheme-report.json").is_file())
 
     def test_enabled_scheme_without_task_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -64,14 +64,18 @@ providers:
 # A — «голый» (свободное исследование без задания), B — знает начальное
 # задание (цель), C (ассемблер) — свой браузерный сеанс проверки спорных
 # мест A и B + итог {confirmed, unconfirmed, rationale} (fail-closed).
-# Включена=false по умолчанию: test_user_browser.py идёт прежним одиночным
-# сеансом байт-в-байт. Env-override: TEST_USER_SCHEME=1, TEST_USER_SCHEME_CONFIG
-# (путь к этому файлу), TEST_USER_SCHEME_PARALLEL, TEST_USER_SCHEME_*_TIMEOUT_SECONDS,
-# TEST_USER_SCHEME_MAX_STEPS, TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS,
-# TEST_USER_SCHEME_MIN_EVIDENCE_STEPS. Мусор в секции/env — ошибка (fail-closed).
+# Включена=true по умолчанию (владелец 2026-12-23): ежедневный browser-probe
+# test-user идёт схемой A/B/C, а не прежним одиночным сеансом. Это
+# конфиг-драйвен: opt-out — enabled: false здесь или env TEST_USER_SCHEME=0
+# (например, workflow var TEST_USER_SCHEME=0); пустой env не перебивает
+# конфиг, непустой мусор — fail-closed. Env-override: TEST_USER_SCHEME=1/0,
+# TEST_USER_SCHEME_CONFIG (путь к этому файлу), TEST_USER_SCHEME_PARALLEL,
+# TEST_USER_SCHEME_*_TIMEOUT_SECONDS, TEST_USER_SCHEME_MAX_STEPS,
+# TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS, TEST_USER_SCHEME_MIN_EVIDENCE_STEPS.
+# Мусор в секции/env — ошибка (fail-closed).
 test_user:
   harness2:
-    enabled: false
+    enabled: true
     parallel: true
     candidate_timeout_seconds: 1800
     assembler_timeout_seconds: 1800

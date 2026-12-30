@@ -111,8 +111,14 @@ Env-override: `TEST_USER_SCHEME` (1/0), `TEST_USER_SCHEME_CONFIG`,
 `TEST_USER_SCHEME_PARALLEL`, `TEST_USER_SCHEME_CANDIDATE_TIMEOUT_SECONDS`,
 `TEST_USER_SCHEME_ASSEMBLER_TIMEOUT_SECONDS`, `TEST_USER_SCHEME_MAX_STEPS`,
 `TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS`, `TEST_USER_SCHEME_MIN_EVIDENCE_STEPS`.
-Мусор в секции/env — fail-closed ошибка (`source=config`). `enabled: false`
-или отсутствие секции — прежний одиночный сеанс байт-в-байт.
+Схема включена по умолчанию в `fah.config.yml` (`test_user.harness2.enabled:
+true`): ежедневный browser-probe test-user идёт A/B/C, а не прежним одиночным
+сеансом. Opt-out: `enabled: false` в конфиге или env `TEST_USER_SCHEME=0`
+(workflow var `TEST_USER_SCHEME` — override; пустой/не заданный var конфиг не
+перебивает, непустой мусор — fail-closed). `enabled: false` или отсутствие
+секции — прежний одиночный сеанс байт-в-байт. Env-override применяется поверх
+валидного конфига (пустое значение = «не задано»). Мусор в секции/env —
+fail-closed ошибка (`source=config`).
 
 Артефакты схемы: `out/harness2/A|B|C/` (манифест/трасса/скриншоты каждого
 сеанса), `out/harness2/scheme-report.json` (сводка: confirmed/unconfirmed/
