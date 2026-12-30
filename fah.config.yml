@@ -141,3 +141,7 @@ test_user:
       model_route: nemotron-super-vl-nvidia
     confirmation:
       min_evidence_steps: 1
+    # phase 3: публикация confirmed-находок в test-user-findings.json
+    # (действует только при enabled: true; daily-шаг пока не подключается).
+    publish:
+      write_findings: true

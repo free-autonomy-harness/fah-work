@@ -1055,5 +1055,250 @@ class Phase2DisputedSpotsTest(unittest.TestCase):
         )
 
 
+class Phase3PublishConfigTest(unittest.TestCase):
+    def _parse(self, section) -> tuh.Harness2Config:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp) / "fah.config.yml", section)
+            config = tuh.load_config(path, env={})
+        assert config is not None
+        return config
+
+    def test_publish_defaults_true_and_explicit_false(self) -> None:
+        self.assertTrue(self._parse(valid_section()).publish.write_findings)
+        self.assertTrue(self._parse(phase2_section()).publish.write_findings)
+        config = self._parse(phase2_section(publish={"write_findings": False}))
+        self.assertFalse(config.publish.write_findings)
+        config = self._parse(phase2_section(publish={"write_findings": True}))
+        self.assertTrue(config.publish.write_findings)
+
+    def test_bad_publish_fails_closed(self) -> None:
+        for section in (
+            phase2_section(publish="yes"),
+            phase2_section(publish={}),
+            phase2_section(publish={"write_findings": "true"}),
+            phase2_section(publish={"write_findings": True, "extra": 1}),
+        ):
+            with self.subTest(section=section):
+                with self.assertRaises(tuh.Harness2Error) as ctx:
+                    self._parse(section)
+                self.assertEqual(ctx.exception.source, "config")
+
+    def test_repo_config_has_publish_true_and_stays_disabled(self) -> None:
+        config = tuh.load_config(env={})
+        assert config is not None
+        self.assertFalse(config.enabled)
+        self.assertTrue(config.publish.write_findings)
+
+
+class Phase3FindingsTest(unittest.TestCase):
+    def _run(self, *, section_overrides: dict | None = None, scripts: dict | None = None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name) / "out"
+        overrides = dict(section_overrides or {})
+        overrides["confirmation"] = {"min_evidence_steps": 1}
+        config = tuh.parse_section(phase2_section(**overrides))
+        scripts = scripts or {
+            "explore": [{"action": "scroll", "target": "10", "reason": "A: непонятно меню"}],
+            "goal": [{"action": "click", "target": "text=Settings", "reason": "B: Settings понятно, работает"}],
+            "verify": [{"action": "scroll", "target": "10", "reason": "a: непонятно   меню"}],
+        }
+
+        def model_factory(spec, task_text, model, prefixes, timeout, context=""):
+            return ScriptedModel(
+                [*scripts.get(spec.strategy, []), {"action": "stop", "reason": "stop"}]
+            )
+
+        report = tuh.run_harness2(
+            config=config,
+            base_url=BASE_URL,
+            task_text=TASK,
+            out_dir=out_dir,
+            task_source="task_file",
+            driver_factory=lambda: FakeDriver(),
+            model_factory=model_factory,
+        )
+        return out_dir, report
+
+    def test_findings_written_with_schema_and_stable_id(self) -> None:
+        out_dir, report = self._run()
+        self.assertTrue(report["ok"], report)
+        path = out_dir / tuh.FINDINGS_NAME
+        self.assertTrue(path.is_file())
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], "test-user-findings/v1")
+        for field in ("generated_at", "base_url", "task_source", "findings", "unconfirmed_count"):
+            self.assertIn(field, doc)
+        self.assertEqual(doc["base_url"], BASE_URL)
+        self.assertEqual(doc["task_source"], "task_file")
+        self.assertEqual(doc["unconfirmed_count"], len(report["unconfirmed_findings"]))
+        self.assertEqual(len(doc["findings"]), len(report["verified_findings"]))
+        item = next(
+            f for f in doc["findings"] if f["source"] == "A" and f["kind"] == "unclear"
+        )
+        for finding in doc["findings"]:
+            self.assertEqual(
+                set(finding),
+                {
+                    "id", "source", "kind", "detail", "evidence_steps",
+                    "url", "confirmed_by_C", "first_seen_step",
+                },
+            )
+            self.assertTrue(finding["confirmed_by_C"])
+        self.assertEqual(item["source"], "A")
+        self.assertEqual(item["kind"], "unclear")
+        self.assertEqual(item["detail"], "A: непонятно меню")
+        self.assertTrue(item["confirmed_by_C"])
+        self.assertGreaterEqual(item["evidence_steps"], 1)
+        self.assertEqual(item["id"], tuh.finding_fingerprint_id("unclear", "A: непонятно меню", item["url"]))
+        # Тот же запуск в другом out-dir → тот же id (стабильность).
+        out_dir2, _report2 = self._run()
+        doc2 = json.loads((out_dir2 / tuh.FINDINGS_NAME).read_text(encoding="utf-8"))
+        self.assertIn(item["id"], {f["id"] for f in doc2["findings"]})
+        # Нормализация kind/detail/url не влияет на id.
+        self.assertEqual(
+            tuh.finding_fingerprint_id(" Unclear ", "A:  непонятно\tменю", item["url"]),
+            item["id"],
+        )
+
+    def test_findings_not_written_when_write_findings_false(self) -> None:
+        out_dir, report = self._run(section_overrides={"publish": {"write_findings": False}})
+        self.assertTrue(report["ok"], report)
+        self.assertFalse((out_dir / tuh.FINDINGS_NAME).exists())
+        self.assertTrue((out_dir / tuh.REPORT_NAME).is_file())
+
+    def test_findings_not_written_when_disabled(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = write_config(Path(tmp.name) / "fah.config.yml", phase2_section(enabled=False))
+        out_dir = Path(tmp.name) / "out"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = tuh.main(["--out-dir", str(out_dir), "--config", str(cfg)])
+        self.assertEqual(rc, 0)
+        self.assertFalse((out_dir / tuh.FINDINGS_NAME).exists())
+        self.assertTrue((out_dir / tuh.REPORT_NAME).is_file())
+
+    def test_findings_not_written_in_phase1_mode_without_c(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name) / "out"
+        report = tuh.run_harness2(
+            config=tuh.parse_section(valid_section()),
+            base_url=BASE_URL,
+            task_text=TASK,
+            out_dir=out_dir,
+            driver_factory=lambda: FakeDriver(),
+            model_factory=lambda spec, task, model, prefixes, timeout: ScriptedModel(
+                [{"action": "scroll", "target": "10", "reason": "x"}]
+            ),
+        )
+        self.assertEqual(report["verified_findings"], [])
+        path = out_dir / tuh.FINDINGS_NAME
+        self.assertTrue(path.is_file())
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["findings"], [])
+        self.assertEqual(doc["unconfirmed_count"], 0)
+
+    def test_atomic_overwrite_oversize_existing_is_clean_error_and_kept(self) -> None:
+        out_dir, _report = self._run()
+        path = out_dir / tuh.FINDINGS_NAME
+        old = path.read_bytes()
+        big = b"X" * (tuh.MAX_FINDINGS_BYTES + 1)
+        path.write_bytes(big)
+        with self.assertRaises(tuh.Harness2Error) as ctx:
+            self._run_existing(out_dir)
+        self.assertEqual(ctx.exception.source, "findings")
+        self.assertIn("cannot read existing findings", str(ctx.exception))
+        self.assertEqual(path.read_bytes(), big)  # старый файл не затёрт
+        path.write_bytes(old)
+        self._run_existing(out_dir)
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], "test-user-findings/v1")
+
+    def test_atomic_overwrite_symlink_existing_is_clean_error_and_kept(self) -> None:
+        out_dir, _report = self._run()
+        path = out_dir / tuh.FINDINGS_NAME
+        path.unlink()
+        victim = out_dir / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        path.symlink_to(victim)
+        with self.assertRaises(tuh.Harness2Error) as ctx:
+            self._run_existing(out_dir)
+        self.assertEqual(ctx.exception.source, "findings")
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
+    def _run_existing(self, out_dir: Path) -> dict:
+        config = tuh.parse_section(phase2_section(confirmation={"min_evidence_steps": 1}))
+        scripts = {
+            "explore": [{"action": "scroll", "target": "10", "reason": "A: непонятно меню"}],
+            "goal": [{"action": "click", "target": "text=Settings", "reason": "B: работает"}],
+            "verify": [{"action": "scroll", "target": "10", "reason": "a: непонятно меню"}],
+        }
+        return tuh.run_harness2(
+            config=config,
+            base_url=BASE_URL,
+            task_text=TASK,
+            out_dir=out_dir,
+            task_source="task_file",
+            driver_factory=lambda: FakeDriver(),
+            model_factory=lambda spec, task, model, prefixes, timeout, context="": ScriptedModel(
+                [*scripts.get(spec.strategy, []), {"action": "stop", "reason": "stop"}]
+            ),
+        )
+
+    def test_v2_report_intact_with_findings(self) -> None:
+        out_dir, report = self._run()
+        on_disk = json.loads((out_dir / tuh.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["schema"], "testuser-harness2-report/v2")
+        self.assertEqual(
+            on_disk["config_snapshot"]["publish"], {"write_findings": True}
+        )
+        self.assertTrue((out_dir / tuh.DIGEST_NAME).is_file())
+        self.assertTrue(on_disk["verified_findings"])
+        self.assertTrue(on_disk["unconfirmed_findings"])
+        # Секреты не попадают в findings-файл.
+        self.assertNotIn(SECRET, (out_dir / tuh.FINDINGS_NAME).read_text(encoding="utf-8"))
+
+    def test_cli_enabled_writes_findings_and_reports_path(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = write_config(Path(tmp.name) / "fah.config.yml", phase2_section())
+        task_file = Path(tmp.name) / "task.txt"
+        task_file.write_text(TASK + "\n", encoding="utf-8")
+        out_dir = Path(tmp.name) / "out"
+
+        def fake_model(api_key, *, model, timeout, stream, allowed_prefixes,
+                       prompt_strategy="default", task_text=None, context=""):
+            decisions = {
+                "explore": [{"action": "scroll", "target": "10", "reason": "A: непонятно меню"}],
+                "goal": [{"action": "click", "target": "text=Settings", "reason": "B: работает"}],
+                "verify": [{"action": "scroll", "target": "10", "reason": "a: непонятно меню"}],
+            }[prompt_strategy]
+            return ScriptedModel([*decisions, {"action": "stop", "reason": "stop"}])
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("TEST_USER_HARNESS2_")}
+        env["NVIDIA_API_KEY"] = SECRET
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(tuh, "PlaywrightDriver", side_effect=lambda: FakeDriver()),
+            mock.patch.object(tuh, "NvidiaDecisionModel", side_effect=fake_model),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = tuh.main(["--out-dir", str(out_dir), "--config", str(cfg),
+                           "--task-file", str(task_file)])
+        self.assertEqual(rc, 0, stderr.getvalue())
+        summary = json.loads(stdout.getvalue().strip().splitlines()[-1])
+        self.assertEqual(summary["findings"], str(out_dir / tuh.FINDINGS_NAME))
+        doc = json.loads((out_dir / tuh.FINDINGS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], "test-user-findings/v1")
+        self.assertTrue(
+            any(f["source"] == "A" and f["kind"] == "unclear" for f in doc["findings"]),
+            doc["findings"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

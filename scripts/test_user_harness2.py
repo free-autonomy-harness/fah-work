@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
-"""Test-user Harness² phase 1+2: parallel A|B sessions, verifier C, report v2.
+"""Test-user Harness² phase 1+2+3: parallel A|B sessions, verifier C, findings.
+
+Phase 3: CONFIRMED-находки (verified_findings) публикуются в standalone
+артефакт ``test-user-findings.json`` (схема ``test-user-findings/v1``) в
+--out-dir, если ``test_user.harness2_abc.enabled: true`` и
+``publish.write_findings: true`` (дефолт publish.write_findings=true; без
+секции publish действует дефолт). Это НЕ запись в memory/published.json.
+Формат: {schema, generated_at, base_url, task_source, findings: [{id, source,
+kind, detail, evidence_steps, url, confirmed_by_C, first_seen_step}],
+unconfirmed_count}; id — стабильный sha256-хеш от normalized kind+detail+url.
+Запись атомарная (уникальный O_CREAT|O_EXCL|O_NOFOLLOW tmp + os.replace по
+dir_fd); существующий findings-файл перед перезаписью читается bounded-read —
+oversize/симлинк/не-регулярный → чистая ошибка, старый файл не затирается.
+
+Включение в daily (пока НЕ подключено, только документация): выставить
+``test_user.harness2_abc.enabled: true`` в fah.config.yml и добавить в
+daily.yml шаг ``test_user_harness2`` ПОСЛЕ основного test-user шага
+(workflow в этой фазе не меняется, пока enabled=false).
+
+Test-user Harness² phase 1+2: parallel A|B sessions, verifier C, report v2.
 
 Кандидат A («голый») — сессия БЕЗ знания задания: свободное исследование UI.
 Кандидат B («знает задание») — та же браузерная сессия, но с начальным
@@ -45,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import math
 import os
@@ -52,6 +72,7 @@ import re
 import stat
 import sys
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,6 +105,9 @@ import test_user_task as tut  # noqa: E402
 REPORT_SCHEMA = "testuser-harness2-report/v2"
 REPORT_NAME = "testuser-harness2-report.json"
 DIGEST_NAME = "testuser-harness2-digest.md"
+FINDINGS_SCHEMA = "test-user-findings/v1"
+FINDINGS_NAME = "test-user-findings.json"
+DEFAULT_WRITE_FINDINGS = True
 SECTION_PATH = ("test_user", "harness2_abc")
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "fah.config.yml"
 ENV_CONFIG_PATH = "TEST_USER_HARNESS2_CONFIG"
@@ -102,6 +126,7 @@ FINDING_KINDS = ("clear", "unclear", "broken", "note")
 MAX_CONFIG_BYTES = 1024 * 1024
 MAX_TRACE_BYTES = 1024 * 1024
 MAX_TASK_BYTES = 65536  # как review_fix_run.MAX_TASK_BYTES (task input)
+MAX_FINDINGS_BYTES = 1024 * 1024  # bounded-read существующего findings-файла
 
 # Пределы текста в отчёте (защита от раздувания артефакта, не параметры схемы).
 MAX_FINDING_CHARS = 400
@@ -141,6 +166,11 @@ class ConfirmationConfig:
 
 
 @dataclass(frozen=True)
+class PublishConfig:
+    write_findings: bool
+
+
+@dataclass(frozen=True)
 class Harness2Config:
     enabled: bool
     parallel: bool
@@ -149,6 +179,7 @@ class Harness2Config:
     candidates: tuple[CandidateConfig, ...]
     candidate_c: CandidateConfig | None = None
     confirmation: ConfirmationConfig | None = None
+    publish: PublishConfig = PublishConfig(write_findings=DEFAULT_WRITE_FINDINGS)
 
 
 # ---------------------------------------------------------------------------
@@ -385,16 +416,27 @@ def _parse_confirmation(raw: Any) -> ConfirmationConfig:
     )
 
 
+def _parse_publish(raw: Any) -> PublishConfig:
+    """Разбор test_user.harness2_abc.publish (write_findings: bool)."""
+    where = "test_user.harness2_abc.publish"
+    obj = _req_obj(raw, where)
+    _check_keys(obj, required={"write_findings"}, where=where)
+    return PublishConfig(
+        write_findings=_req_bool(obj["write_findings"], f"{where}.write_findings")
+    )
+
+
 def parse_section(section: Any) -> Harness2Config:
     """Строгий разбор секции test_user.harness2_abc (fail-closed).
 
     Phase 1 ключи обязательны; phase 2 ключи ``candidate_C`` и ``confirmation``
     опциональны, но только парой (иначе fail-closed — неполная phase 2).
+    Phase 3 ключ ``publish`` опционален (отсутствует → write_findings=true).
     """
     where = "test_user.harness2_abc"
     obj = _req_obj(section, where)
     required = {"enabled", "parallel", "session_timeout_seconds", "base_url", "candidates"}
-    optional = {"candidate_C", "confirmation"}
+    optional = {"candidate_C", "confirmation", "publish"}
     _check_keys(obj, required=required, where=where, optional=optional)
     has_c = "candidate_C" in obj
     has_conf = "confirmation" in obj
@@ -416,6 +458,11 @@ def parse_section(section: Any) -> Harness2Config:
         candidates=_parse_candidates(obj["candidates"]),
         candidate_c=_parse_verifier(obj["candidate_C"]) if has_c else None,
         confirmation=_parse_confirmation(obj["confirmation"]) if has_conf else None,
+        publish=(
+            _parse_publish(obj["publish"]) if "publish" in obj else PublishConfig(
+                write_findings=DEFAULT_WRITE_FINDINGS
+            )
+        ),
     )
 
 
@@ -528,6 +575,7 @@ def config_snapshot(
         snapshot["confirmation"] = {
             "min_evidence_steps": config.confirmation.min_evidence_steps
         }
+    snapshot["publish"] = {"write_findings": config.publish.write_findings}
     return snapshot
 
 
@@ -938,6 +986,119 @@ def aggregate_confirmation(
 
 
 # ---------------------------------------------------------------------------
+# Phase 3: публикация confirmed-находок (test-user-findings.json).
+# ---------------------------------------------------------------------------
+
+
+def finding_fingerprint_id(kind: Any, detail: Any, url: Any) -> str:
+    """Стабильный id находки: sha256 от normalized kind + detail + url."""
+    material = "\x00".join(
+        (normalize_key_part(kind), normalize_key_part(detail), normalize_key_part(url))
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def build_findings_document(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Собрать документ test-user-findings/v1 из v2-отчёта (confirmed only)."""
+    verified = report.get("verified_findings")
+    unconfirmed = report.get("unconfirmed_findings")
+    verified_items = verified if isinstance(verified, list) else []
+    unconfirmed_items = unconfirmed if isinstance(unconfirmed, list) else []
+    findings: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in verified_items:
+        if not isinstance(item, Mapping) or not item.get("confirmed_by_C"):
+            continue
+        normalized_detail = normalize_key_part(item.get("detail"))
+        if not normalized_detail:
+            continue
+        url = scrub(str(item.get("url") or ""))
+        finding_id = finding_fingerprint_id(item.get("kind"), normalized_detail, url)
+        if finding_id in seen_ids:
+            continue
+        seen_ids.add(finding_id)
+        findings.append(
+            {
+                "id": finding_id,
+                "source": str(item.get("source") or ""),
+                "kind": normalize_key_part(item.get("kind")),
+                "detail": scrub(str(item.get("detail") or ""))[:MAX_FINDING_CHARS],
+                "evidence_steps": int(item.get("evidence_steps") or 0),
+                "url": url,
+                "confirmed_by_C": True,
+                "first_seen_step": item.get("step"),
+            }
+        )
+    return {
+        "schema": FINDINGS_SCHEMA,
+        "generated_at": _utc_now(),
+        "base_url": report.get("base_url"),
+        "task_source": report.get("task_source"),
+        "findings": findings,
+        "unconfirmed_count": len(unconfirmed_items),
+    }
+
+
+def _check_existing_findings(path: Path) -> None:
+    """Bounded-read существующего findings-файла (oversize/symlink → ошибка)."""
+    try:
+        read_bounded_bytes(path, MAX_FINDINGS_BYTES, what="existing findings")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Harness2Error(
+            "action",
+            f"cannot read existing findings {path.name}: {exc}",
+            source="findings",
+        ) from exc
+
+
+def write_findings_atomic(out_dir: Path, document: Mapping[str, Any]) -> Path:
+    """Атомарная запись findings: уникальный O_EXCL|O_NOFOLLOW tmp + os.replace."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / FINDINGS_NAME
+    _check_existing_findings(target)
+    safe = redact_obj(dict(document))
+    data = (json.dumps(safe, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise Harness2Error(
+            "action", f"cannot open out-dir for findings: {exc}", source="findings"
+        ) from exc
+    tmp_name = f".{FINDINGS_NAME}.tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    try:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise Harness2Error(
+            "action", f"cannot write findings to {out_dir}: {exc}", source="findings"
+        ) from exc
+    finally:
+        os.close(dir_fd)
+    return target
+
+
+# ---------------------------------------------------------------------------
 # Параллельный запуск A|B (reuse test_user_browser.run_browser_session).
 # ---------------------------------------------------------------------------
 
@@ -1258,7 +1419,14 @@ def run_harness2(
                 "harness2",
             )
     report["generated_at"] = _utc_now()
-    return write_report(out_dir, report)
+    findings_doc = build_findings_document(report) if config.publish.write_findings else None
+    if findings_doc is not None:
+        # Fail-closed до записи отчёта: битый существующий findings не затираем.
+        _check_existing_findings(out_dir / FINDINGS_NAME)
+    written = write_report(out_dir, report)
+    if findings_doc is not None:
+        write_findings_atomic(out_dir, findings_doc)
+    return written
 
 
 def build_disabled_report(
@@ -1487,6 +1655,9 @@ def main(argv: list[str] | None = None) -> int:
                     },
                     "verified_findings": len(report.get("verified_findings") or []),
                     "unconfirmed_findings": len(report.get("unconfirmed_findings") or []),
+                    "findings": (
+                        str(out_dir / FINDINGS_NAME) if config.publish.write_findings else None
+                    ),
                     "report": str(out_dir / REPORT_NAME),
                 },
                 ensure_ascii=False,
