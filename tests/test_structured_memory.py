@@ -541,5 +541,55 @@ class SupersedeAndRenderHardeningTest(unittest.TestCase):
         self.assertEqual(plain.count("</lesson>"), 1)
 
 
+
+class BoundedSnapshotReadTest(unittest.TestCase):
+    """load_snapshot: symlink-отказ и лимит 1 MiB (fail-closed, P3)."""
+
+    def test_symlink_snapshot_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "external.json"
+            target.write_text(
+                json.dumps({"version": "2026-12-02.1", "lessons": [lesson()]}),
+                encoding="utf-8",
+            )
+            link = Path(tmp) / "snapshot.json"
+            link.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                memory.load_snapshot(link)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                memory.load_snapshot(link, tolerant=True, report={})
+
+    def test_oversized_snapshot_is_rejected_without_full_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            # Лимит закреплён литералом: его изменение обязано уронить тест.
+            self.assertEqual(memory.SNAPSHOT_MAX_BYTES, 1_048_576)
+            payload = b'{"version":"v","lessons":[]}'
+            path.write_bytes(payload + b" " * (1_048_577 - len(payload)))
+            self.assertEqual(path.stat().st_size, 1_048_577)
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                memory.load_snapshot(path)
+
+    def test_fifo_snapshot_is_rejected_not_blocked(self) -> None:
+        import os as _os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = Path(tmp) / "snapshot.json"
+            _os.mkfifo(fifo)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                memory.load_snapshot(fifo)
+
+    def test_limit_boundary_valid_snapshot_still_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            base = json.dumps(
+                {"version": "2026-12-02.1", "lessons": [lesson()]}
+            ).encode("utf-8")
+            path.write_bytes(base + b" " * (1_048_576 - len(base)))
+            self.assertEqual(path.stat().st_size, 1_048_576)
+            digest, lessons = memory.load_snapshot(path)
+            self.assertEqual(len(digest), 64)
+            self.assertEqual([item["id"] for item in lessons], ["pages-source-only"])
+
 if __name__ == "__main__":
     unittest.main()

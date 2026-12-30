@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -279,6 +281,40 @@ def eligible_lessons(
     return usable
 
 
+SNAPSHOT_MAX_BYTES = 1_048_576  # 1 MiB
+
+
+def _read_regular_bounded(path: Path, limit: int) -> bytes:
+    """Прочитать обычный файл не больше limit байт (fail-closed на symlink).
+
+    lstat отсекает symlink/не-обычный файл до open; O_NOFOLLOW + O_NONBLOCK
+    закрывают гонку подмены (symlink→ELOOP, FIFO не блокирует); fstat
+    подтверждает обычный файл. Файл больше limit байт не читается целиком.
+    """
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"refusing symlink memory snapshot: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"memory snapshot is not a regular file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"memory snapshot is not a regular file: {path}")
+        if fst.st_size > limit:
+            raise ValueError(f"memory snapshot exceeds {limit} bytes")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > limit:
+        raise ValueError(f"memory snapshot exceeds {limit} bytes")
+    return data
+
+
 def load_snapshot(
     path: Path,
     *,
@@ -294,12 +330,9 @@ def load_snapshot(
     содержимому файла, поэтому не зависит от числа пропущенных уроков.
     """
     # Ограниченное чтение: снапшот — внешний файл, гигантский размер не
-    # должен материализоваться в памяти целиком.
-    limit = 1_048_576  # 1 MiB
-    with path.open("rb") as handle:
-        data = handle.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError(f"memory snapshot exceeds {limit} bytes")
+    # должен материализоваться в памяти целиком; symlink/не-обычный файл
+    # отвергается (fail-closed) до open.
+    data = _read_regular_bounded(path, SNAPSHOT_MAX_BYTES)
     raw = json.loads(data.decode("utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("lessons"), list):
         raise ValueError("memory snapshot must contain lessons list")
