@@ -4295,6 +4295,133 @@ class RunchainP2SymlinkAndRedactTest(unittest.TestCase):
             self.assertNotIn(secret, stored)
             self.assertNotIn("ghp_", stored)
 
+    # ------------------------------------------- harness-state.json artifact export
+    def _single_route_argv(self, root: Path, out: Path):
+        base = root / "base"
+        workspace = root / "workspace"
+        base.mkdir(parents=True, exist_ok=True)
+        git(base, "init", "-q")
+        git(base, "config", "user.name", "test")
+        git(base, "config", "user.email", "test@local")
+        (base / "README.md").write_text("base\n", encoding="utf-8")
+        git(base, "add", "-A")
+        git(base, "commit", "-qm", "base")
+        prompt_file = root / "prompt.txt"
+        prompt_file.write_text("task", encoding="utf-8")
+        chain_file = root / "chain.json"
+        chain = [
+            {
+                "name": "only",
+                "provider": "nvidia",
+                "model": run_chain.NVIDIA_NEMOTRON,
+                "key_env": "NVIDIA_API_KEY",
+                "timeout_seconds": 600,
+            }
+        ]
+        chain_file.write_text(json.dumps(chain), encoding="utf-8")
+        out.mkdir(parents=True, exist_ok=True)
+        argv = [
+            "--chain", str(chain_file), "--prompt", str(prompt_file),
+            "--base", str(base), "--workspace", str(workspace),
+            "--out", str(out), "--target", "sandbox", "--issue", "10",
+            "--base-sha", "a" * 40,
+        ]
+        return argv, base, workspace
+
+    def _run_single_route(self, argv, fake_route):
+        subagent = lambda *args, **kwargs: {  # noqa: E731
+            "status": "completed",
+            "result": "PASS" if kwargs["kind"] == "review" else "findings",
+        }
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
+                mock.patch.object(run_chain, "run_route", side_effect=fake_route), \
+                mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent):
+            return run_chain._main(argv)
+
+    def test_single_route_exports_state_to_artifact_root(self) -> None:
+        """harness-state.json не в патче (#139), но едет в корень артефакта."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            argv, base, workspace = self._single_route_argv(root, out)
+            state = {"iteration": 1, "finished": False, "plan": ["step"], "next": "more"}
+
+            def fake_route(route, **kwargs):
+                if not workspace.exists():
+                    run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("fixed\n", encoding="utf-8")
+                (workspace / "harness-state.json").write_text(
+                    json.dumps(state), encoding="utf-8"
+                )
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            self.assertEqual(self._run_single_route(argv, fake_route), 0)
+            self.assertEqual(json.loads((out / "harness-state.json").read_text(encoding="utf-8")), state)
+            self.assertNotIn("harness-state.json", (out / "patch.diff").read_text(encoding="utf-8"))
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["files"], ["README.md"])
+
+    def test_single_route_without_state_leaves_artifact_absent(self) -> None:
+        """finished=true не синтезируем: файла у агента нет — в артефакте нет."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            argv, base, workspace = self._single_route_argv(root, out)
+            # Прошлый прогон оставил state в out — он не должен утечь в новый.
+            (out / "harness-state.json").write_text(
+                '{"finished": true}', encoding="utf-8"
+            )
+
+            def fake_route(route, **kwargs):
+                if not workspace.exists():
+                    run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("fixed\n", encoding="utf-8")
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            self.assertEqual(self._run_single_route(argv, fake_route), 0)
+            self.assertFalse((out / "harness-state.json").exists())
+
+    def test_single_route_state_secret_redacted_and_symlink_skipped(self) -> None:
+        secret = self._secret()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            argv, base, workspace = self._single_route_argv(root, out)
+
+            def fake_route(route, **kwargs):
+                if not workspace.exists():
+                    run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("fixed\n", encoding="utf-8")
+                (workspace / "harness-state.json").write_text(
+                    json.dumps({"finished": True, "summary": f"token {secret}"}),
+                    encoding="utf-8",
+                )
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            self.assertEqual(self._run_single_route(argv, fake_route), 0)
+            exported = (out / "harness-state.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, exported)
+            self.assertIn("***", exported)
+            self.assertIs(json.loads(exported)["finished"], True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            argv, base, workspace = self._single_route_argv(root, out)
+            victim = root / "victim.json"
+            victim.write_text('{"finished": true}', encoding="utf-8")
+
+            def fake_route(route, **kwargs):
+                if not workspace.exists():
+                    run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("fixed\n", encoding="utf-8")
+                (workspace / "harness-state.json").symlink_to(victim)
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            self.assertEqual(self._run_single_route(argv, fake_route), 0)
+            self.assertFalse((out / "harness-state.json").exists())
+
     def test_per_candidate_prompt_symlink_not_read(self) -> None:
         secret = self._secret()
         with tempfile.TemporaryDirectory() as tmp:

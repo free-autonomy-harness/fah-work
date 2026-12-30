@@ -128,6 +128,97 @@ def parse_run_name(name: str) -> tuple[str | None, int | None]:
 
 STATE_MARKER = "<!-- harness-state v1 -->"
 
+# harness-state.json кладёт work/agent в корень артефакта (out/):
+# download-artifact распаковывает его в artifact_dir, но старые/иные
+# раскладки могут держать файл в artifact_dir/out/.
+AGENT_STATE_NAME = "harness-state.json"
+AGENT_STATE_MAX_BYTES = 65536
+# Те же пределы, что в core normalize_state: state не раздувает комментарий.
+AGENT_STATE_PLAN_MAX_STEPS = 12
+AGENT_STATE_PLAN_STEP_CHARS = 500
+AGENT_STATE_TEXT_CHARS = 2000
+AGENT_STATE_FIELDS = ("iteration", "finished", "plan", "summary", "next")
+
+
+def _agent_state_path(artifact_dir: Path) -> Path | None:
+    for candidate in (
+        Path(artifact_dir) / AGENT_STATE_NAME,
+        Path(artifact_dir) / "out" / AGENT_STATE_NAME,
+    ):
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def load_agent_state(artifact_dir: Path) -> dict[str, Any]:
+    """Поля harness-state.json агента из артефакта (finished/iteration/plan/summary/next).
+
+    Файл — вывод недоверенного контейнера: читаем bounded, редактируем,
+    битый/отсутствующий/симлинк/не-объект — {}. Никогда не роняем notify.
+    """
+    path = _agent_state_path(artifact_dir)
+    if path is None:
+        return {}
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(AGENT_STATE_MAX_BYTES + 1)
+    except OSError:
+        return {}
+    if len(raw) > AGENT_STATE_MAX_BYTES:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    state: dict[str, Any] = {}
+    iteration = data.get("iteration")
+    if isinstance(iteration, bool):
+        iteration = None
+    if isinstance(iteration, int) and iteration >= 0:
+        state["iteration"] = iteration
+    elif isinstance(iteration, float) and iteration >= 0 and iteration == int(iteration):
+        state["iteration"] = int(iteration)
+    elif isinstance(iteration, str):
+        try:
+            state["iteration"] = int(float(iteration.strip()))
+        except (ValueError, OverflowError):
+            pass
+    finished = data.get("finished")
+    if isinstance(finished, bool):
+        state["finished"] = finished
+    elif isinstance(finished, str) and finished.strip():
+        state["finished"] = redact(finished)[:32]
+    plan = data.get("plan")
+    steps: list[str] = []
+    if isinstance(plan, str):
+        steps = [line for line in plan.splitlines() if line.strip()]
+    elif isinstance(plan, list):
+        steps = [item for item in plan if isinstance(item, str) and item.strip()]
+    if steps:
+        state["plan"] = [
+            redact(step)[:AGENT_STATE_PLAN_STEP_CHARS]
+            for step in steps[:AGENT_STATE_PLAN_MAX_STEPS]
+        ]
+    for key in ("summary", "next"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            state[key] = redact(value)[:AGENT_STATE_TEXT_CHARS]
+    return state
+
+
+def merge_agent_state(updates: dict[str, Any], agent_state: dict[str, Any]) -> dict[str, Any]:
+    """Наложить поля агента поверх дефолтов notify (finished агента не затираем)."""
+    merged = dict(updates)
+    for key in AGENT_STATE_FIELDS:
+        if key in agent_state and agent_state[key] is not None:
+            merged[key] = agent_state[key]
+    return merged
+
 
 def state_extra(body: str) -> str:
     """Текст ПОСЛЕ ```-блока state (например, cost-отчёт из load_usage).
@@ -741,6 +832,9 @@ def _main() -> int:
         sub_calls = 0
     diagnostics = route_diagnostics(meta, artifact_dir)
     chain_summary = summarize_routes(diagnostics)
+    # Авторитетный state агента из артефакта (export_harness_state в
+    # run_chain): finished/iteration/plan/summary/next не затираем дефолтами.
+    agent_state = load_agent_state(artifact_dir)
     if failed:
         # Не публикуем сырые attempt.error: в старых meta это хвост stderr,
         # который мог содержать значительную часть prompt. Вместо него —
@@ -778,20 +872,23 @@ def _main() -> int:
             token,
             core_repo,
             issue,
-            {
-                "run_id": str(run_id),
-                "work_run_url": agent_url,
-                "publish_run_url": "",
-                "finished": False,
-                "summary": detail[:600],
-                "route_diagnostics": diagnostics,
-                # Ключ пишем ВСЕГДА: update_state делает update поверх
-                # прошлого состояния, и без пустого списка находки прошлого
-                # прогона висели бы вечно («стейл»).
-                "gitleaks": gitleaks[:GITLEAKS_STATE_LIMIT],
-                "subagents": {**subagents, "calls": sub_calls},
-                "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
-            },
+            merge_agent_state(
+                {
+                    "run_id": str(run_id),
+                    "work_run_url": agent_url,
+                    "publish_run_url": "",
+                    "finished": False,
+                    "summary": detail[:600],
+                    "route_diagnostics": diagnostics,
+                    # Ключ пишем ВСЕГДА: update_state делает update поверх
+                    # прошлого состояния, и без пустого списка находки прошлого
+                    # прогона висели бы вечно («стейл»).
+                    "gitleaks": gitleaks[:GITLEAKS_STATE_LIMIT],
+                    "subagents": {**subagents, "calls": sub_calls},
+                    "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
+                },
+                agent_state,
+            ),
         )
         print(f"agent failed, publish skipped: {detail}")
         kick_integrations("agent_failed", f"[{target}] #{issue}", detail=detail, url=agent_url)
@@ -819,21 +916,24 @@ def _main() -> int:
         token,
         core_repo,
         issue,
-        {
-            "run_id": str(run_id),
-            "work_run_url": agent_url,
-            "publish_run_url": "",
-            "summary": (
-                (chain_summary + " (частичный результат)")
-                if partial and chain_summary
-                else (chain_summary or f"success via {route}")
-            ),
-            "route_diagnostics": diagnostics,
-            # Успех тоже чистит находки прошлого провала: state описывает
-            # текущий прогон, а не историю.
-            "gitleaks": [],
-            "subagents": {**subagents, "calls": sub_calls},
-        },
+        merge_agent_state(
+            {
+                "run_id": str(run_id),
+                "work_run_url": agent_url,
+                "publish_run_url": "",
+                "summary": (
+                    (chain_summary + " (частичный результат)")
+                    if partial and chain_summary
+                    else (chain_summary or f"success via {route}")
+                ),
+                "route_diagnostics": diagnostics,
+                # Успех тоже чистит находки прошлого провала: state описывает
+                # текущий прогон, а не историю.
+                "gitleaks": [],
+                "subagents": {**subagents, "calls": sub_calls},
+            },
+            agent_state,
+        ),
         # P2.3: cost-отчёт по usage*.json — в тот же state-комментарий issue,
         # чтобы стоимость прогона была видна без скачивания артефакта.
         extra_body=attach_cost_report("", artifact_dir, work_run_url=agent_url),

@@ -183,6 +183,12 @@ HERMES_LOG_MAX_BYTES = 16 * 1024 * 1024
 # уровень держит открытый fd (на раннере RLIMIT_NOFILE бывает 1024).
 HERMES_LOG_MAX_DEPTH = 64
 
+# Авторитетный state агента: остаётся вне patch.diff (RSYNC_EXCLUDES), но
+# экспортируется в корень артефакта (out_dir) для core/publish.
+HARNESS_STATE_FILE = "harness-state.json"
+# Тот же предел, что у build_handoff: state не раздувает артефакт/комментарий.
+HARNESS_STATE_MAX_BYTES = 65536
+
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
 RSYNC_EXCLUDES = [
@@ -195,7 +201,7 @@ RSYNC_EXCLUDES = [
     "--exclude", ".turbo/",
     # Файлы протокола сабагентов — служебные, не исходники таргета.
     # Иначе response с текстом задачи может уехать в PR.
-    "--exclude", "harness-state.json",
+    "--exclude", HARNESS_STATE_FILE,
     "--exclude", "harness-subagent-request.json",
     "--exclude", "harness-subagent-response.json",
     "--exclude", ".harness-subagents/",
@@ -2692,6 +2698,48 @@ def save_partial_patch(base: Path, workspace: Path, out_dir: Path, route_name: s
     return {"path": out.name, "files": files}
 
 
+def export_harness_state(workspace: Path, out_dir: Path) -> bool:
+    """Экспортировать harness-state.json агента из workspace в корень артефакта.
+
+    Живой баг (fah-work#139): harness-state.json исключён из RSYNC_EXCLUDES и
+    больше не попадает в patch.diff, поэтому core/publish не находил state и
+    premerge gate блокировал merge («finished is not true»). Кладём файл рядом
+    с meta.json/patch.diff в out_dir (корень артефакта harness-output).
+
+    Читаем только из workspace, чей патч публикуется, через тот же
+    безопасный no-follow reader и с теми же границами/redact, что build_handoff.
+    Отсутствующий/нечитаемый/симлинк/огромный файл — ничего не пишем:
+    finished=true не синтезируем, fail-closed остаётся.
+    """
+    source = workspace / HARNESS_STATE_FILE
+    try:
+        text = _read_text_no_follow(
+            source, max_bytes=HARNESS_STATE_MAX_BYTES, truncate=True
+        )
+    except OSError:
+        return False
+    # Битый/не-объектный JSON (в т.ч. обрезанный по лимиту) не экспортируем:
+    # core прочитает его как доменную ошибку, а fail-closed должен остаться
+    # «state не прислан», а не «state повреждён».
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    redacted = redact(text)
+    try:
+        if not isinstance(json.loads(redacted), dict):
+            return False
+    except (ValueError, RecursionError):
+        return False
+    try:
+        _write_out_text(out_dir / HARNESS_STATE_FILE, redacted)
+    except OSError:
+        return False
+    return True
+
+
 def build_handoff(
     base: Path,
     workspace: Path,
@@ -4236,6 +4284,17 @@ def run_harness2(
     if enforce_budget_abort(meta, patch_path, skipped=budget_missed):
         meta["harness2"]["budget_abort"] = True
     if meta["status"] == "success":
+        # State берём ТОЛЬКО из workspace-источника финального патча
+        # (кандидат A/B или assembler): чужой state молча не подменяем.
+        # Assembler-промпт может не просить harness-state.json — тогда файла
+        # нет, и state остаётся отсутствующим (fail-closed).
+        if selection["final_patch_source"] == "assembler":
+            state_workspace = assembler_workspace
+        else:
+            state_workspace = workspace.parent / (
+                f"{workspace.name}-harness2-{selection['final_patch_source']}"
+            )
+        export_harness_state(state_workspace, out_dir)
         winner_entry = next(
             (
                 entry
@@ -4474,6 +4533,10 @@ def _main(argv: list[str] | None = None) -> int:
     attempts: list[dict[str, Any]] = []
     patch_path = out_dir / "patch.diff"
     patch_path.unlink(missing_ok=True)
+    try:
+        (out_dir / HARNESS_STATE_FILE).unlink(missing_ok=True)
+    except OSError:
+        pass
     meta: dict[str, Any] = {
         "target": args.target,
         "base_sha": args.base_sha,
@@ -4759,6 +4822,10 @@ def _main(argv: list[str] | None = None) -> int:
         usage = out_dir / f"usage-{route['name']}.json"
         if usage.exists():
             _copy_out_file(usage, out_dir / "usage.json")
+        # Авторитетный state агента лежит в workspace, но исключён из
+        # patch.diff (RSYNC_EXCLUDES): экспортируем его в корень артефакта
+        # рядом с meta.json/patch.diff для core/publish.
+        export_harness_state(workspace, out_dir)
         meta.update(
             {
                 "status": "success",

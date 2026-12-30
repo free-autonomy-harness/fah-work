@@ -858,5 +858,159 @@ class HandlerErrorRedactTest(unittest.TestCase):
         self.assertNotIn(self.TOKEN_LIKE, stderr)
 
 
+class AgentStateMergeTest(unittest.TestCase):
+    """harness-state.json из артефакта не затирается дефолтами notify."""
+
+    # Секрет собирается в runtime: в исходнике фикстуры литерала нет.
+    SECRET = "-".join(["nvapi", "STATE", "SENTINEL", "must", "not", "leak", "now"])
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.artifact = self.root / "artifact"
+        self.artifact.mkdir()
+        self.event_path = self.root / "event.json"
+        self.event_path.write_text(
+            json.dumps(
+                {
+                    "workflow_run": {
+                        "id": 777,
+                        "name": "agent sandbox issue-10",
+                        "conclusion": "success",
+                        "html_url": "https://example.test/run",
+                        "repository": {"full_name": "o/harness-work"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.artifact / "meta.json").write_text(
+            json.dumps(
+                {
+                    "target": "sandbox",
+                    "issue": 10,
+                    "status": "success",
+                    "route": "r",
+                    "model": "m",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def state_path(self) -> Path:
+        return self.artifact / "harness-state.json"
+
+    def run_notify(self) -> list[tuple[str, str, dict | None]]:
+        calls: list[tuple[str, str, dict | None]] = []
+        existing = [
+            {
+                "id": 10,
+                "user": {"login": BOT},
+                "body": (
+                    "text\n\n" + notify.STATE_MARKER
+                    + "\n```json\n{\"iteration\": 1, \"finished\": false}\n```\n"
+                ),
+            }
+        ]
+
+        def fake_api(method: str, path: str, token: str, data: dict | None = None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return existing
+            if method == "GET" and path == "/repos/o/harness-core":
+                return {"default_branch": "main"}
+            return None
+
+        env = {
+            "GH_TOKEN": "x" * 12,
+            "CORE_REPO": "o/harness-core",
+            "WORK_REPO": "o/harness-work",
+            "ARTIFACT_DIR": str(self.artifact),
+            "GITHUB_EVENT_PATH": str(self.event_path),
+            "HARNESS_BOT_LOGIN": BOT,
+            "INTEGRATIONS_REPO": "",
+        }
+        with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
+            os.environ, env, clear=False
+        ), mock.patch.object(notify, "kick_core_dispatch"):
+            self.assertEqual(notify.main(), 0)
+        return calls
+
+    @staticmethod
+    def state_body(calls) -> str:
+        return next(
+            str(d.get("body"))
+            for m, p, d in calls
+            if m == "PATCH" and p.endswith("/issues/comments/10")
+        )
+
+    def test_agent_finished_true_not_overwritten(self) -> None:
+        self.state_path().write_text(
+            json.dumps(
+                {
+                    "iteration": 2,
+                    "finished": True,
+                    "plan": ["a", "b"],
+                    "summary": "agent done",
+                    "next": "none",
+                }
+            ),
+            encoding="utf-8",
+        )
+        body = self.state_body(self.run_notify())
+        self.assertIn('"finished": true', body)
+        self.assertIn('"iteration": 2', body)
+        self.assertIn('"summary": "agent done"', body)
+        self.assertIn('"next": "none"', body)
+        self.assertIn('"plan": [', body)
+        # ledger notify сохраняется.
+        self.assertIn('"run_id": "777"', body)
+
+    def test_missing_state_keeps_current_behavior(self) -> None:
+        body = self.state_body(self.run_notify())
+        self.assertIn('"finished": false', body)
+        self.assertIn('"run_id": "777"', body)
+        self.assertNotIn('"next": "none"', body)
+
+    def test_broken_state_does_not_crash_notify(self) -> None:
+        for raw in (b"{not json", b"[1, 2, 3]", b"\xff\xfe"):
+            with self.subTest(raw=raw):
+                self.state_path().write_bytes(raw)
+                body = self.state_body(self.run_notify())
+                self.assertIn('"run_id": "777"', body)
+                self.assertIn('"finished": false', body)
+        self.state_path().unlink()
+
+    def test_secret_inside_state_is_redacted(self) -> None:
+        self.state_path().write_text(
+            json.dumps(
+                {
+                    "iteration": 1,
+                    "finished": True,
+                    "summary": f"token {self.SECRET}",
+                    "plan": [f"step {self.SECRET}"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        calls = self.run_notify()
+        body = self.state_body(calls)
+        self.assertNotIn(self.SECRET, body)
+        self.assertIn("***", body)
+        self.assertIn('"finished": true', body)
+
+    def test_nested_out_state_also_merged(self) -> None:
+        """Раскладка artifact/out/harness-state.json тоже читается."""
+        nested = self.artifact / "out"
+        nested.mkdir()
+        (nested / "harness-state.json").write_text(
+            json.dumps({"finished": True, "summary": "nested"}), encoding="utf-8"
+        )
+        body = self.state_body(self.run_notify())
+        self.assertIn('"finished": true', body)
+        self.assertIn('"summary": "nested"', body)
+
+
 if __name__ == "__main__":
     unittest.main()
