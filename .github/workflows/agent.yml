@@ -402,7 +402,7 @@ jobs:
           # Закреплённый SHA fah-shell main: candidate_report.py + его
           # зависимость scripts/ab_support.py. Контракт решений —
           # DECISIONS = ("own_version",). Обновлять вместе с fah-shell.
-          ref: c46220ee1a94cb3619acda31d0e5c3885c96545d
+          ref: c45c8e35943489f4af3fc43eecce02302639e70a
           token: ${{ steps.shell-token.outputs.token }}
           path: fah-shell
           persist-credentials: false
