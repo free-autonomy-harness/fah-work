@@ -936,10 +936,15 @@ class NvidiaDecisionModel(DecisionModel):
                 source="provider",
             ) from exc
         except urllib.error.HTTPError as exc:
-            try:
-                exc.close()
-            except OSError:
-                pass
+            # Python 3.x HTTPError is a file-like object with close()
+            # (URLError→OSError→addinfourl→_TemporaryFileWrapper); guard for
+            # alternative/mocked HTTPError that may lack close() or raise.
+            close = getattr(exc, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 — close() не должен маскировать ошибку
+                    pass
             raise BrowserUserError(
                 "transport", f"provider HTTP {exc.code}: {str(exc.reason)[:200]}",
                 source="provider",

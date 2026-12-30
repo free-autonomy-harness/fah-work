@@ -184,6 +184,36 @@ class BrowserRedirectAndBoundsTest(unittest.TestCase):
                 model.finalize("hi")
         self.assertEqual(ctx.exception.error_class, "non_stream")
 
+    def test_http_error_without_close_does_not_mask_transport_error(self) -> None:
+        # Python 3.x HTTPError is file-like and has close(), but the handler
+        # must tolerate alternative/mocked HTTPError without a callable close().
+        class NoCloseHTTPError(tub.urllib.error.HTTPError):
+            @property
+            def close(self):  # pragma: no cover - имитация отсутствующего close
+                raise AttributeError("no close")
+
+        err = NoCloseHTTPError(tub.NVIDIA_URL, 502, "Bad Gateway", {}, None)
+        model = tub.NvidiaDecisionModel(SECRET, model="m", stream=False)
+        with mock.patch.object(tub.urllib.request, "urlopen", side_effect=err):
+            with self.assertRaises(tub.BrowserUserError) as ctx:
+                model.finalize("hi")
+        self.assertEqual(ctx.exception.error_class, "transport")
+        self.assertIn("HTTP 502", str(ctx.exception))
+
+    def test_http_error_close_is_called(self) -> None:
+        import io
+
+        err = tub.urllib.error.HTTPError(
+            tub.NVIDIA_URL, 500, "Internal Server Error", {}, io.BytesIO(b"body")
+        )
+        model = tub.NvidiaDecisionModel(SECRET, model="m", stream=False)
+        with mock.patch.object(err, "close") as close_mock:
+            with mock.patch.object(tub.urllib.request, "urlopen", side_effect=err):
+                with self.assertRaises(tub.BrowserUserError) as ctx:
+                    model.finalize("hi")
+        self.assertEqual(ctx.exception.error_class, "transport")
+        self.assertTrue(close_mock.called)
+
 
 class RequestMarkerAndWritesTest(unittest.TestCase):
     def test_deep_json_marker_returns_none_without_recursion_error(self) -> None:
