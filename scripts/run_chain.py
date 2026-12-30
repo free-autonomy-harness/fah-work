@@ -12,6 +12,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -474,11 +475,11 @@ def preflight_route(
 
     output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
     try:
-        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        data = _loads_json(proc.stdout.strip().splitlines()[-1])
         if proc.returncode == 0 and data.get("ok"):
             return result(0, None)
         error = str(data.get("error") or output[-1000:])
-    except (json.JSONDecodeError, IndexError, TypeError):
+    except (ValueError, IndexError, TypeError, AttributeError):
         error = f"invalid preflight output: {output[-1000:]}"
     return result(
         proc.returncode if proc.returncode != 0 else 1,
@@ -942,6 +943,55 @@ def _read_text_no_follow(
     ).decode("utf-8", errors=errors)
 
 
+JSON_MAX_DEPTH = 100
+
+
+def _json_reject_constant(value: str) -> Any:
+    """NaN/Infinity в JSON не валидны: недоверенный файл не должен давать inf."""
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _json_reject_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite JSON number: {value}")
+    return number
+
+
+def _loads_json(text: str) -> Any:
+    """json.loads с границами глубины/чисел: недоверенный JSON не роняет раннер.
+
+    ``json.loads`` бросает RecursionError на глубокой вложенности (контейнер
+    мог оставить такой orchestrator.json/subagents.json/usage-*.json) и
+    OverflowError/ValueError на гигантских/не-serde числах (1e400, 10**5000):
+    это не OSError/JSONDecodeError, поэтому исключение пробивало fail-closed
+    пути и ``main``-обёртку (meta.json не писался, traceback в лог).
+    """
+    if len(text) > 32 * 1024 * 1024:
+        raise ValueError("JSON document is too large")
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > JSON_MAX_DEPTH:
+                raise ValueError(f"JSON nesting exceeds {JSON_MAX_DEPTH}")
+        elif ch in "]}":
+            depth -= 1
+    return json.loads(text, parse_constant=_json_reject_constant, parse_float=_json_reject_float)
+
+
 def _read_out_bytes(source: Path) -> bytes:
     """Прочитать регулярный файл через O_NOFOLLOW, не следуя симлинку.
 
@@ -1103,8 +1153,8 @@ def read_route_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(_read_text_no_follow(path, max_bytes=1024 * 1024))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_json(_read_text_no_follow(path, max_bytes=1024 * 1024))
+    except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -1134,8 +1184,10 @@ def transcript_supported(image: str, out_dir: Path) -> bool:
     if not path.exists():
         return True
     try:
-        data = json.loads(_read_text_no_follow(path, max_bytes=64 * 1024))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_json(_read_text_no_follow(path, max_bytes=64 * 1024))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(data, dict):
         return True
     return bool(data.get("supported"))
 
@@ -1165,8 +1217,8 @@ def parse_stream_json(stdout: str) -> list[dict[str, Any]]:
         if not line or not line.startswith("{"):
             continue
         try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
+            data = _loads_json(line)
+        except (ValueError, RecursionError):
             continue
         if isinstance(data, dict):
             events.append(data)
@@ -2536,8 +2588,8 @@ def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int =
 def orchestrator_entries(out_dir: Path) -> list[dict[str, Any]]:
     path = out_dir / "orchestrator.json"
     try:
-        data = json.loads(_read_text_no_follow(path, max_bytes=4 * 1024 * 1024))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_json(_read_text_no_follow(path, max_bytes=4 * 1024 * 1024))
+    except (OSError, ValueError):
         return []
     return data if isinstance(data, list) else []
 
@@ -2809,15 +2861,15 @@ def load_subagent_stats(out_dir: Path) -> dict[str, Any]:
     if not path.exists():
         return empty
     try:
-        data = json.loads(_read_text_no_follow(path, max_bytes=16 * 1024 * 1024))
-    except (json.JSONDecodeError, OSError):
+        data = _loads_json(_read_text_no_follow(path, max_bytes=16 * 1024 * 1024))
+    except (OSError, ValueError):
         return empty
     if not isinstance(data, dict):
         return empty
     try:
         empty["calls"] = int(data.get("calls") or 0)
         empty["failed"] = int(data.get("failed") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         pass
     by_type = data.get("by_type")
     if isinstance(by_type, dict):
@@ -3418,10 +3470,10 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
     for name in HARNESS2_CANDIDATE_NAMES:
         meta_path = run_dir / name / "meta.json"
         try:
-            meta = json.loads(_read_text_no_follow(meta_path, max_bytes=16 * 1024 * 1024))
+            meta = _loads_json(_read_text_no_follow(meta_path, max_bytes=16 * 1024 * 1024))
         except FileNotFoundError as exc:
             raise Harness2Error(f"missing: {meta_path}") from exc
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             raise Harness2Error(
                 f"invalid {meta_path}: {redact(str(exc))}"
             ) from exc
@@ -3480,10 +3532,10 @@ def validate_harness2_run(run_dir: Path) -> dict[str, Any]:
     assembler_meta_path = run_dir / "assembler" / "meta.json"
     if assembler_meta_path.exists():
         try:
-            assembler_meta = json.loads(
+            assembler_meta = _loads_json(
                 _read_text_no_follow(assembler_meta_path, max_bytes=16 * 1024 * 1024)
             )
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             raise Harness2Error(
                 f"invalid {assembler_meta_path}: {redact(str(exc))}"
             ) from exc
@@ -3617,8 +3669,8 @@ def _harness2_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
     """usage-<route>.json одного маршрута Harness²: calls/токены/стоимость."""
     path = out_dir / f"usage-{route_name}.json"
     try:
-        data = json.loads(_read_text_no_follow(path, max_bytes=1024 * 1024))
-    except (OSError, json.JSONDecodeError):
+        data = _loads_json(_read_text_no_follow(path, max_bytes=1024 * 1024))
+    except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -3630,14 +3682,14 @@ def _harness2_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
                 continue
             try:
                 return int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return 0
         return 0
 
     cost = data.get("estimated_cost_usd", data.get("estimated_cost"))
     try:
         cost_value = float(cost) if cost is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cost_value = None
     return {
         "api_calls": as_int("api_calls"),
@@ -3782,8 +3834,8 @@ def _harness2_candidate_prompt(
     info: dict[str, Any] = {}
     mem_file = cand_dir / "memory.json"
     try:
-        mem = json.loads(_read_text_no_follow(mem_file, max_bytes=1024 * 1024))
-    except (OSError, json.JSONDecodeError):
+        mem = _loads_json(_read_text_no_follow(mem_file, max_bytes=1024 * 1024))
+    except (OSError, ValueError):
         mem = {}
     if isinstance(mem, dict):
         if isinstance(mem.get("lesson_ids"), list):
@@ -4230,12 +4282,14 @@ def load_spec_argument(raw: str) -> Any:
         except task_spec.TaskSpecError as exc:
             raise ChainError(str(exc)) from None
     try:
-        return json.loads(text)
+        return _loads_json(text)
     except json.JSONDecodeError as exc:
         raise ChainError(
             f"spec is not valid JSON: {exc.msg} at line {exc.lineno} "
             f"column {exc.colno}"
         ) from None
+    except ValueError as exc:
+        raise ChainError(f"spec is not valid JSON: {exc}") from None
 
 
 def normalize_noissue_spec(raw: str) -> tuple[dict[str, Any], str]:
@@ -4390,7 +4444,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     verify_checks = parse_verify_json(args.verify_json)
 
-    chain = json.loads(Path(args.chain).read_text(encoding="utf-8"))
+    chain = _loads_json(Path(args.chain).read_text(encoding="utf-8"))
     validate_chain(chain)
     # P5.2: градация сложности 1..6 → минимально достаточная модель, fallback
     # только к более способным. Без --complexity (значение по умолчанию —
@@ -4823,8 +4877,8 @@ def parse_verify_json(raw: str) -> list[dict[str, Any]]:
     if not raw.strip():
         return []
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        parsed = _loads_json(raw)
+    except ValueError as exc:
         raise ChainError(f"invalid --verify-json: {exc}") from exc
     if isinstance(parsed, dict):
         parsed = parsed.get("checks") or []
