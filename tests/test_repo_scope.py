@@ -14,9 +14,14 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "repo_scope.py"
 OWNER = "free-autonomy-harness"
-IMMUNE = "free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify"
+IMMUNE = (
+    "free-autonomy-harness/fah-manage-settings,"
+    "free-autonomy-harness/fah-verify,"
+    "free-autonomy-harness/fah-proxy"
+)
 VERIFY = "free-autonomy-harness/fah-verify"
 MANAGE = "free-autonomy-harness/fah-manage-settings"
+PROXY = "free-autonomy-harness/fah-proxy"
 CORE = "free-autonomy-harness/harness-core"
 
 
@@ -55,11 +60,36 @@ class RepoScopeTest(unittest.TestCase):
         self.assertIn("owner", result.stderr.lower())
 
     def test_immune_repos_rejected(self) -> None:
-        for repo in ("free-autonomy-harness/fah-verify", "free-autonomy-harness/fah-manage-settings"):
+        for repo in (
+            "free-autonomy-harness/fah-verify",
+            "free-autonomy-harness/fah-manage-settings",
+            "free-autonomy-harness/fah-proxy",
+        ):
             with self.subTest(repo=repo):
                 result = check(repo)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("immune", result.stderr.lower())
+
+    def test_default_immune_list_rejects_manage_verify_proxy(self) -> None:
+        """Без --immune-list действует DEFAULT_IMMUNE_LIST (включая fah-proxy)."""
+        for repo in (MANAGE, VERIFY, PROXY):
+            with self.subTest(repo=repo):
+                result = run("--repo", repo, "--owner", OWNER)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("immune", result.stderr.lower())
+
+    def test_print_immune_list_is_single_source(self) -> None:
+        sys.path.insert(0, str(SCRIPT.parent))
+        try:
+            import repo_scope
+        finally:
+            sys.path.pop(0)
+        result = run("--print-immune-list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), repo_scope.DEFAULT_IMMUNE_LIST)
+        entries = result.stdout.strip().split(",")
+        self.assertIn(PROXY, entries)
+        self.assertEqual(len(entries), len(set(entries)))
 
     def test_empty_repo_rejected_by_default(self) -> None:
         result = check("")
@@ -110,21 +140,41 @@ class RepoScopeTest(unittest.TestCase):
     # дефолтных гейт-репо; generic-путь и произвольные immune-записи строги.
 
     def test_pr_fix_exemption_allows_exact_gate_repos(self) -> None:
-        for repo in (VERIFY, MANAGE):
+        for repo in (VERIFY, MANAGE, PROXY):
             with self.subTest(repo=repo):
                 result = check(repo, "--pr-fix-repo", repo)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), repo.split("/", 1)[1])
 
+    def test_pr_fix_exemption_works_via_default_immune_list(self) -> None:
+        """Review-fix шаг task-runner не передаёт --immune-list (default)."""
+        result = run("--repo", PROXY, "--owner", OWNER, "--pr-fix-repo", PROXY)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "fah-proxy")
+        without_exempt = run("--repo", PROXY, "--owner", OWNER)
+        self.assertEqual(without_exempt.returncode, 2)
+        self.assertIn("immune", without_exempt.stderr.lower())
+
     def test_pr_fix_exemption_is_case_insensitive(self) -> None:
         result = check("Free-Autonomy-Harness/FAH-Verify", "--pr-fix-repo", VERIFY)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "FAH-Verify")
+        proxy = check("Free-Autonomy-Harness/FAH-Proxy", "--pr-fix-repo", PROXY)
+        self.assertEqual(proxy.returncode, 0, proxy.stderr)
+        self.assertEqual(proxy.stdout.strip(), "FAH-Proxy")
 
     def test_pr_fix_exemption_requires_exact_repo(self) -> None:
-        result = check(MANAGE, "--pr-fix-repo", VERIFY)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("immune", result.stderr.lower())
+        for repo, exempt in (
+            (MANAGE, VERIFY),
+            (PROXY, VERIFY),
+            (PROXY, MANAGE),
+            (MANAGE, PROXY),
+            (VERIFY, PROXY),
+        ):
+            with self.subTest(repo=repo, exempt=exempt):
+                result = check(repo, "--pr-fix-repo", exempt)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("immune", result.stderr.lower())
 
     def test_pr_fix_exemption_does_not_cover_custom_immune_entries(self) -> None:
         result = run(
@@ -148,7 +198,7 @@ class RepoScopeTest(unittest.TestCase):
 
     def test_generic_agent_path_stays_immune(self) -> None:
         """Без --pr-fix-repo (agent/test-user/cost-report) гейт-репо закрыты."""
-        for repo in (VERIFY, MANAGE):
+        for repo in (VERIFY, MANAGE, PROXY):
             with self.subTest(repo=repo):
                 result = check(repo)
                 self.assertEqual(result.returncode, 2)

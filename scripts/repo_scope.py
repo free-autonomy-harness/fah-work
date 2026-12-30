@@ -7,8 +7,8 @@ exit 2):
 
   * формат ``owner/name`` по regex ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$;
   * owner совпадает с ``--owner`` (если передан) — case-insensitive;
-  * репозиторий не входит в immune-list (слой проверки: fah-verify,
-    fah-manage-settings);
+  * репозиторий не входит в immune-list (дефолтные гейт-репо из
+    ``DEFAULT_IMMUNE_REPOS``);
   * пустой ``--repo`` отклоняется, если не задан ``--allow-empty``
     (опциональные входы workflow, например spec_repo).
 
@@ -55,10 +55,11 @@ REPO_ANCHOR = {
         "docs": "fah-docs",
         "connection": "fah-connection",
         "console": "fah-console",
+        "proxy": "fah-proxy",
     },
 }
 REPO_MAP_SHA256 = (
-    "610077fd48a4db0ef5d8d0f72ff1cf93118baf4d87a8d18134606542e05fdcc0"
+    "4c3f6fc9ca0d09f0b64d98b0a8904f66f1bed7e7a11831d7bbfb400cf4c2a269"
 )
 _REPO_ANCHOR_ROLES = frozenset(REPO_ANCHOR["repos"])
 _REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -204,6 +205,7 @@ def _anchor_repo(role: str) -> str:
 DEFAULT_IMMUNE_REPOS = (
     _anchor_repo("manage"),
     _anchor_repo("verify"),
+    _anchor_repo("proxy"),
 )
 DEFAULT_IMMUNE_LIST = ",".join(DEFAULT_IMMUNE_REPOS)
 # Узкое исключение review-fix/pr-fix (решение владельца 2026-12-22): чинить PR
@@ -286,7 +288,15 @@ def main(argv: list[str] | None = None) -> int:
         "(и только для дефолтных гейт-репо)",
     )
     parser.add_argument("--allow-empty", action="store_true", help="пустой --repo допустим (опциональный вход)")
+    parser.add_argument(
+        "--print-immune-list",
+        action="store_true",
+        help="напечатать DEFAULT_IMMUNE_LIST и выйти (единый источник для workflow)",
+    )
     args = parser.parse_args(argv)
+    if args.print_immune_list:
+        print(DEFAULT_IMMUNE_LIST)
+        return 0
 
     immune = set(parse_immune_list(args.immune_list))
     repo = (args.repo or "").strip()

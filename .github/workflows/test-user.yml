@@ -103,13 +103,22 @@ jobs:
           BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
         run: python3 scripts/actor_gate.py
 
+      # Единый источник immune-списка — DEFAULT_IMMUNE_LIST из repo_scope.py;
+      # литерал в YAML не дублируем (третья роль fah-proxy живёт в repo_scope).
+      - name: Resolve immune list
+        id: immune
+        run: |
+          set -euo pipefail
+          list=$(python3 scripts/repo_scope.py --print-immune-list)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
       - name: Resolve repo names
         id: names
         env:
           ISSUE_REPO: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
           SPEC_REPO: ${{ github.event.inputs.spec_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
+          IMMUNE_LIST: ${{ steps.immune.outputs.list }}
         run: |
           # Единый helper (repo_scope.py): owner/name формат, owner, immune-list.
           # spec_repo опционален: пустой вход допустим (--allow-empty).
