@@ -36,13 +36,17 @@ def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
 
 
 def _same_origin(url_a: str, url_b: str) -> bool:
-    a = urllib.parse.urlsplit(url_a)
-    b = urllib.parse.urlsplit(url_b)
-    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
-        b.scheme.lower(),
-        (b.hostname or "").lower(),
-        _effective_port(b),
-    )
+    try:
+        a = urllib.parse.urlsplit(url_a)
+        b = urllib.parse.urlsplit(url_b)
+        return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+            b.scheme.lower(),
+            (b.hostname or "").lower(),
+            _effective_port(b),
+        )
+    except ValueError:
+        # Битая authority/порт (напр. :99999) в Location — fail-closed.
+        return False
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):

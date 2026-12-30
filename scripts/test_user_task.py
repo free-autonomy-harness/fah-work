@@ -115,6 +115,44 @@ def issue_task_text(issue: Mapping[str, Any]) -> str:
     return body
 
 
+def _write_text_no_follow(path: Path, text: str) -> None:
+    """Записать файл атомарно, не следуя симлинкам (tmp O_EXCL|O_NOFOLLOW)."""
+    import os
+    import secrets
+
+    path = Path(path)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    try:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        try:
+            data = text.encode("utf-8")
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
 def write_issue_task(out_dir: Path, issue: Mapping[str, Any]) -> bool:
     """Записать task.txt + issue.json; False если title/body пусты."""
     title = str(issue.get("title") or "").strip()
@@ -124,11 +162,11 @@ def write_issue_task(out_dir: Path, issue: Mapping[str, Any]) -> bool:
         return False
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / TASK_NAME).write_text(text.rstrip("\n") + "\n", encoding="utf-8")
-    (out_dir / ISSUE_JSON_NAME).write_text(
+    _write_text_no_follow(out_dir / TASK_NAME, text.rstrip("\n") + "\n")
+    _write_text_no_follow(
+        out_dir / ISSUE_JSON_NAME,
         json.dumps({"title": title, "body": body}, ensure_ascii=False, indent=2)
         + "\n",
-        encoding="utf-8",
     )
     return True
 
