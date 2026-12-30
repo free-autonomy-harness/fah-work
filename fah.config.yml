@@ -110,3 +110,26 @@ test_user:
       model_route: nemotron-super-vl-nvidia
     confirmation:
       min_evidence_steps: 1
+  # Test-user Harness² phase 1 (scripts/test_user_harness2.py): параллельные
+  # кандидаты A («голый», explore) и B (знает задание, goal) + отчёт
+  # testuser-harness2-report.json. Отдельная секция-сосед: test_user.harness2
+  # строго парсится test_user_scheme.py (лишние ключи там — ошибка), поэтому
+  # phase 1 читает только harness2_abc. enabled=false (дефолт) — скрипт пишет
+  # noop-отчёт disabled и выходит 0, daily не затрагивается. Все параметры
+  # (модели/маршруты, шаги, таймауты, base_url) — только отсюда.
+  harness2_abc:
+    enabled: false
+    parallel: true
+    session_timeout_seconds: 1800
+    base_url: https://free-autonomy-harness.github.io/fain/
+    candidates:
+      - name: A
+        strategy: explore
+        knows_task: false
+        max_steps: 8
+        model_route: nemotron-super-vl-nvidia
+      - name: B
+        strategy: goal
+        knows_task: true
+        max_steps: 8
+        model_route: nemotron-super-vl-nvidia
