@@ -1010,5 +1010,108 @@ class CliSchemeHookTest(unittest.TestCase):
             self.assertEqual(report["error"]["source"], "config")
 
 
+
+class SchemeBoundedReadsTest(unittest.TestCase):
+    """P3: bounded reads конфига/манифеста/трассы в test_user_scheme.py."""
+
+    def test_limits_aligned_with_gitleaks_meta(self) -> None:
+        self.assertEqual(tus.MAX_CONFIG_BYTES, 1024 * 1024)
+        self.assertEqual(tus.MAX_JSON_BYTES, 1024 * 1024)
+        self.assertEqual(tus.MAX_TRACE_BYTES, 1024 * 1024)
+
+    def test_config_at_limit_passes_and_oversized_fails_closed(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp) / "fah.config.yml", valid_section())
+            text = path.read_text(encoding="utf-8")
+            base = tus.load_config(path, env={})
+            assert base is not None
+            pad = tus.MAX_CONFIG_BYTES - len(text.encode("utf-8"))
+            # Точно на лимите: валидный YAML с комментарием-паддингом.
+            padded = text + "#" + "x" * (pad - 2) + "\n"
+            self.assertEqual(len(padded.encode("utf-8")), tus.MAX_CONFIG_BYTES)
+            path.write_text(padded, encoding="utf-8")
+            at_limit = tus.load_config(path, env={})
+            assert at_limit is not None
+            self.assertEqual(at_limit, base)
+            # Лимит + 1 байт → прежняя SchemeError source=config.
+            path.write_text(padded + " ", encoding="utf-8")
+            with self.assertRaises(tus.SchemeError) as ctx:
+                tus.load_config(path, env={})
+            self.assertEqual(ctx.exception.source, "config")
+            self.assertIn("cannot read config", str(ctx.exception))
+            # Каталог вместо файла → та же ошибка, не crash.
+            with self.assertRaises(tus.SchemeError) as ctx:
+                tus.load_config(Path(tmp), env={})
+            self.assertEqual(ctx.exception.source, "config")
+            self.assertIn("cannot read config", str(ctx.exception))
+
+    def test_config_symlink_still_followed_for_operator_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = write_config(Path(tmp) / "real.yml", valid_section())
+            link = Path(tmp) / "fah.config.yml"
+            link.symlink_to(real)
+            config = tus.load_config(link, env={})
+            assert config is not None
+            self.assertTrue(config.enabled)
+
+    def test_summarize_session_normal_and_at_limit(self) -> None:
+        manifest = {"ok": True, "stopped_reason": "model_stop", "steps": 2}
+        trace = (
+            json.dumps({"step": 0, "action": "goto", "target": FAIN_URL}) + "\n"
+            + json.dumps({"step": 1, "action": "stop", "reason": "done"}) + "\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            (out_dir / tub.MANIFEST_NAME).write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            (out_dir / tub.TRACE_NAME).write_text(trace, encoding="utf-8")
+            summary = tus.summarize_session(out_dir)
+            self.assertTrue(summary["ok"])
+            self.assertEqual([e["action"] for e in summary["events"]], ["goto", "stop"])
+            self.assertEqual(summary["steps"], 2)
+            # Ровно на лимитах — байт-в-байт тот же результат.
+            with mock.patch.object(
+                tus, "MAX_JSON_BYTES", len(json.dumps(manifest).encode("utf-8"))
+            ), mock.patch.object(tus, "MAX_TRACE_BYTES", len(trace.encode("utf-8"))):
+                self.assertEqual(tus.summarize_session(out_dir), summary)
+
+    def test_summarize_session_oversized_falls_back(self) -> None:
+        manifest = {"ok": True, "stopped_reason": "model_stop", "steps": 2}
+        trace = json.dumps({"step": 0, "action": "goto", "target": FAIN_URL}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            (out_dir / tub.MANIFEST_NAME).write_text(
+                json.dumps(manifest) + " " * 512, encoding="utf-8"
+            )
+            (out_dir / tub.TRACE_NAME).write_text(trace + " " * 1024, encoding="utf-8")
+            with mock.patch.object(tus, "MAX_JSON_BYTES", 64), mock.patch.object(
+                tus, "MAX_TRACE_BYTES", 64
+            ):
+                summary = tus.summarize_session(out_dir)
+            self.assertFalse(summary["ok"])  # oversize manifest → {}
+            self.assertEqual(summary["events"], [])  # oversize trace → []
+            self.assertEqual(summary["stopped_reason"], "unknown")
+
+    def test_summarize_session_symlink_not_followed(self) -> None:
+        manifest = {"ok": True, "stopped_reason": "model_stop", "steps": 3}
+        trace = json.dumps({"step": 0, "action": "goto", "target": FAIN_URL}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            victim = Path(tmp) / "victim.json"
+            victim.write_text(json.dumps(manifest), encoding="utf-8")
+            victim_trace = Path(tmp) / "victim.jsonl"
+            victim_trace.write_text(trace, encoding="utf-8")
+            (out_dir / tub.MANIFEST_NAME).symlink_to(victim)
+            (out_dir / tub.TRACE_NAME).symlink_to(victim_trace)
+            summary = tus.summarize_session(out_dir)
+            self.assertFalse(summary["ok"])
+            self.assertEqual(summary["steps"], 0)
+            self.assertEqual(summary["events"], [])
+            self.assertEqual(summary["stopped_reason"], "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
