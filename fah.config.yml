@@ -133,3 +133,11 @@ test_user:
         knows_task: true
         max_steps: 8
         model_route: nemotron-super-vl-nvidia
+    candidate_C:
+      name: C
+      strategy: verify
+      knows_task: true
+      max_steps: 8
+      model_route: nemotron-super-vl-nvidia
+    confirmation:
+      min_evidence_steps: 1

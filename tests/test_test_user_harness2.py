@@ -213,6 +213,14 @@ class DisabledByDefaultTest(unittest.TestCase):
         self.assertEqual([c.name for c in config.candidates], ["A", "B"])
         self.assertEqual([c.strategy for c in config.candidates], ["explore", "goal"])
         self.assertEqual(config.base_url, BASE_URL)
+        # Phase 2: кандидат C и порог подтверждения из той же секции.
+        self.assertIsNotNone(config.candidate_c)
+        self.assertEqual(config.candidate_c.name, "C")
+        self.assertEqual(config.candidate_c.strategy, "verify")
+        self.assertTrue(config.candidate_c.knows_task)
+        self.assertIsNotNone(config.confirmation)
+        self.assertGreaterEqual(config.confirmation.min_evidence_steps, 1)
+        self.assertEqual(config.candidate_c.model_route, "nemotron-super-vl-nvidia")
         # Соседняя секция test_user.harness2 (A/B/C) не сломана добавлением.
         scheme = tus.load_config(env={})
         self.assertIsNotNone(scheme)
@@ -734,6 +742,317 @@ class ClassifyReasonTest(unittest.TestCase):
         self.assertEqual(tuh.classify_reason("кнопка сломана, не работает"), "broken")
         self.assertEqual(tuh.classify_reason("всё понятно, работает"), "clear")
         self.assertEqual(tuh.classify_reason("перешёл на settings"), "note")
+
+
+def phase2_section(**overrides) -> dict:
+    section = valid_section()
+    section["candidate_C"] = {
+        "name": "C",
+        "strategy": "verify",
+        "knows_task": True,
+        "max_steps": 6,
+        "model_route": "nemotron-super-vl-nvidia",
+    }
+    section["confirmation"] = {"min_evidence_steps": 1}
+    section.update(overrides)
+    return section
+
+
+class Phase2ConfigTest(unittest.TestCase):
+    def _parse(self, section) -> tuh.Harness2Config:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_config(Path(tmp) / "fah.config.yml", section)
+            config = tuh.load_config(path, env={})
+        assert config is not None
+        return config
+
+    def test_phase2_section_parses(self) -> None:
+        config = self._parse(phase2_section())
+        self.assertIsNotNone(config.candidate_c)
+        assert config.candidate_c is not None and config.confirmation is not None
+        self.assertEqual(
+            (
+                config.candidate_c.name,
+                config.candidate_c.strategy,
+                config.candidate_c.knows_task,
+                config.candidate_c.max_steps,
+            ),
+            ("C", "verify", True, 6),
+        )
+        self.assertEqual(config.confirmation.min_evidence_steps, 1)
+
+    def test_phase1_section_without_phase2_keys_still_parses(self) -> None:
+        config = self._parse(valid_section())
+        self.assertIsNone(config.candidate_c)
+        self.assertIsNone(config.confirmation)
+
+    def test_half_phase2_keys_fail_closed(self) -> None:
+        no_conf = phase2_section()
+        del no_conf["confirmation"]
+        no_c = phase2_section()
+        del no_c["candidate_C"]
+        for section in (no_conf, no_c):
+            with self.subTest(section=section):
+                with self.assertRaises(tuh.Harness2Error) as ctx:
+                    self._parse(section)
+                self.assertEqual(ctx.exception.source, "config")
+                self.assertIn("candidate_C and confirmation", str(ctx.exception))
+
+    def test_bad_phase2_values_fail_closed(self) -> None:
+        c = phase2_section()["candidate_C"]
+        bad_cases = [
+            phase2_section(candidate_C={**c, "name": "B"}),
+            phase2_section(candidate_C={**c, "strategy": "goal"}),
+            phase2_section(candidate_C={**c, "knows_task": False}),
+            phase2_section(candidate_C={**c, "max_steps": 1}),
+            phase2_section(candidate_C={**c, "unknown": 1}),
+            phase2_section(confirmation={}),
+            phase2_section(confirmation={"min_evidence_steps": -1}),
+            phase2_section(confirmation={"min_evidence_steps": True}),
+            phase2_section(confirmation={"min_evidence_steps": 1, "extra": 2}),
+        ]
+        for section in bad_cases:
+            with self.subTest(section=section):
+                with self.assertRaises(tuh.Harness2Error) as ctx:
+                    self._parse(section)
+                self.assertEqual(ctx.exception.source, "config")
+
+
+class Phase2VerifierFlowTest(unittest.TestCase):
+    """C запускает свою сессию после A|B; агрегация confirmed/unconfirmed."""
+
+    def _run(
+        self,
+        *,
+        scripts: dict[str, list[dict]] | None = None,
+        min_evidence_steps: int = 1,
+        section_overrides: dict | None = None,
+        wrap_run=None,
+    ):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name) / "out"
+        overrides = dict(section_overrides or {})
+        overrides["confirmation"] = {"min_evidence_steps": min_evidence_steps}
+        config = tuh.parse_section(phase2_section(**overrides))
+        scripts = scripts or {
+            "explore": [{"action": "scroll", "target": "10", "reason": "A: непонятно меню"}],
+            "goal": [{"action": "click", "target": "text=Settings", "reason": "B: Settings понятно, работает"}],
+            "verify": [{"action": "scroll", "target": "10", "reason": "a: непонятно   меню"}],
+        }
+        order: list[str] = []
+        seen: dict[str, dict] = {}
+        lock = threading.Lock()
+
+        def model_factory(spec, task_text, model, prefixes, timeout, context=""):
+            with lock:
+                order.append(spec.name)
+                seen[spec.name] = {
+                    "task_text": task_text,
+                    "context": context,
+                    "strategy": spec.strategy,
+                }
+            stop_reason = "stop" if spec.name != "C" else "done-c"
+            return ScriptedModel(
+                [*scripts.get(spec.strategy, []), {"action": "stop", "reason": stop_reason}]
+            )
+
+        original = tuh.run_browser_session
+
+        def wrapped(driver, model, cand_dir, **kwargs):
+            manifest = original(driver, model, cand_dir, **kwargs)
+            if wrap_run is not None:
+                wrap_run(Path(cand_dir))
+            return manifest
+
+        with mock.patch.object(tuh, "run_browser_session", side_effect=wrapped):
+            report = tuh.run_harness2(
+                config=config,
+                base_url=BASE_URL,
+                task_text=TASK,
+                out_dir=out_dir,
+                task_source="task_file",
+                driver_factory=lambda: FakeDriver(),
+                model_factory=model_factory,
+            )
+        return out_dir, report, seen, order
+
+    def test_c_runs_after_ab_with_verify_strategy_and_context(self) -> None:
+        out_dir, report, seen, order = self._run()
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["status"], "completed")
+        # Порядок: сначала A|B (параллельно), затем C последовательно.
+        self.assertEqual(sorted(order[:2]), ["A", "B"])
+        self.assertEqual(order[2], "C")
+        self.assertEqual(seen["C"]["strategy"], "verify")
+        self.assertIsNotNone(seen["C"]["task_text"])
+        self.assertIn(TASK, seen["C"]["task_text"])
+        # C видит спорные места и находки/трассы A и B в контексте.
+        context = seen["C"]["context"]
+        self.assertIn("непонятно меню", context)
+        self.assertIn("Кандидат A", context)
+        self.assertIn("Кандидат B", context)
+        self.assertTrue((out_dir / "C" / tuh.TRACE_NAME).is_file())
+        c_entry = report["candidate_C"]
+        for field in ("status", "trace_path", "findings", "metrics", "disputed_spots_count"):
+            self.assertIn(field, c_entry)
+        self.assertEqual(c_entry["status"], "ok")
+        self.assertEqual(c_entry["trace_path"], f"C/{tuh.TRACE_NAME}")
+        # Спорные места: A unclear "непонятно меню" vs B clear (расхождение).
+        self.assertEqual(c_entry["disputed_spots_count"], 2)
+
+    def test_match_confirms_and_no_match_unconfirmed(self) -> None:
+        # A: "непонятно меню" (unclear), B: "Settings понятно, работает" (clear),
+        # C повторяет A-находку в другом регистре/пробелах → match только у A.
+        out_dir, report, _seen, _order = self._run()
+        verified = report["verified_findings"]
+        unconfirmed = report["unconfirmed_findings"]
+        self.assertEqual(len(verified), 1, verified)
+        self.assertEqual(verified[0]["source"], "A")
+        self.assertEqual(verified[0]["kind"], "unclear")
+        self.assertEqual(verified[0]["detail"], "A: непонятно меню")
+        self.assertTrue(verified[0]["confirmed_by_C"])
+        self.assertGreaterEqual(verified[0]["evidence_steps"], 1)
+        self.assertTrue(unconfirmed, unconfirmed)
+        self.assertTrue(all(not item["confirmed_by_C"] for item in unconfirmed))
+        self.assertEqual(
+            {item["source"] for item in unconfirmed}, {"A", "B"}
+        )
+        # Схема v2 и digest-секции.
+        on_disk = json.loads((out_dir / tuh.REPORT_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["schema"], "testuser-harness2-report/v2")
+        for field in (
+            "candidates", "candidate_C", "verified_findings", "unconfirmed_findings",
+            "config_snapshot", "generated_at", "disputed_spots",
+        ):
+            self.assertIn(field, on_disk)
+        # v1-поля сохранены.
+        self.assertEqual(set(on_disk["candidates"]), {"A", "B"})
+        for name in ("A", "B"):
+            for field in ("task", "trace_path", "findings", "metrics"):
+                self.assertIn(field, on_disk["candidates"][name])
+        digest = (out_dir / tuh.DIGEST_NAME).read_text(encoding="utf-8")
+        self.assertIn("Кандидат C", digest)
+        self.assertIn("verified", digest)
+        self.assertIn("unconfirmed", digest)
+
+    def test_threshold_not_reached_demotes_to_unconfirmed(self) -> None:
+        # C: только stop с matching-reason → 1 evidence-шаг; порог 2 → не подтверждено.
+        scripts = {
+            "explore": [{"action": "scroll", "target": "10", "reason": "A: непонятно меню"}],
+            "goal": [{"action": "click", "target": "text=Settings", "reason": "B: работает"}],
+            "verify": [{"action": "stop", "reason": "a: непонятно меню"}],
+        }
+        out_dir, report, _seen, _order = self._run(
+            scripts=scripts, min_evidence_steps=2
+        )
+        self.assertEqual(report["verified_findings"], [])
+        self.assertTrue(report["unconfirmed_findings"])
+        a_item = next(
+            item for item in report["unconfirmed_findings"]
+            if item["source"] == "A" and item["kind"] == "unclear"
+        )
+        self.assertFalse(a_item["confirmed_by_C"])
+        self.assertTrue(a_item["matched_by_C"])  # match был, но порог не достигнут
+        self.assertLess(a_item["evidence_steps"], 2)
+        self.assertEqual(report["candidate_C"]["metrics"]["evidence_steps"], 1)
+
+    def test_verifier_not_run_when_phase2_absent(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name) / "out"
+        order: list[str] = []
+
+        def model_factory(spec, task_text, model, prefixes, timeout):
+            order.append(spec.name)
+            return ScriptedModel([{"action": "scroll", "target": "10", "reason": "e"}])
+
+        report = tuh.run_harness2(
+            config=tuh.parse_section(valid_section()),
+            base_url=BASE_URL,
+            task_text=TASK,
+            out_dir=out_dir,
+            driver_factory=lambda: FakeDriver(),
+            model_factory=model_factory,
+        )
+        self.assertEqual(sorted(order), ["A", "B"])
+        self.assertIsNone(report["candidate_C"])
+        self.assertEqual(report["verified_findings"], [])
+        self.assertEqual(report["unconfirmed_findings"], [])
+        self.assertEqual(report["schema"], "testuser-harness2-report/v2")
+
+    def test_oversize_trace_for_c_context_is_clean_error(self) -> None:
+        def blow_up(cand_dir: Path) -> None:
+            if cand_dir.name == "A":
+                (cand_dir / tuh.TRACE_NAME).write_bytes(b"x" * (tuh.MAX_TRACE_BYTES + 1))
+
+        with self.assertRaises(tuh.Harness2Error) as ctx:
+            self._run(wrap_run=blow_up)
+        self.assertEqual(ctx.exception.source, "trace")
+        self.assertIn("cannot read trace A", str(ctx.exception))
+
+    def test_read_trace_bounded_oversize_at_limit_and_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.jsonl"
+            line = json.dumps({"step": 1, "action": "scroll"}) + "\n"
+            path.write_text(line, encoding="utf-8")
+            records = tuh.read_trace_bounded(path)
+            self.assertEqual(records[0]["action"], "scroll")
+            self.assertEqual(tuh.read_trace_bounded(Path(tmp) / "absent.jsonl"), [])
+            oversized = Path(tmp) / "big.jsonl"
+            oversized.write_bytes(b"A" * (tuh.MAX_TRACE_BYTES + 1))
+            with self.assertRaises(tuh.Harness2Error) as ctx:
+                tuh.read_trace_bounded(oversized, what="trace A")
+            self.assertIn("cannot read trace A", str(ctx.exception))
+            link = Path(tmp) / "link.jsonl"
+            link.symlink_to(path)
+            with self.assertRaises(tuh.Harness2Error):
+                tuh.read_trace_bounded(link, what="trace B")
+
+
+class Phase2DisputedSpotsTest(unittest.TestCase):
+    def test_divergence_kind_detail_and_all_broken(self) -> None:
+        a = [
+            {"kind": "unclear", "text": "меню непонятно"},
+            {"kind": "clear", "text": "Общее"},
+            {"kind": "broken", "text": "кнопка не работает"},
+            {"kind": "note", "text": "просто заметка"},
+        ]
+        b = [
+            {"kind": "clear", "text": "меню непонятно"},  # расхождение kind
+            {"kind": "clear", "text": "  ОБЩЕЕ "},  # совпадение после normalize
+            {"kind": "broken", "text": "кнопка не работает"},  # broken у обоих
+            {"kind": "note", "text": "другая заметка"},  # расхождение detail
+        ]
+        spots = tuh.compute_disputed_spots(a, b)
+        keys = [(s["kind"], s["detail"], s["sources"]) for s in spots]
+        self.assertEqual(
+            keys,
+            [
+                ("unclear", "меню непонятно", ["A"]),
+                ("broken", "кнопка не работает", ["A", "B"]),
+                ("note", "просто заметка", ["A"]),
+                ("clear", "меню непонятно", ["B"]),
+                ("note", "другая заметка", ["B"]),
+            ],
+        )
+        # Детерминированность: повторный вызов даёт тот же результат.
+        self.assertEqual(spots, tuh.compute_disputed_spots(a, b))
+
+    def test_no_disputes_when_identical(self) -> None:
+        a = [{"kind": "clear", "text": "Всё работает"}]
+        b = [{"kind": "clear", "text": "всё   РАБОТАЕТ"}]
+        self.assertEqual(tuh.compute_disputed_spots(a, b), [])
+
+    def test_normalize_key_and_empty_detail_ignored(self) -> None:
+        self.assertEqual(tuh.normalize_key_part("  Hello \t  WORLD "), "hello world")
+        self.assertEqual(
+            tuh.finding_key({"kind": " Broken ", "text": "A  B"}),
+            ("broken", "a b"),
+        )
+        self.assertEqual(
+            tuh.compute_disputed_spots([{"kind": "note", "text": "   "}], []), []
+        )
 
 
 if __name__ == "__main__":

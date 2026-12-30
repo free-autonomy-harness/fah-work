@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-user Harness² phase 1: parallel A|B browser sessions + report.
+"""Test-user Harness² phase 1+2: parallel A|B sessions, verifier C, report v2.
 
 Кандидат A («голый») — сессия БЕЗ знания задания: свободное исследование UI.
 Кандидат B («знает задание») — та же браузерная сессия, но с начальным
@@ -8,18 +8,33 @@ assembler_layer.run_parallel_ordered) и переиспользуют драйв
 scripts/test_user_browser.py (run_browser_session, PlaywrightDriver,
 NvidiaDecisionModel, BrowserDriver/DecisionModel) без копипасты.
 
+Phase 2: ПОСЛЕ A|B последовательно запускается кандидат C (верификатор,
+strategy=verify, knows_task=true, prompt_strategy=verify): его задача строится
+из спорных мест находок A и B (расхождение kind/detail + все broken) и
+исходного задания; вход C — обе трассы+находки A/B (bounded read). Находка
+A/B CONFIRMED, если сессия C дала matching-находку (детерминированное
+правило: normalized kind + normalized detail, normalize = lower + collapse
+whitespace; без fuzzy) и у сессии C >= ``confirmation.min_evidence_steps``
+evidence-шагов; иначе UNCONFIRMED.
+
 Артефакты (--out-dir):
-- ``testuser-harness2-report.json`` — отчёт phase 1 (схема
-  ``testuser-harness2-report/v1``): candidates {A: {task, trace_path,
-  findings[], metrics}, B: {...}}, config_snapshot, generated_at;
-- ``testuser-harness2-digest.md`` — краткий markdown-дайджест;
-- ``A/`` и ``B/`` — полные артефакты сессий (trace, manifest, скриншоты).
+- ``testuser-harness2-report.json`` — отчёт (схема
+  ``testuser-harness2-report/v2``): v1-поля candidates {A: {task, trace_path,
+  findings[], metrics}, B: {...}}, config_snapshot, generated_at + phase 2:
+  candidate_C {status, trace_path, findings[], metrics, disputed_spots_count,
+  ...}, verified_findings[], unconfirmed_findings[];
+- ``testuser-harness2-digest.md`` — краткий markdown-дайджест (включая
+  секции verified/unconfirmed);
+- ``A/``, ``B/`` и ``C/`` — полные артефакты сессий (trace, manifest, скриншоты).
 
 Конфигурация — соседняя секция ``test_user.harness2_abc`` в fah.config.yml
 (рядом с существующей ``test_user.harness2``, которую строго парсит
 test_user_scheme.py; добавление ключей внутрь неё сломало бы схему A/B/C).
-Все параметры (число сессий/кандидатов, модели, шаги, таймауты, base_url)
-берутся из секции; в коде только именованные дефолты-капы для bounded read.
+Все параметры (число сессий/кандидатов, модели, шаги, таймауты, base_url,
+кандидат C, порог подтверждения) берутся из секции; в коде только
+именованные дефолты-капы для bounded read/текста. Секции ``candidate_C`` и
+``confirmation`` опциональны парой: без них — совместимый phase 1 режим
+(A|B без C, candidate_C=null, verified/unconfirmed пусты).
 Без ``enabled: true`` скрипт пишет noop-отчёт со status=disabled и выходит 0.
 
 Fail-closed: task-file и config читаются bounded-read (limit+1, O_NOFOLLOW,
@@ -66,7 +81,7 @@ from test_user_browser import (  # noqa: E402
 )
 import test_user_task as tut  # noqa: E402
 
-REPORT_SCHEMA = "testuser-harness2-report/v1"
+REPORT_SCHEMA = "testuser-harness2-report/v2"
 REPORT_NAME = "testuser-harness2-report.json"
 DIGEST_NAME = "testuser-harness2-digest.md"
 SECTION_PATH = ("test_user", "harness2_abc")
@@ -76,6 +91,9 @@ ENV_ISSUE_REPO = "TEST_USER_HARNESS2_ISSUE_REPO"
 
 CANDIDATE_NAMES = ("A", "B")
 CANDIDATE_STRATEGIES = ("explore", "goal")
+VERIFIER_NAME = "C"
+VERIFIER_STRATEGY = "verify"
+FINDING_KINDS = ("clear", "unclear", "broken", "note")
 
 # Bounded reads (волна bounded reads, паттерн gitleaks_scan._read_regular_bytes):
 # лимит+1, O_NOFOLLOW на открытии, S_ISREG по fstat, EFBIG при превышении.
@@ -88,6 +106,7 @@ MAX_TASK_BYTES = 65536  # как review_fix_run.MAX_TASK_BYTES (task input)
 # Пределы текста в отчёте (защита от раздувания артефакта, не параметры схемы).
 MAX_FINDING_CHARS = 400
 MAX_ERROR_CHARS = 400
+MAX_VERIFY_TASK_CHARS = 8000  # кап текста задания C (не параметр схемы)
 
 
 class Harness2Error(ValueError):
@@ -117,12 +136,19 @@ class CandidateConfig:
 
 
 @dataclass(frozen=True)
+class ConfirmationConfig:
+    min_evidence_steps: int
+
+
+@dataclass(frozen=True)
 class Harness2Config:
     enabled: bool
     parallel: bool
     session_timeout_seconds: float
     base_url: str
     candidates: tuple[CandidateConfig, ...]
+    candidate_c: CandidateConfig | None = None
+    confirmation: ConfirmationConfig | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -216,13 +242,20 @@ def _req_obj(value: Any, where: str) -> dict[str, Any]:
     return value
 
 
-def _check_keys(mapping: Mapping[str, Any], *, required: set[str], where: str) -> None:
+def _check_keys(
+    mapping: Mapping[str, Any],
+    *,
+    required: set[str],
+    where: str,
+    optional: set[str] | None = None,
+) -> None:
     missing = sorted(required - set(mapping))
     if missing:
         raise Harness2Error(
             "action", f"{where}: missing keys: {', '.join(missing)}", source="config"
         )
-    unknown = sorted(set(mapping) - required)
+    allowed = required | (optional or set())
+    unknown = sorted(set(mapping) - allowed)
     if unknown:
         raise Harness2Error(
             "action", f"{where}: unknown keys: {', '.join(unknown)}", source="config"
@@ -305,15 +338,74 @@ def _parse_candidates(raw: Any) -> tuple[CandidateConfig, ...]:
     return tuple(specs)
 
 
-def parse_section(section: Any) -> Harness2Config:
-    """Строгий разбор секции test_user.harness2_abc (fail-closed)."""
-    where = "test_user.harness2_abc"
-    obj = _req_obj(section, where)
+def _parse_verifier(raw: Any) -> CandidateConfig:
+    """Разбор test_user.harness2_abc.candidate_C (verify, knows_task=true)."""
+    where = "test_user.harness2_abc.candidate_C"
+    obj = _req_obj(raw, where)
     _check_keys(
         obj,
-        required={"enabled", "parallel", "session_timeout_seconds", "base_url", "candidates"},
+        required={"name", "strategy", "knows_task", "max_steps", "model_route"},
         where=where,
     )
+    name = _req_str(obj["name"], f"{where}.name")
+    if name != VERIFIER_NAME:
+        raise Harness2Error(
+            "action", f"{where}.name: must be {VERIFIER_NAME!r}, got {name!r}", source="config"
+        )
+    strategy = _req_str(obj["strategy"], f"{where}.strategy")
+    if strategy != VERIFIER_STRATEGY:
+        raise Harness2Error(
+            "action",
+            f"{where}.strategy: must be {VERIFIER_STRATEGY!r}, got {strategy!r}",
+            source="config",
+        )
+    knows_task = _req_bool(obj["knows_task"], f"{where}.knows_task")
+    if not knows_task:
+        raise Harness2Error(
+            "action", f"{where}: strategy 'verify' must have knows_task=true", source="config"
+        )
+    return CandidateConfig(
+        name=name,
+        strategy=strategy,
+        knows_task=knows_task,
+        max_steps=_req_int(obj["max_steps"], f"{where}.max_steps", minimum=2),
+        model_route=_req_str(obj["model_route"], f"{where}.model_route"),
+    )
+
+
+def _parse_confirmation(raw: Any) -> ConfirmationConfig:
+    """Разбор test_user.harness2_abc.confirmation (min_evidence_steps >= 0)."""
+    where = "test_user.harness2_abc.confirmation"
+    obj = _req_obj(raw, where)
+    _check_keys(obj, required={"min_evidence_steps"}, where=where)
+    return ConfirmationConfig(
+        min_evidence_steps=_req_int(
+            obj["min_evidence_steps"], f"{where}.min_evidence_steps", minimum=0
+        )
+    )
+
+
+def parse_section(section: Any) -> Harness2Config:
+    """Строгий разбор секции test_user.harness2_abc (fail-closed).
+
+    Phase 1 ключи обязательны; phase 2 ключи ``candidate_C`` и ``confirmation``
+    опциональны, но только парой (иначе fail-closed — неполная phase 2).
+    """
+    where = "test_user.harness2_abc"
+    obj = _req_obj(section, where)
+    required = {"enabled", "parallel", "session_timeout_seconds", "base_url", "candidates"}
+    optional = {"candidate_C", "confirmation"}
+    _check_keys(obj, required=required, where=where, optional=optional)
+    has_c = "candidate_C" in obj
+    has_conf = "confirmation" in obj
+    if has_c != has_conf:
+        missing = "confirmation" if has_c else "candidate_C"
+        raise Harness2Error(
+            "action",
+            f"{where}: phase 2 keys candidate_C and confirmation must be provided together "
+            f"(missing {missing})",
+            source="config",
+        )
     return Harness2Config(
         enabled=_req_bool(obj["enabled"], f"{where}.enabled"),
         parallel=_req_bool(obj["parallel"], f"{where}.parallel"),
@@ -322,6 +414,8 @@ def parse_section(section: Any) -> Harness2Config:
         ),
         base_url=normalize_base_url(obj["base_url"], f"{where}.base_url"),
         candidates=_parse_candidates(obj["candidates"]),
+        candidate_c=_parse_verifier(obj["candidate_C"]) if has_c else None,
+        confirmation=_parse_confirmation(obj["confirmation"]) if has_conf else None,
     )
 
 
@@ -403,7 +497,7 @@ def config_snapshot(
     if config is None:
         return None
     resolved = resolved or {}
-    return {
+    snapshot: dict[str, Any] = {
         "enabled": config.enabled,
         "parallel": config.parallel,
         "session_timeout_seconds": config.session_timeout_seconds,
@@ -420,6 +514,21 @@ def config_snapshot(
             for spec in config.candidates
         ],
     }
+    if config.candidate_c is not None:
+        spec = config.candidate_c
+        snapshot["candidate_C"] = {
+            "name": spec.name,
+            "strategy": spec.strategy,
+            "knows_task": spec.knows_task,
+            "max_steps": spec.max_steps,
+            "model_route": spec.model_route,
+            "model": resolved.get(spec.name, ""),
+        }
+    if config.confirmation is not None:
+        snapshot["confirmation"] = {
+            "min_evidence_steps": config.confirmation.min_evidence_steps
+        }
+    return snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +658,9 @@ def collect_findings(
         reason = scrub(str(rec.get("reason") or "")).strip()
         if not reason:
             continue
+        # Бутстрап сессии (стартовый goto) — не наблюдение пользователя.
+        if action == "goto" and step == 0 and reason == "session start":
+            continue
         findings.append(
             {
                 "kind": classify_reason(reason),
@@ -579,6 +691,253 @@ def collect_findings(
 
 
 # ---------------------------------------------------------------------------
+# Phase 2: bounded trace read, спорные места, подтверждение находок C.
+# ---------------------------------------------------------------------------
+
+
+def read_trace_bounded(path: str | Path, *, what: str = "trace") -> list[dict[str, Any]]:
+    """Bounded-чтение трассы (JSONL) для контекста C.
+
+    Отсутствующий файл (кандидат пропущен/не запускался) → пустой список.
+    Oversize/симлинк/не-регулярный/нечитаемый файл → Harness2Error (clean error).
+    """
+    p = Path(path)
+    try:
+        raw = read_bounded_bytes(p, MAX_TRACE_BYTES, what=what)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise Harness2Error(
+            "action", f"cannot read {what} {p.name}: {exc}", source="trace"
+        ) from exc
+    text = raw.decode("utf-8", "replace")
+    records: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def normalize_key_part(value: Any) -> str:
+    """Детерминированная нормализация: lower + collapse whitespace."""
+    return " ".join(str(value or "").lower().split())
+
+
+def finding_key(finding: Mapping[str, Any]) -> tuple[str, str]:
+    """Ключ соответствия находок: (normalized kind, normalized detail)."""
+    return (
+        normalize_key_part(finding.get("kind")),
+        normalize_key_part(finding.get("text")),
+    )
+
+
+def compute_disputed_spots(
+    a_findings: Sequence[Mapping[str, Any]],
+    b_findings: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Спорные места A|B (детерминированно, без fuzzy).
+
+    Находка спорная, если (а) её нормализованный kind == "broken" (все broken),
+    или (б) её нормализованный ключ (kind, detail) отсутствует в находках
+    другого кандидата (расхождение kind и/или detail). Порядок: сначала
+    находки A, затем B; дубли по ключу схлопываются с объединением sources.
+    """
+    keys_by_source = {
+        "A": {finding_key(f) for f in a_findings if finding_key(f)[1]},
+        "B": {finding_key(f) for f in b_findings if finding_key(f)[1]},
+    }
+    spots: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    for source, findings in (("A", a_findings), ("B", b_findings)):
+        other_keys = keys_by_source["B" if source == "A" else "A"]
+        for finding in findings:
+            key = finding_key(finding)
+            kind, _detail = key
+            if not key[1]:
+                continue
+            if not (kind == "broken" or key not in other_keys):
+                continue
+            if key not in spots:
+                spots[key] = {
+                    "kind": kind,
+                    "detail": scrub(str(finding.get("text") or ""))[:MAX_FINDING_CHARS],
+                    "sources": [],
+                }
+                order.append(key)
+            if source not in spots[key]["sources"]:
+                spots[key]["sources"].append(source)
+    return [spots[key] for key in order]
+
+
+def load_candidate_traces(
+    out_dir: Path, candidates_report: Mapping[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """Bounded-чтение трасс A и B для контекста C (oversize → Harness2Error)."""
+    traces: dict[str, list[dict[str, Any]]] = {}
+    for name in CANDIDATE_NAMES:
+        entry = candidates_report.get(name)
+        trace_rel = entry.get("trace_path") if isinstance(entry, Mapping) else None
+        if not trace_rel:
+            traces[name] = []
+            continue
+        traces[name] = read_trace_bounded(
+            Path(out_dir) / str(trace_rel), what=f"trace {name}"
+        )
+    return traces
+
+
+def build_verifier_context(
+    *,
+    disputed_spots: Sequence[Mapping[str, Any]],
+    traces: Mapping[str, Sequence[Mapping[str, Any]]],
+    candidates_report: Mapping[str, Any],
+) -> str:
+    """Контекст C: спорные места + bounded-трассы и находки A|B (без fuzzy)."""
+    lines: list[str] = []
+    lines.append(
+        "Спорные места находок кандидатов A и B "
+        "(проверь каждое собственным действием и зафиксируй результат в reason):"
+    )
+    if disputed_spots:
+        for spot in disputed_spots:
+            sources = ",".join(str(s) for s in (spot.get("sources") or []))
+            lines.append(
+                f"- [{spot.get('kind')}] {spot.get('detail')} (кандидат: {sources})"
+            )
+    else:
+        lines.append("- спорных мест нет")
+    lines.append("")
+    lines.append("Трассы кандидатов A и B (bounded read):")
+    for name in CANDIDATE_NAMES:
+        records = list(traces.get(name) or [])
+        lines.append(f"Кандидат {name}: записей трассы {len(records)}")
+        for rec in records:
+            step = rec.get("step")
+            action = scrub(str(rec.get("action") or ""))
+            target = scrub(str(rec.get("target") or ""))[:200]
+            reason = scrub(str(rec.get("reason") or ""))[:MAX_FINDING_CHARS]
+            line = f"  шаг {step}: {action} {target} — {reason}"
+            if rec.get("result") != "ok":
+                line += f" (ошибка: {rec.get('result')})"
+            lines.append(line)
+    lines.append("")
+    lines.append("Находки кандидатов A и B:")
+    for name in CANDIDATE_NAMES:
+        entry = candidates_report.get(name)
+        findings = entry.get("findings") if isinstance(entry, Mapping) else None
+        if not findings:
+            lines.append(f"- {name}: находок нет")
+            continue
+        for finding in findings:
+            lines.append(
+                f"- {name} [{finding.get('kind')}]: {finding.get('text')}"
+            )
+    text = "\n".join(lines).strip()
+    if len(text) > MAX_VERIFY_TASK_CHARS:
+        return text[: MAX_VERIFY_TASK_CHARS - 1] + "…"
+    return text
+
+
+def build_verifier_task(
+    original_task: str,
+    *,
+    disputed_spots: Sequence[Mapping[str, Any]],
+    traces: Mapping[str, Sequence[Mapping[str, Any]]],
+    candidates_report: Mapping[str, Any],
+) -> str:
+    """Задача сессии C: исходное задание + спорные места + трассы/находки A|B."""
+    context = build_verifier_context(
+        disputed_spots=disputed_spots,
+        traces=traces,
+        candidates_report=candidates_report,
+    )
+    text = ((original_task or "").strip() + "\n\n" + context).strip()
+    if len(text) > MAX_VERIFY_TASK_CHARS:
+        return text[: MAX_VERIFY_TASK_CHARS - 1] + "…"
+    return text
+
+
+def _call_model_factory(
+    make_model: Callable[..., DecisionModel],
+    spec: CandidateConfig,
+    task: str | None,
+    model: str,
+    prefixes: Sequence[str],
+    timeout: float,
+    context: str,
+) -> DecisionModel:
+    """Вызвать фабрику модели; context передаётся, если фабрика его принимает."""
+    import inspect
+
+    try:
+        params = inspect.signature(make_model).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_context = "context" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_context:
+        return make_model(spec, task, model, prefixes, timeout, context=context)
+    return make_model(spec, task, model, prefixes, timeout)
+
+
+def aggregate_confirmation(
+    candidates_report: Mapping[str, Any],
+    candidate_c: Mapping[str, Any] | None,
+    *,
+    min_evidence_steps: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """CONFIRMED/UNCONFIRMED находки A и B по сессии C.
+
+    Правило (детерминированное, без fuzzy):
+    - находка A/B CONFIRMED, если в находках сессии C есть matching-находка
+      (normalized kind == и normalized detail ==; normalize = lower + collapse
+      whitespace) И у сессии C >= min_evidence_steps evidence-шагов;
+    - иначе UNCONFIRMED. Без сессии C (None) агрегация не выполняется.
+    """
+    if candidate_c is None:
+        return [], []
+    c_findings = candidate_c.get("findings")
+    c_keys = {
+        finding_key(f)
+        for f in (c_findings if isinstance(c_findings, list) else [])
+        if isinstance(f, Mapping) and finding_key(f)[1]
+    }
+    metrics = candidate_c.get("metrics") if isinstance(candidate_c.get("metrics"), Mapping) else {}
+    evidence_steps = int(metrics.get("evidence_steps") or 0)
+    enough_evidence = evidence_steps >= min_evidence_steps
+    verified: list[dict[str, Any]] = []
+    unconfirmed: list[dict[str, Any]] = []
+    for source in CANDIDATE_NAMES:
+        entry = candidates_report.get(source)
+        findings = entry.get("findings") if isinstance(entry, Mapping) else None
+        for finding in findings if isinstance(findings, list) else []:
+            if not isinstance(finding, Mapping):
+                continue
+            key = finding_key(finding)
+            matched = bool(key[1]) and key in c_keys
+            confirmed = bool(matched and enough_evidence)
+            item = {
+                "source": source,
+                "kind": key[0],
+                "detail": scrub(str(finding.get("text") or ""))[:MAX_FINDING_CHARS],
+                "evidence_steps": evidence_steps,
+                "confirmed_by_C": confirmed,
+                "matched_by_C": matched,
+                "step": finding.get("step"),
+                "url": finding.get("url"),
+            }
+            (verified if confirmed else unconfirmed).append(item)
+    return verified, unconfirmed
+
+
+# ---------------------------------------------------------------------------
 # Параллельный запуск A|B (reuse test_user_browser.run_browser_session).
 # ---------------------------------------------------------------------------
 
@@ -589,6 +948,7 @@ def _default_model_factory(
     model: str,
     prefixes: Sequence[str],
     timeout: float,
+    context: str = "",
 ) -> DecisionModel:
     return NvidiaDecisionModel(
         os.environ.get("NVIDIA_API_KEY", ""),
@@ -598,6 +958,7 @@ def _default_model_factory(
         allowed_prefixes=list(prefixes),
         prompt_strategy=spec.strategy,
         task_text=task if spec.knows_task else None,
+        context=context,
     )
 
 
@@ -708,26 +1069,26 @@ def run_harness2(
     out_dir: Path,
     task_source: str | None = None,
     driver_factory: Callable[[], Any] | None = None,
-    model_factory: Callable[
-        [CandidateConfig, str | None, str, Sequence[str], float], DecisionModel
-    ]
-    | None = None,
+    model_factory: Callable[..., DecisionModel] | None = None,
 ) -> dict[str, Any]:
-    """Запустить A и B (параллельно при config.parallel) и записать отчёт."""
+    """Запустить A и B (параллельно при config.parallel), затем C и записать отчёт."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     base_url = normalize_prefix(base_url)
     prefixes = [base_url]
-    resolved = {spec.name: resolve_model_route(spec.model_route) for spec in config.candidates}
+    all_specs = list(config.candidates)
+    if config.candidate_c is not None:
+        all_specs.append(config.candidate_c)
+    resolved = {spec.name: resolve_model_route(spec.model_route) for spec in all_specs}
     make_driver = driver_factory or PlaywrightDriver
     make_model = model_factory or _default_model_factory
     task = (task_text or "").strip()
-    if any(spec.knows_task for spec in config.candidates) and not task:
+    if any(spec.knows_task for spec in all_specs) and not task:
         raise Harness2Error(
             "action", "candidate B knows_task=true requires initial task text", source="config"
         )
 
-    def run_candidate(spec: CandidateConfig) -> dict[str, Any]:
+    def run_candidate(spec: CandidateConfig, *, context: str = "") -> dict[str, Any]:
         cand_dir = out_dir / spec.name
         cand_dir.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
@@ -747,12 +1108,14 @@ def run_harness2(
                 "duration_seconds": time.monotonic() - started,
             }
         try:
-            model = make_model(
+            model = _call_model_factory(
+                make_model,
                 spec,
                 task if spec.knows_task else None,
                 resolved[spec.name],
                 prefixes,
                 config.session_timeout_seconds,
+                context,
             )
             manifest = run_browser_session(
                 driver,
@@ -823,6 +1186,10 @@ def run_harness2(
         "task_chars": len(task),
         "config_snapshot": config_snapshot(config, resolved),
         "candidates": {},
+        "candidate_C": None,
+        "disputed_spots": [],
+        "verified_findings": [],
+        "unconfirmed_findings": [],
         "error": error,
     }
     if error is None and raw_results is not None:
@@ -833,7 +1200,40 @@ def run_harness2(
                 result=result,
                 out_dir=out_dir,
             )
-        statuses = [entry["status"] for entry in report["candidates"].values()]
+        # Phase 2: C запускается ПОСЛЕ A|B (последовательный шаг).
+        if config.candidate_c is not None and config.confirmation is not None:
+            traces = load_candidate_traces(out_dir, report["candidates"])
+            disputed = compute_disputed_spots(
+                report["candidates"].get("A", {}).get("findings") or [],
+                report["candidates"].get("B", {}).get("findings") or [],
+            )
+            report["disputed_spots"] = disputed
+            context = build_verifier_context(
+                disputed_spots=disputed,
+                traces=traces,
+                candidates_report=report["candidates"],
+            )
+            c_spec = config.candidate_c
+            c_result = run_candidate(c_spec, context=context)
+            c_entry = _candidate_entry(
+                spec=c_spec,
+                task_text=task,
+                result=c_result,
+                out_dir=out_dir,
+            )
+            c_entry["disputed_spots_count"] = len(disputed)
+            report["candidate_C"] = c_entry
+            verified, unconfirmed = aggregate_confirmation(
+                report["candidates"],
+                c_entry,
+                min_evidence_steps=config.confirmation.min_evidence_steps,
+            )
+            report["verified_findings"] = verified
+            report["unconfirmed_findings"] = unconfirmed
+        all_entries: dict[str, dict[str, Any]] = dict(report["candidates"])
+        if isinstance(report.get("candidate_C"), dict):
+            all_entries[VERIFIER_NAME] = report["candidate_C"]
+        statuses = [entry["status"] for entry in all_entries.values()]
         if statuses and all(status == "skipped" for status in statuses):
             report["status"] = "skipped"
             report["ok"] = True
@@ -849,7 +1249,7 @@ def run_harness2(
         if not report["ok"] and report["error"] is None:
             failed = [
                 f"{name}: {json.dumps(entry.get('error'), ensure_ascii=False)}"
-                for name, entry in report["candidates"].items()
+                for name, entry in all_entries.items()
                 if entry["status"] == "error"
             ]
             report["error"] = _error_dict(
@@ -877,12 +1277,16 @@ def build_disabled_report(
         "task_chars": 0,
         "config_snapshot": config_snapshot(config),
         "candidates": {},
+        "candidate_C": None,
+        "disputed_spots": [],
+        "verified_findings": [],
+        "unconfirmed_findings": [],
         "error": None,
     }
 
 
 def render_digest(report: Mapping[str, Any]) -> str:
-    lines = ["# test-user harness2 report (phase 1: A|B)", ""]
+    lines = ["# test-user harness2 report (phase 2: A|B + verify C)", ""]
     lines.append(f"- generated_at: {report.get('generated_at')}")
     lines.append(f"- status: {report.get('status')}")
     lines.append(f"- enabled: {report.get('enabled')}")
@@ -919,6 +1323,49 @@ def render_digest(report: Mapping[str, Any]) -> str:
                 lines.append(f"  - [{item.get('kind')}]{where}: {item.get('text')}")
         else:
             lines.append("- находок нет")
+    c_entry = report.get("candidate_C")
+    if isinstance(c_entry, Mapping):
+        metrics = c_entry.get("metrics") if isinstance(c_entry.get("metrics"), Mapping) else {}
+        lines.extend(["", f"## Кандидат C ({c_entry.get('strategy')}, верификатор)", ""])
+        lines.append(
+            f"- status: {c_entry.get('status')}; шагов: {metrics.get('steps', 0)}; "
+            f"evidence_steps: {metrics.get('evidence_steps', 0)}; "
+            f"спорных мест: {c_entry.get('disputed_spots_count', 0)}; "
+            f"время: {metrics.get('duration_seconds', 0)} с; "
+            f"stopped: {metrics.get('stopped_reason')}"
+        )
+        if c_entry.get("trace_path"):
+            lines.append(f"- trace: {c_entry.get('trace_path')}")
+        findings = c_entry.get("findings") if isinstance(c_entry.get("findings"), list) else []
+        if findings:
+            lines.append("- находки:")
+            for item in findings:
+                step = item.get("step")
+                where = f" (шаг {step})" if step is not None else ""
+                lines.append(f"  - [{item.get('kind')}]{where}: {item.get('text')}")
+        else:
+            lines.append("- находок нет")
+    verified = report.get("verified_findings")
+    unconfirmed = report.get("unconfirmed_findings")
+    if isinstance(verified, list) or isinstance(unconfirmed, list):
+        lines.extend(["", "## Подтверждённые находки (verified)", ""])
+        if isinstance(verified, list) and verified:
+            for item in verified:
+                lines.append(
+                    f"- [{item.get('source')}/{item.get('kind')}] {item.get('detail')} "
+                    f"(evidence_steps={item.get('evidence_steps')})"
+                )
+        else:
+            lines.append("- нет")
+        lines.extend(["", "## Неподтверждённые находки (unconfirmed)", ""])
+        if isinstance(unconfirmed, list) and unconfirmed:
+            for item in unconfirmed:
+                lines.append(
+                    f"- [{item.get('source')}/{item.get('kind')}] {item.get('detail')} "
+                    f"(evidence_steps={item.get('evidence_steps')})"
+                )
+        else:
+            lines.append("- нет")
     lines.append("")
     return "\n".join(lines)
 
@@ -1029,8 +1476,17 @@ def main(argv: list[str] | None = None) -> int:
                             "screenshots": (entry.get("metrics") or {}).get("screenshots", 0),
                             "findings": len(entry.get("findings") or []),
                         }
-                        for name, entry in report["candidates"].items()
+                        for name, entry in {
+                            **report["candidates"],
+                            **(
+                                {"C": report["candidate_C"]}
+                                if isinstance(report.get("candidate_C"), dict)
+                                else {}
+                            ),
+                        }.items()
                     },
+                    "verified_findings": len(report.get("verified_findings") or []),
+                    "unconfirmed_findings": len(report.get("unconfirmed_findings") or []),
                     "report": str(out_dir / REPORT_NAME),
                 },
                 ensure_ascii=False,
