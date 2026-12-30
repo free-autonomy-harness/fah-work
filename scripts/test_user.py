@@ -3023,6 +3023,7 @@ def dispatch_spec_merge(
     manage_repo: str,
     target_repo: str,
     pr_number: int,
+    head_sha: str,
 ) -> dict[str, Any]:
     """Доверенный merge SPEC PR через Admin App (`manage / spec-merge`).
 
@@ -3030,9 +3031,18 @@ def dispatch_spec_merge(
     обойти branch protection. Guard на стороне fah-manage-settings: merge
     разрешён только если PR меняет ровно один data-файл (SPEC.md).
 
+    `head_sha` (ровно 40 lowercase hex) — обязательный пин: spec-merge
+    сверяет его с живым head PR до и прямо перед merge (TOCTOU). Некорректный
+    SHA отклоняется здесь, без dispatch.
+
     Диспатч асинхронный: ответ говорит только «запрос принят», поэтому
     результат проверяется отдельным ожиданием (`wait_pr_merged`).
     """
+    pin = str(head_sha or "").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", pin):
+        raise ValueError(
+            f"dispatch_spec_merge: head_sha must be 40 lowercase hex, got {pin!r}"
+        )
     gh._request(  # noqa: SLF001
         "POST",
         f"/repos/{manage_repo}/actions/workflows/spec-merge.yml/dispatches",
@@ -3041,10 +3051,16 @@ def dispatch_spec_merge(
             "inputs": {
                 "repo": target_repo,
                 "pr": str(pr_number),
+                "head_sha": pin,
             },
         },
     )
-    return {"dispatched": True, "manage_repo": manage_repo, "pr": pr_number}
+    return {
+        "dispatched": True,
+        "manage_repo": manage_repo,
+        "pr": pr_number,
+        "head_sha": pin,
+    }
 
 
 def wait_pr_merged(
@@ -4093,6 +4109,7 @@ def main(argv: list[str] | None = None) -> int:
                                 manage_repo=args.manage_repo,
                                 target_repo=args.spec_repo,
                                 pr_number=int(spec_result["pr"]),
+                                head_sha=str(spec_result.get("commit") or ""),
                             )
                             spec_result["merge_dispatched"] = True
                             spec_result.update(
