@@ -363,7 +363,49 @@ jobs:
           import os
           import sys
           import urllib.error
+          import urllib.parse
           import urllib.request
+
+          MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+          def _effective_port(parts):
+              try:
+                  port = parts.port
+              except ValueError:
+                  return None
+              if port is not None:
+                  return port
+              if parts.scheme == "https":
+                  return 443
+              if parts.scheme == "http":
+                  return 80
+              return None
+
+          def _same_origin(url_a, url_b):
+              try:
+                  a = urllib.parse.urlsplit(url_a)
+                  b = urllib.parse.urlsplit(url_b)
+              except ValueError:
+                  return False
+              return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+                  b.scheme.lower(),
+                  (b.hostname or "").lower(),
+                  _effective_port(b),
+              )
+
+          class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+              """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not _same_origin(req.full_url, newurl):
+                      return None
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          # Глобальный opener: urlopen ниже идёт через same-origin handler,
+          # а тесты по-прежнему подменяют urllib.request.urlopen (фейк-шлюз).
+          urllib.request.install_opener(
+              urllib.request.build_opener(_SameOriginRedirectHandler)
+          )
 
           repo = os.environ["REPO"]
           pr = int(os.environ["PR"])
@@ -381,9 +423,17 @@ jobs:
           )
           try:
               with urllib.request.urlopen(request, timeout=30) as response:
-                  data = json.load(response)
+                  raw = response.read(MAX_RESPONSE_BYTES + 1)
           except urllib.error.HTTPError as exc:
               sys.exit(f"GET /repos/{repo}/pulls/{pr} failed: HTTP {exc.code}")
+          if len(raw) > MAX_RESPONSE_BYTES:
+              sys.exit(f"GET /repos/{repo}/pulls/{pr} failed: response exceeds {MAX_RESPONSE_BYTES} bytes")
+          try:
+              data = json.loads(raw.decode("utf-8", "replace"))
+          except (ValueError, RecursionError):
+              sys.exit(f"GET /repos/{repo}/pulls/{pr} failed: invalid JSON response")
+          if not isinstance(data, dict):
+              sys.exit(f"GET /repos/{repo}/pulls/{pr} failed: response is not an object")
           head = data.get("head") or {}
           base = data.get("base") or {}
           problems = []

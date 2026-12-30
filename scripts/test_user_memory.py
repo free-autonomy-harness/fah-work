@@ -528,10 +528,7 @@ def write_memory_artifact(
         },
     }
     output = Path(path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output.with_suffix(output.suffix + ".tmp")
     serialized = redact(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     )
-    temporary.write_text(serialized, encoding="utf-8")
-    temporary.replace(output)
+    tur.write_text_atomic_no_follow(output, serialized)

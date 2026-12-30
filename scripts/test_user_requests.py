@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import secrets
 import sys
 import unicodedata
 import warnings
@@ -399,7 +401,7 @@ def parse_request_marker(body: str) -> RequestIdentity | None:
         return None
     try:
         data = json.loads(match.group(1))
-    except (TypeError, ValueError, json.JSONDecodeError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -1308,15 +1310,59 @@ def append_created_request(
     return record
 
 
+def write_text_atomic_no_follow(path: Path, text: str) -> None:
+    """Write *path* atomically without following symlinks.
+
+    A predictable ``<name>.tmp`` opened with ``open()`` follows a planted
+    symlink and overwrites an arbitrary host file.  Use a unique temp name
+    with ``O_CREAT|O_EXCL|O_NOFOLLOW`` in the target's directory and replace
+    via ``dir_fd``; a symlink at *path* itself is replaced, never followed.
+    """
+    path = Path(path)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    tmp_name = f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+    fd = -1
+    try:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=dir_fd,
+        )
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
 def write_request_ledger(path: Path, view: LedgerView) -> None:
     """Write the compact rebuilt ledger atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
+    write_text_atomic_no_follow(
+        Path(path),
         json.dumps(view.ledger_payload(), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 def retry_entry(record: RequestRecord) -> dict[str, Any]:
@@ -1377,13 +1423,10 @@ def write_duplicate_results(
         payload["counts"] = dict(counts)
     if error:
         payload["error"] = error
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
+    write_text_atomic_no_follow(
+        Path(path),
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
     )
-    temporary.replace(path)
 
 
 # ---------------------------------------------------------------------------

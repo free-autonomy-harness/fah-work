@@ -60,6 +60,7 @@ import shutil
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
@@ -69,6 +70,58 @@ from urllib.parse import urlsplit, urlunsplit
 from redact import redact
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+def _effective_port(parts: Any) -> int | None:
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
+    if parts.scheme == "https":
+        return 443
+    if parts.scheme == "http":
+        return 80
+    return None
+
+
+def _same_origin(url_a: str, url_b: str) -> bool:
+    try:
+        a = urllib.parse.urlsplit(url_a)
+        b = urllib.parse.urlsplit(url_b)
+    except ValueError:
+        return False
+    return (a.scheme.lower(), (a.hostname or "").lower(), _effective_port(a)) == (
+        b.scheme.lower(),
+        (b.hostname or "").lower(),
+        _effective_port(b),
+    )
+
+
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Не следовать cross-origin редиректам: Bearer не уходит на чужой хост."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _same_origin(req.full_url, newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameOriginRedirectHandler)
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _open(request: urllib.request.Request, timeout: int):
+    """HTTP-вызов провайдера: реальный путь — через same-origin opener.
+
+    Тесты подменяют ``urllib.request.urlopen`` (мок/фейк) — уважаем подмену,
+    чтобы существующие моки продолжали перехватывать вызов.
+    """
+    urlopen = urllib.request.urlopen
+    if urlopen is not _STDLIB_URLOPEN:
+        return urlopen(request, timeout=timeout)
+    return _OPENER.open(request, timeout=timeout)
 DEFAULT_MODEL = os.environ.get(
     "HARNESS_BROWSER_MODEL",
     os.environ.get("HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
@@ -864,7 +917,7 @@ class NvidiaDecisionModel(DecisionModel):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _open(req, timeout=self.timeout) as resp:
                 if self.stream:
                     return self._read_stream(resp)
                 return self._read_full(resp)
@@ -883,6 +936,10 @@ class NvidiaDecisionModel(DecisionModel):
                 source="provider",
             ) from exc
         except urllib.error.HTTPError as exc:
+            try:
+                exc.close()
+            except OSError:
+                pass
             raise BrowserUserError(
                 "transport", f"provider HTTP {exc.code}: {str(exc.reason)[:200]}",
                 source="provider",
@@ -894,6 +951,14 @@ class NvidiaDecisionModel(DecisionModel):
         except json.JSONDecodeError as exc:
             raise BrowserUserError(
                 "non_stream", f"provider response is not JSON: {exc}", source="provider"
+            ) from exc
+        except (ValueError, RecursionError) as exc:
+            # Огромный int (>4300 цифр) или глубокая вложенность из json.loads:
+            # сырой ValueError/RecursionError не должен выходить наружу.
+            raise BrowserUserError(
+                "non_stream",
+                f"provider response is not bounded JSON ({type(exc).__name__})",
+                source="provider",
             ) from exc
 
     def finalize(self, prompt: str) -> str:
@@ -953,9 +1018,11 @@ class NvidiaDecisionModel(DecisionModel):
                 break
             try:
                 obj = json.loads(body)
-            except json.JSONDecodeError as exc:
+            except (ValueError, RecursionError) as exc:
                 raise BrowserUserError(
-                    "non_stream", f"malformed stream chunk: {exc}", source="provider"
+                    "non_stream",
+                    f"malformed stream chunk: {type(exc).__name__}",
+                    source="provider",
                 ) from exc
             if not isinstance(obj, dict):
                 continue
