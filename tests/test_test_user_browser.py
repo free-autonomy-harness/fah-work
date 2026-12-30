@@ -1895,5 +1895,242 @@ class ArtifactSafetyTest(unittest.TestCase):
             self.assertNotIn(leak, ctx.exception.message)
 
 
+
+class TaskFileBoundedReadTest(unittest.TestCase):
+    """Bound task-file/out-dir candidate reads in the browser driver CLI.
+
+    task.txt/issue.json пишет недоверенный контейнер/issue: гигантский файл
+    не читается в память целиком, симлинк не разыменовывается, а лимит
+    включительно байт-в-байт сохраняет прежний результат.
+    """
+
+    SCHEME_SECTION = {
+        "enabled": True,
+        "parallel": False,
+        "candidate_timeout_seconds": 30,
+        "assembler_timeout_seconds": 30,
+        "candidates": [
+            {
+                "name": "A",
+                "strategy": "explore",
+                "knows_task": False,
+                "max_steps": 4,
+                "model_route": "nemotron-super-vl-nvidia",
+            },
+            {
+                "name": "B",
+                "strategy": "goal",
+                "knows_task": True,
+                "max_steps": 4,
+                "model_route": "nemotron-super-vl-nvidia",
+            },
+        ],
+        "assembler": {
+            "strategy": "verify",
+            "knows_task": True,
+            "max_steps": 4,
+            "model_route": "nemotron-super-vl-nvidia",
+        },
+        "confirmation": {"min_evidence_steps": 0},
+    }
+
+    def _write_config(self, path: Path) -> Path:
+        path.write_text(
+            yaml.safe_dump({"test_user": {"harness2": self.SCHEME_SECTION}}),
+            encoding="utf-8",
+        )
+        return path
+
+    def _run_cli(self, tmp: Path, extra_args: list[str]):
+        cfg = self._write_config(tmp / "fah.config.yml")
+        out_dir = tmp / "out"
+        seen_tasks: list[str | None] = []
+
+        class ScriptedModel(tub.DecisionModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.role = "A"
+
+            def decide(self, observation, screenshot_png) -> str:
+                return json.dumps({"action": "stop", "reason": f"{self.role} ok"})
+
+            def finalize(self, prompt: str) -> str:
+                return json.dumps(
+                    {"confirmed": [], "unconfirmed": [], "rationale": "ok"}
+                )
+
+        def fake_model(
+            api_key, *, model, timeout, stream, allowed_prefixes,
+            prompt_strategy="default", task_text=None, context="",
+        ):
+            seen_tasks.append(task_text)
+            return ScriptedModel()
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        env = {
+            "TEST_USER_SCHEME_CONFIG": str(cfg),
+            "TEST_USER_SCHEME": "1",
+            "NVIDIA_API_KEY": "k" * 20,
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(tub, "PlaywrightDriver", side_effect=lambda: FakeDriver()),
+            mock.patch.object(tub, "NvidiaDecisionModel", side_effect=fake_model),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            os.environ.pop("TEST_USER_TASK", None)
+            rc = tub.main(
+                ["--live-url", FAIN_URL, "--out-dir", str(out_dir), *extra_args]
+            )
+        manifest = None
+        manifest_path = out_dir / tub.MANIFEST_NAME
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        elif (out_dir / "harness2" / "scheme-report.json").is_file():
+            manifest = json.loads(
+                (out_dir / "harness2" / "scheme-report.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        return rc, manifest, seen_tasks, stdout.getvalue(), stderr.getvalue()
+
+    def test_task_file_oversized_hits_existing_scheme_error_path(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_file = root / "task.txt"
+            task_file.write_bytes(b"x" * (tub.MAX_TASK_BYTES + 1))
+            rc, manifest, seen, _out, _err = self._run_cli(
+                root, ["--task-file", str(task_file)]
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(seen, [])
+            self.assertIsNotNone(manifest)
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["class"], "action")
+            self.assertEqual(manifest["error"]["source"], "config")
+            self.assertIn("cannot read task file:", manifest["error"]["message"])
+            self.assertIn(str(tub.MAX_TASK_BYTES), manifest["error"]["message"])
+
+    def test_task_file_at_limit_is_accepted_byte_identical(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = "T" * tub.MAX_TASK_BYTES
+            task_file = root / "task.txt"
+            task_file.write_bytes(task.encode("utf-8"))
+            self.assertEqual(task_file.stat().st_size, tub.MAX_TASK_BYTES)
+            rc, manifest, seen, _out, _err = self._run_cli(
+                root, ["--task-file", str(task_file)]
+            )
+            self.assertEqual(rc, 0, manifest)
+            self.assertTrue(manifest["ok"])
+            # goal-кандидат B получил задание без изменений.
+            self.assertIn(task, seen)
+
+    def test_task_file_symlink_is_not_followed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            canary = root / "canary.txt"
+            canary.write_text("canary-secret-task", encoding="utf-8")
+            link = root / "task-link.txt"
+            os.symlink(canary, link)
+            rc, manifest, seen, _out, _err = self._run_cli(
+                root, ["--task-file", str(link)]
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(seen, [])
+            self.assertEqual(manifest["error"]["source"], "config")
+            self.assertIn("cannot read task file:", manifest["error"]["message"])
+            self.assertNotIn("canary-secret-task", json.dumps(manifest))
+
+    def test_out_dir_issue_json_oversized_is_skipped(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            (out_dir / "issue.json").write_bytes(
+                b'{"title": "' + b"x" * (tub.MAX_OUT_TASK_BYTES + 1) + b'"}'
+            )
+            rc, manifest, seen, _out, _err = self._run_cli(root, [])
+            self.assertEqual(rc, 2)
+            self.assertIsNotNone(manifest)
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["error"]["source"], "config")
+            for task_text in seen:
+                self.assertIn(task_text, (None, ""))
+
+    def test_out_dir_task_txt_symlink_is_not_followed(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            canary = root / "canary.txt"
+            canary.write_text("canary-secret-task", encoding="utf-8")
+            os.symlink(canary, out_dir / "task.txt")
+            rc, manifest, seen, out, err = self._run_cli(root, [])
+            self.assertEqual(rc, 2)
+            self.assertIsNotNone(manifest)
+            self.assertFalse(manifest["ok"])
+            for task_text in seen:
+                self.assertNotIn("canary-secret-task", str(task_text))
+            artifacts = json.dumps(manifest) + out + err
+            for path in out_dir.rglob("*"):
+                if path.is_file() and not path.is_symlink():
+                    artifacts += path.read_text(encoding="utf-8", errors="replace")
+            self.assertNotIn("canary-secret-task", artifacts)
+
+    def test_out_dir_issue_json_at_limit_is_read_byte_identical(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            title = "T" * 100
+            prefix = f'{{"title": "{title}", "body": "'
+            suffix = '"}'
+            pad = tub.MAX_OUT_TASK_BYTES - len(prefix) - len(suffix)
+            body = "b" * pad
+            payload = prefix + body + suffix
+            self.assertEqual(len(payload.encode("utf-8")), tub.MAX_OUT_TASK_BYTES)
+            (out_dir / "issue.json").write_bytes(payload.encode("utf-8"))
+            rc, manifest, seen, _out, _err = self._run_cli(root, [])
+            self.assertEqual(rc, 0, manifest)
+            expected = f"# {title}\n\n{body}"
+            self.assertIn(expected, seen)
+
+    def test_read_bounded_bytes_rejects_non_regular_and_oversize(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(OSError):
+                tub._read_bounded_bytes(root, 10, what="dir")
+            big = root / "big.bin"
+            big.write_bytes(b"y" * 11)
+            with self.assertRaises(OSError) as ctx:
+                tub._read_bounded_bytes(big, 10, what="big.bin")
+            self.assertEqual(ctx.exception.errno, 27)  # EFBIG
+            exact = root / "exact.bin"
+            exact.write_bytes(b"y" * 10)
+            self.assertEqual(
+                tub._read_bounded_bytes(exact, 10, what="exact.bin"), b"y" * 10
+            )
+            link = root / "link.bin"
+            os.symlink(exact, link)
+            with self.assertRaises(OSError):
+                tub._read_bounded_bytes(link, 10, what="link.bin")
+
+
 if __name__ == "__main__":
     unittest.main()

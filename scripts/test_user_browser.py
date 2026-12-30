@@ -52,10 +52,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import http.client
 import json
 import os
 import re
+import stat
 import shutil
 import sys
 import time
@@ -85,6 +87,42 @@ DEFAULT_STEP_SCROLL = 600
 MAX_DECISION_TOKENS = 1024
 MAX_RESPONSE_BYTES = 1_000_000
 MAX_STREAM_LINE_BYTES = 64_000  # одна SSE-строка: решение модели много меньше
+# Задание схемы и кандидаты out_dir (task.txt/issue.json) пишет недоверенный
+# контейнер/issue: чтение с лимитом и без разыменования симлинков.
+# MAX_TASK_BYTES = 65536 — как review_fix_run.MAX_TASK_BYTES/task_spec.MAX_SPEC_BYTES;
+# MAX_OUT_TASK_BYTES = 1 MiB — как MAX_JSON_BYTES/MAX_META_BYTES (gitleaks_scan).
+MAX_TASK_BYTES = 65536
+MAX_OUT_TASK_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(path: Path, limit: int, *, what: str) -> bytes:
+    """Прочитать обычный файл без симлинка и не больше ``limit`` байт.
+
+    Эталон — gitleaks_scan._read_regular_bytes: O_NOFOLLOW на открытии +
+    S_ISREG по fstat (симлинк/каталог/FIFO → OSError), st_size > limit или
+    рост после fstat → OSError(errno.EFBIG). Вызывающий ловит OSError своим
+    прежним путём.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {what}")
+        if st.st_size > limit:
+            raise OSError(errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 MAX_SCREENSHOT_DATA_URL = 3_500_000  # как в test_user: тяжёлое не прикрепляем
 MAX_TEXT_CAPTURE = 1500
 MAX_ELEMENTS = 30
@@ -1500,7 +1538,9 @@ def main(argv: list[str] | None = None) -> int:
                 return str(args.task_text)
             if args.task_file:
                 try:
-                    return Path(args.task_file).read_text(encoding="utf-8")
+                    return _read_bounded_bytes(
+                        Path(args.task_file), MAX_TASK_BYTES, what="task file"
+                    ).decode("utf-8")
                 except OSError as exc:
                     raise tus.SchemeError(
                         "action", f"cannot read task file: {exc}", source="config"
@@ -1513,7 +1553,11 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 if candidate.name == "issue.json":
                     try:
-                        data = json.loads(candidate.read_text(encoding="utf-8"))
+                        data = json.loads(
+                            _read_bounded_bytes(
+                                candidate, MAX_OUT_TASK_BYTES, what=candidate.name
+                            ).decode("utf-8")
+                        )
                     except (OSError, ValueError):
                         continue
                     if isinstance(data, dict):
@@ -1523,7 +1567,9 @@ def main(argv: list[str] | None = None) -> int:
                             return (f"# {title}\n\n{body}" if title else body).strip()
                 else:
                     try:
-                        return candidate.read_text(encoding="utf-8")
+                        return _read_bounded_bytes(
+                            candidate, MAX_OUT_TASK_BYTES, what=candidate.name
+                        ).decode("utf-8")
                     except OSError:
                         continue
             return ""
