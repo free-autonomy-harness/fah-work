@@ -14,6 +14,7 @@ out/gitleaks.json, который уезжает артефактом harness-ou
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -491,6 +492,41 @@ class HelperBehaviorTest(unittest.TestCase):
         report = self.report()
         self.assertIsInstance(report, dict)
         self.assertIn("error", report)
+
+    def test_oversized_report_fails_closed_via_existing_error_path(self) -> None:
+        # Отчёт gitleaks больше MAX_REPORT_BYTES → OSError(EFBIG) →
+        # note_error("cannot read gitleaks report") → EXIT_ERROR.
+        report_json = json.dumps([{"RuleID": "r", "File": "a"}])
+        at_limit = report_json + " " * (gitleaks_scan.MAX_REPORT_BYTES - len(report_json))
+        self.assertEqual(len(at_limit.encode("utf-8")), gitleaks_scan.MAX_REPORT_BYTES)
+        self.assertEqual(len(gitleaks_scan._load_report(self._write_report(at_limit))), 1)
+        with self.assertRaises(OSError) as raised:
+            gitleaks_scan._load_report(self._write_report(at_limit + " "))
+        self.assertEqual(raised.exception.errno, errno.EFBIG)
+
+        # И в самом run_scan: огромный отчёт сканера → EXIT_ERROR + error-report.
+        (self.out / "patch.diff").write_text(CLEAN_PATCH, encoding="utf-8")
+        big_bin = self.tmp / "big-gitleaks"
+        big_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "idx = sys.argv.index('--report-path')\n"
+            f"Path(sys.argv[idx + 1]).write_text('[' + ' ' * {gitleaks_scan.MAX_REPORT_BYTES} + ']')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        big_bin.chmod(0o755)
+        proc = self.run_helper(bin_path=str(big_bin))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = self.report()
+        self.assertIsInstance(report, dict)
+        self.assertIn("cannot read gitleaks report", report.get("error", ""))
+
+    def _write_report(self, text: str) -> Path:
+        path = self.tmp / "report.json"
+        path.write_text(text, encoding="utf-8")
+        return path
 
 
 class ConfigTest(unittest.TestCase):

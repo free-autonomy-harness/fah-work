@@ -58,6 +58,10 @@ REPORT_NAME = "gitleaks.json"
 # Патч агента — diff (base85 бинарники); огромный файл не читаем в память.
 MAX_PATCH_BYTES = 64 * 1024 * 1024
 MAX_META_BYTES = 1024 * 1024
+# JSON-отчёт gitleaks (stdin/dir) — тоже файл: 16 MiB как
+# HERMES_LOG_MAX_BYTES в run_chain.py; отчёт больше лимита → OSError → прежний
+# путь note_error("cannot read gitleaks report") → EXIT_ERROR.
+MAX_REPORT_BYTES = 16 * 1024 * 1024
 
 # Allowlist expression'ов ${{ secrets.* }} лежит в корне репозитория
 # (рядом со scripts/), а не в workspace target'а: патч агента не должен
@@ -291,7 +295,7 @@ def _is_safe_relpath(path: str) -> bool:
 
 
 def _load_report(path: Path) -> list[dict[str, object]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(_read_regular_bytes(path, MAX_REPORT_BYTES).decode("utf-8"))
     if data is None:
         return []
     if not isinstance(data, list):

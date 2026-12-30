@@ -27,10 +27,12 @@ TODO(t122-wire) agent.yml, "Run Hermes model chain" env (~L286): pass
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -45,6 +47,10 @@ from scripts.redact import redact  # noqa: E402
 
 SCHEMA = "harness2-work/v1"
 REPORT_SCHEMA = "harness2-candidate-report/v1"
+# HARNESS2_CONFIG может указывать на файл (в т.ч. из checkout/переменной):
+# не читаем его в память без лимита. 1 MiB — как MAX_META_BYTES в
+# gitleaks_scan.py; конфиг harness2 — несколько KiB.
+MAX_CONFIG_BYTES = 1024 * 1024
 CANDIDATE_NAMES = ("A", "B")
 # The assembler always writes its own improved final version; taking a
 # candidate patch as is (the retired A|B choices) is no longer a decision.
@@ -171,16 +177,49 @@ def parse_config(document: Any) -> Harness2Config:
     return Harness2Config(candidates=tuple(specs), assembler=assembler)
 
 
+def _read_bounded_bytes(path: Path, limit: int) -> bytes:
+    """Read a regular config file without following a symlink, max ``limit`` bytes.
+
+    Reference — gitleaks_scan._read_regular_bytes: O_NOFOLLOW on open +
+    S_ISREG by fstat (symlink/dir/FIFO → OSError), st_size > limit or growth
+    past fstat → OSError(errno.EFBIG). Caller maps OSError to Harness2Error.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path.name}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _read_config_text(path: Path) -> str:
     """Read a config file as UTF-8; every read failure is a Harness2Error."""
     try:
-        return path.read_text(encoding="utf-8")
+        raw = _read_bounded_bytes(path, MAX_CONFIG_BYTES)
+    except OSError as exc:
+        raise Harness2Error(f"cannot read harness2 config {path}: {exc}") from exc
+    try:
+        return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise Harness2Error(
             f"cannot read harness2 config {path}: config is not valid UTF-8 ({exc})"
         ) from exc
-    except OSError as exc:
-        raise Harness2Error(f"cannot read harness2 config {path}: {exc}") from exc
 
 
 def read_config(value: str | Path) -> Harness2Config:

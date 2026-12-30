@@ -257,6 +257,29 @@ class ConfigTest(unittest.TestCase):
                 harness2.read_config(str(path)).assembler.route, "route-asm"
             )
 
+    def test_read_config_rejects_oversize_and_symlink_fail_closed(self) -> None:
+        text = json.dumps(config_document())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "harness2.json"
+            at_limit = text + " " * (harness2.MAX_CONFIG_BYTES - len(text))
+            path.write_text(at_limit, encoding="utf-8")
+            # Ровно на лимите — валидный конфиг читается.
+            self.assertEqual(harness2.read_config(path).assembler.route, "route-asm")
+            # На байт больше — Harness2Error (fail closed), не MemoryError.
+            path.write_text(at_limit + " ", encoding="utf-8")
+            with self.assertRaises(harness2.Harness2Error) as raised:
+                harness2.read_config(path)
+            self.assertIn("cannot read harness2 config", str(raised.exception))
+            # Симлинк наружу не разыменовывается.
+            victim = root / "victim.json"
+            victim.write_text(text, encoding="utf-8")
+            link = root / "link.json"
+            link.symlink_to(victim)
+            with self.assertRaises(harness2.Harness2Error) as raised:
+                harness2.read_config(link)
+            self.assertIn("cannot read harness2 config", str(raised.exception))
+
     def test_resolve_models(self) -> None:
         config = harness2.resolve_models(
             harness2.parse_config(config_document()), chain()

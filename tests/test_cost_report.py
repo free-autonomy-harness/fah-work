@@ -258,6 +258,83 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(row["output_tokens"], 0)
         self.assertFalse(row["tokens_known"])
 
+    def test_oversized_usage_and_meta_go_existing_error_path(self) -> None:
+        """usage*.json/meta.json больше MAX_JSON_BYTES → {} / нулевая строка."""
+        limit = cost_report.MAX_JSON_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            payload = json.dumps({"route": "big", "api_calls": 5})
+            # Ровно на лимите — валидный файл читается как обычно.
+            at_limit = payload + " " * (limit - len(payload))
+            self.assertEqual(len(at_limit.encode("utf-8")), limit)
+            (directory / "usage-atlimit.json").write_text(at_limit, encoding="utf-8")
+            (directory / "meta.json").write_text(at_limit, encoding="utf-8")
+            summary = cost_report.summarize(directory)
+            self.assertEqual(summary["rows"][0]["api_calls"], 5)
+            self.assertEqual(summary["meta"]["status"], "")
+            self.assertEqual(summary["meta"]["attempts_count"], 0)
+
+            # На байт больше — прежний путь: usage → нулевая строка, meta → {}.
+            (directory / "usage-big.json").write_text(at_limit + " ", encoding="utf-8")
+            (directory / "meta.json").write_text(at_limit + " ", encoding="utf-8")
+            summary = cost_report.summarize(directory)
+            rows = {row["file"]: row for row in summary["rows"]}
+            self.assertEqual(rows["usage-big.json"]["api_calls"], 0)
+            self.assertFalse(rows["usage-big.json"]["cost_reported"])
+            self.assertEqual(rows["usage-atlimit.json"]["api_calls"], 5)
+            self.assertEqual(summary["meta"], {})
+
+    def test_copy_comparison_bounds_both_sides(self) -> None:
+        """usage.json-копия сравнивается bounded-чтениями обеих сторон.
+
+        Огромный usage.json → копия отбрасывается прежним OSError-путём;
+        огромный usage-*.json не считается копией; at-limit копия совпадает.
+        """
+        limit = cost_report.MAX_JSON_BYTES
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            payload = json.dumps({"route": "k", "api_calls": 4})
+            at_limit = payload + " " * (limit - len(payload))
+            (directory / "usage-k.json").write_text(at_limit, encoding="utf-8")
+            (directory / "usage.json").write_text(at_limit, encoding="utf-8")
+            paths = [directory / "usage-k.json", directory / "usage.json"]
+            self.assertEqual(
+                [p.name for p in cost_report._drop_copy(paths)], ["usage-k.json"]
+            )
+            # usage.json на байт больше лимита: чтение копии → OSError(EFBIG),
+            # прежний путь — копия отбрасывается, именованный файл остаётся.
+            (directory / "usage.json").write_text(at_limit + " ", encoding="utf-8")
+            self.assertEqual(
+                [p.name for p in cost_report._drop_copy(paths)], ["usage-k.json"]
+            )
+            # usage-*.json на байт больше лимита: сравнение не читает его
+            # (OSError → continue), copy остаётся отдельной строкой.
+            (directory / "usage.json").write_text(at_limit, encoding="utf-8")
+            (directory / "usage-k.json").write_text(at_limit + " ", encoding="utf-8")
+            self.assertEqual(
+                sorted(p.name for p in cost_report._drop_copy(paths)),
+                ["usage-k.json", "usage.json"],
+            )
+
+    def test_symlinked_usage_and_meta_not_followed(self) -> None:
+        """Симлинк usage-*.json/meta.json наружу → прежний путь ({} / нули)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "artifact"
+            directory.mkdir()
+            victim = root / "host.json"
+            victim.write_text(
+                json.dumps({"route": "victim", "api_calls": 99}), encoding="utf-8"
+            )
+            (directory / "usage-link.json").symlink_to(victim)
+            (directory / "meta.json").symlink_to(victim)
+            summary = cost_report.summarize(directory)
+            row = summary["rows"][0]
+            self.assertEqual(row["route"], "link")
+            self.assertEqual(row["api_calls"], 0)
+            self.assertNotIn("victim", json.dumps(summary))
+            self.assertEqual(summary["meta"], {})
+
 
 class RenderTest(unittest.TestCase):
     """render_markdown(): totals, отсутствие секретов, ссылка на прогон."""
