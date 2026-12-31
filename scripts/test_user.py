@@ -17,11 +17,13 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import errno
 import json
 import os
 import random
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -71,6 +73,49 @@ MAX_WITNESS_COMMENT_FETCHES = 10
 MAX_PAGE_BYTES = 2_000_000
 MAX_ERROR_BYTES = 64 * 1024  # тело HTTP-ошибки: detail нужен только короткий
 MAX_IMAGE_BYTES = 3_500_000  # data URL скриншота в запросе: тяжёлое не прикрепляем
+# Локальные файлы (конфиг, JSON-артефакты прогона) не читаем в память без
+# лимита. 1 MiB — как MAX_META_BYTES в gitleaks_scan.py, MAX_CONFIG_BYTES в
+# key_slots.py/harness2.py и MAX_JSON_BYTES в extract_lesson.py.
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_JSON_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(
+    path: Path, limit: int, *, what: str, no_follow: bool = True
+) -> bytes:
+    """Прочитать обычный файл не больше ``limit`` байт (не более limit+1).
+
+    Эталон — gitleaks_scan._read_regular_bytes: O_NOFOLLOW на открытии +
+    S_ISREG по fstat (симлинк/каталог/FIFO → OSError), st_size > limit или
+    рост после fstat → OSError(errno.EFBIG). ``no_follow=False`` — только для
+    операторского конфига: сохраняет прежнее разыменование симлинка.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if no_follow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {what}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
 VERDICTS = ("done", "continue", "new_tasks")
 # Доказательства из пайплайна: маркеры комментариев бота и кап на блок.
 PROGRESS_MARKER = "<!-- harness-progress v1 -->"
@@ -253,9 +298,12 @@ def _parse_rename_pairs_text(text: str) -> list[dict[str, str]]:
 def load_rename_pairs(path: Path | str | None = None) -> list[dict[str, str]]:
     """Пары old->new из config/test-user-rename-pairs.yml; fail-soft -> []."""
     try:
-        text = (
-            Path(path) if path is not None else RENAME_PAIRS_PATH
-        ).read_text(encoding="utf-8")
+        text = _read_bounded_bytes(
+            Path(path) if path is not None else RENAME_PAIRS_PATH,
+            MAX_CONFIG_BYTES,
+            what="rename pairs config",
+            no_follow=False,
+        ).decode("utf-8")
     except OSError:
         return []
     try:
@@ -826,10 +874,12 @@ with sync_playwright() as p:
 def image_data_url(path: Path) -> str | None:
     """Скриншот → data URL; тяжёлые не убивают запрос (лимит на размер)."""
     try:
-        data = path.read_bytes()
+        data = _read_bounded_bytes(
+            path, MAX_IMAGE_BYTES, what="screenshot", no_follow=True
+        )
     except OSError:
         return None
-    if not data or len(data) > MAX_IMAGE_BYTES:
+    if not data:
         return None
     return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
 
@@ -3262,7 +3312,11 @@ def load_browser_findings(
     if not path.is_file():
         return [], {}
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(
+            _read_bounded_bytes(
+                path, MAX_JSON_BYTES, what=path.name, no_follow=True
+            ).decode("utf-8")
+        )
     except (OSError, ValueError) as exc:
         print(
             redact(f"[test-user] browser findings ignored ({path.name}): {type(exc).__name__}"),
@@ -3390,7 +3444,11 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
     verdict_path = out_dir / "verdict.json"
     if verdict_path.is_file():
         try:
-            loaded = json.loads(verdict_path.read_text(encoding="utf-8"))
+            loaded = json.loads(
+                _read_bounded_bytes(
+                    verdict_path, MAX_JSON_BYTES, what=verdict_path.name, no_follow=True
+                ).decode("utf-8")
+            )
             if isinstance(loaded, dict):
                 verdict = loaded
         except (OSError, ValueError) as exc:
@@ -3403,7 +3461,11 @@ def ingest_browser_only(args: argparse.Namespace) -> int:
     existing_path = out_dir / "test-user-findings.json"
     if existing_path.is_file():
         try:
-            existing = json.loads(existing_path.read_text(encoding="utf-8"))
+            existing = json.loads(
+                _read_bounded_bytes(
+                    existing_path, MAX_JSON_BYTES, what=existing_path.name, no_follow=True
+                ).decode("utf-8")
+            )
             if isinstance(existing, dict) and isinstance(existing.get("findings"), list):
                 for item in existing["findings"]:
                     if isinstance(item, dict):

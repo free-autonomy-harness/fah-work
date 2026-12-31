@@ -55,9 +55,11 @@ Env-override (fail-closed, мусор = ошибка, не тихий дефол
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -109,6 +111,50 @@ FALSE_VALUES = ("0", "false", "no", "off")
 # не параметры схемы (число кандидатов/шагов/пороги — только из конфига).
 MAX_SUMMARY_CHARS = 6000
 MAX_FINALIZE_PROMPT_CHARS = 20000
+
+# Локальные файлы схемы (fah.config.yml, manifest/trace сеансов) не читаем в
+# память без лимита. 1 MiB — как MAX_META_BYTES в gitleaks_scan.py и
+# MAX_CONFIG_BYTES в key_slots.py/harness2.py.
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_JSON_BYTES = 1024 * 1024
+MAX_TRACE_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(
+    path: Path, limit: int, *, what: str, no_follow: bool = True
+) -> bytes:
+    """Прочитать обычный файл не больше ``limit`` байт (не более limit+1).
+
+    Эталон — gitleaks_scan._read_regular_bytes: O_NOFOLLOW на открытии +
+    S_ISREG по fstat (симлинк/каталог/FIFO → OSError), st_size > limit или
+    рост после fstat → OSError(errno.EFBIG). ``no_follow=False`` — только для
+    операторского конфига: сохраняет прежнее разыменование симлинка.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if no_follow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {what}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 class SchemeError(Exception):
@@ -401,7 +447,12 @@ def load_config(
     )
     config_path = Path(raw_path)
     try:
-        text = config_path.read_text(encoding="utf-8")
+        text = _read_bounded_bytes(
+            config_path,
+            MAX_CONFIG_BYTES,
+            what="scheme config",
+            no_follow=False,
+        ).decode("utf-8")
     except OSError as exc:
         raise SchemeError("action", f"cannot read config {config_path}: {exc}", source="config") from exc
     try:
@@ -526,12 +577,28 @@ def summarize_session(out_dir: Path, manifest: Mapping[str, Any] | None = None) 
     out_dir = Path(out_dir)
     if manifest is None:
         try:
-            manifest = json.loads((out_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
+            manifest = json.loads(
+                _read_bounded_bytes(
+                    out_dir / MANIFEST_NAME,
+                    MAX_JSON_BYTES,
+                    what=MANIFEST_NAME,
+                    no_follow=True,
+                ).decode("utf-8")
+            )
         except (OSError, ValueError, RecursionError):
             manifest = {}
     events: list[dict[str, Any]] = []
     try:
-        lines = (out_dir / TRACE_NAME).read_text(encoding="utf-8").splitlines()
+        lines = (
+            _read_bounded_bytes(
+                out_dir / TRACE_NAME,
+                MAX_TRACE_BYTES,
+                what=TRACE_NAME,
+                no_follow=True,
+            )
+            .decode("utf-8")
+            .splitlines()
+        )
     except OSError:
         lines = []
     for line in lines:

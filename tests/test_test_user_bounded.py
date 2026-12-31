@@ -304,5 +304,140 @@ class GitHubRequestBoundedTest(unittest.TestCase):
         self.assertEqual(issue, {"number": 13})
 
 
+
+class BoundedLocalReadsTest(unittest.TestCase):
+    """P3: локальные чтения конфига/скриншота/артефактов в test_user.py."""
+
+    def test_limits_aligned_with_gitleaks_meta(self) -> None:
+        self.assertEqual(tu.MAX_CONFIG_BYTES, 1024 * 1024)
+        self.assertEqual(tu.MAX_JSON_BYTES, 1024 * 1024)
+
+    def test_bounded_bytes_at_limit_and_oversize(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f.json"
+            path.write_bytes(b"x" * 100)
+            self.assertEqual(
+                tu._read_bounded_bytes(path, 100, what="f.json"), b"x" * 100
+            )
+            with self.assertRaises(OSError) as ctx:
+                tu._read_bounded_bytes(path, 99, what="f.json")
+            self.assertEqual(ctx.exception.errno, 27)  # EFBIG
+
+    def test_bounded_bytes_rejects_symlink_and_non_regular(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target.json"
+            target.write_bytes(b"{}")
+            link = Path(tmp) / "link.json"
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                tu._read_bounded_bytes(link, 100, what="link.json")
+            with self.assertRaises(OSError):
+                tu._read_bounded_bytes(Path(tmp), 100, what="dir")
+            # no_follow=False (операторский конфиг) сохраняет разыменование.
+            self.assertEqual(
+                tu._read_bounded_bytes(
+                    link, 100, what="link.json", no_follow=False
+                ),
+                b"{}",
+            )
+
+    def test_rename_pairs_normal_and_oversized(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "pairs.yml"
+            good.write_text(
+                "version: 1\npairs:\n  - old: https://old.test/\n"
+                "    new: https://new.test/\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                tu.load_rename_pairs(good),
+                [{"old": "https://old.test/", "new": "https://new.test/"}],
+            )
+            big = Path(tmp) / "big.yml"
+            big.write_text("x" * (tu.MAX_CONFIG_BYTES + 10), encoding="utf-8")
+            self.assertEqual(tu.load_rename_pairs(big), [])
+            # Операторский конфиг: симлинк по-прежнему разыменовывается.
+            link = Path(tmp) / "link.yml"
+            link.symlink_to(good)
+            self.assertEqual(
+                tu.load_rename_pairs(link),
+                [{"old": "https://old.test/", "new": "https://new.test/"}],
+            )
+
+    def test_image_data_url_exact_limit_and_symlink(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "shot.png"
+            path.write_bytes(b"x")
+            with mock.patch.object(tu, "MAX_IMAGE_BYTES", 1):
+                self.assertIsNotNone(tu.image_data_url(path))
+                path.write_bytes(b"xx")
+                self.assertIsNone(tu.image_data_url(path))
+            target = Path(tmp) / "out.png"
+            target.write_bytes(b"\x89PNG")
+            link = Path(tmp) / "link.png"
+            link.symlink_to(target)
+            self.assertIsNone(tu.image_data_url(link))
+
+    def test_browser_findings_oversized_and_symlink_ignored(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            target = out / "real.json"
+            target.write_text('{"confirmed": ["y"]}', encoding="utf-8")
+            link = out / tu.BROWSER_FINDINGS_NAME
+            link.symlink_to(target)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                findings, meta = tu.load_browser_findings(out)
+            self.assertEqual(findings, [])
+            self.assertEqual(meta, {})
+            self.assertIn("OSError", stderr.getvalue())
+            link.unlink()
+            link.write_text(
+                '{"confirmed": ["' + "x" * (tu.MAX_JSON_BYTES + 10) + '"]}',
+                encoding="utf-8",
+            )
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                findings, meta = tu.load_browser_findings(out)
+            self.assertEqual(findings, [])
+            self.assertEqual(meta, {})
+            self.assertIn("OSError", stderr.getvalue())
+
+    def test_ingest_browser_only_oversized_and_symlink_verdict(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            real = out / "real-verdict.json"
+            real.write_text('{"verdict": "done"}', encoding="utf-8")
+            (out / "verdict.json").symlink_to(real)
+            (out / "test-user-findings.json").write_text(
+                '{"findings": []}' + " " * (tu.MAX_JSON_BYTES + 10),
+                encoding="utf-8",
+            )
+            args = mock.Mock(issue_repo="o/core", out_dir=out)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(
+                io.StringIO()
+            ):
+                rc = tu.ingest_browser_only(args)
+            self.assertEqual(rc, 0)
+            verdict = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["verdict"], "")  # симлинк не прочитан
+            self.assertEqual(verdict["findings"], [])  # oversize пропущен
+            self.assertIn("verdict.json unreadable", stderr.getvalue())
+            self.assertIn("existing findings unreadable", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
