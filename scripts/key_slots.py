@@ -1123,8 +1123,12 @@ def select_queue_key_with_degradation(
 def _parse_secrets_json(raw: str) -> dict[str, str]:
     """``toJSON(secrets)`` → {name: value}; значения только str, не логируются."""
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        from json_bounds import loads_bounded
+    except ImportError:  # pragma: no cover
+        from scripts.json_bounds import loads_bounded
+    try:
+        data = loads_bounded(raw)
+    except (ValueError, RecursionError):
         raise QueueSelectionError("ALL_SECRETS_JSON is not valid JSON") from None
     if not isinstance(data, dict):
         raise QueueSelectionError("ALL_SECRETS_JSON must be a JSON object")

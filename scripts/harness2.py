@@ -43,6 +43,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.json_bounds import loads_bounded  # noqa: E402
 from scripts.redact import redact  # noqa: E402
 
 SCHEMA = "harness2-work/v1"
@@ -245,11 +246,12 @@ def read_config(value: str | Path) -> Harness2Config:
                 )
             text = _read_config_text(path)
     try:
-        document = json.loads(text)
-    except ValueError as exc:
+        document = loads_bounded(text)
+    except (ValueError, RecursionError) as exc:
         # JSONDecodeError is a ValueError, but not the only one json.loads can
         # raise: an integer literal above sys.get_int_max_str_digits() raises a
-        # plain ValueError. Both mean the config is invalid -> fail closed.
+        # plain ValueError, and deep nesting RecursionError; both mean the
+        # config is invalid -> fail closed.
         raise Harness2Error(f"invalid harness2 config JSON: {exc}") from exc
     return parse_config(document)
 

@@ -21,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.model_chains import resolve_chain_for_route  # noqa: E402
+from scripts.json_bounds import loads_bounded  # noqa: E402
+from scripts.model_chains import CHAIN_FILE_MAX_CHARS, resolve_chain_for_route  # noqa: E402
 from scripts.run_chain import (  # noqa: E402
     DEFAULT_IMAGE,
     preflight_route,
@@ -121,7 +122,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.chain:
         chain_path = Path(args.chain)
-        chain = json.loads(chain_path.read_text(encoding="utf-8"))
+        try:
+            chain = loads_bounded(
+                chain_path.read_text(encoding="utf-8"),
+                max_chars=CHAIN_FILE_MAX_CHARS,
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"error: cannot load chain file: {exc}", file=sys.stderr)
+            return 1
     else:
         # Маршрут может жить не в основном model_chain.json (freellmapi и
         # другие дополнительные цепочки): ищем его по всем chain-файлам,
@@ -135,6 +143,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         chain_path, chain = resolved
         print(f"[smoke] route {args.route}: chain {chain_path.name}", file=sys.stderr)
+    if not isinstance(chain, list) or not all(isinstance(r, dict) for r in chain):
+        print("error: chain file must be a JSON list of route objects", file=sys.stderr)
+        return 1
     validate_chain(chain)
     route = next((r for r in chain if r["name"] == args.route), None)
     if route is None:

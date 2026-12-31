@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.json_bounds import loads_bounded  # noqa: E402
 from scripts.redact import redact  # noqa: E402
 
 DEFAULT_TIMEOUT_SECONDS = 30
@@ -228,8 +229,10 @@ def extract_model_ids(raw: bytes) -> tuple[list[str], bool]:
     if not raw:
         return [], True
     try:
-        data = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, UnicodeDecodeError):
+        data = loads_bounded(
+            raw.decode("utf-8", "replace"), max_chars=RESPONSE_READ_LIMIT
+        )
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return [], True
     items: Any = None
     if isinstance(data, dict):

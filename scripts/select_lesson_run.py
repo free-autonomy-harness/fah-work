@@ -25,8 +25,10 @@ from pathlib import Path
 from typing import Any
 
 try:  # imported as ``scripts.select_lesson_run`` from the repo root
+    from scripts.json_bounds import loads_bounded
     from scripts.redact import redact
 except ImportError:  # pragma: no cover - direct script execution
+    from json_bounds import loads_bounded
     from redact import redact
 
 GITHUB_API = "https://api.github.com"
@@ -103,7 +105,15 @@ class GitHubAPI:
         )
         try:
             with _open_github(req, timeout=30) as resp:
-                return json.loads(_read_limited(resp).decode("utf-8"))
+                raw = _read_limited(resp)
+            try:
+                return loads_bounded(
+                    raw.decode("utf-8"), max_chars=RESPONSE_READ_LIMIT
+                )
+            except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                raise SelectionError(
+                    f"GitHub API GET {path} returned invalid JSON ({type(exc).__name__})"
+                ) from None
         except urllib.error.HTTPError as exc:
             # Тело ответа GitHub внешнее (может отражать untrusted-данные или
             # значение токена) — в сообщение только через redact().

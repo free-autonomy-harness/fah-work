@@ -57,6 +57,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import run_chain  # noqa: E402
+from scripts.json_bounds import loads_bounded  # noqa: E402
 
 RESULT_VERSION = 1
 RESULT_KIND = "review-fix-result"
@@ -439,14 +440,21 @@ def load_task(
         f"task file is too large ({len(raw)} bytes > {MAX_TASK_BYTES})",
     )
     try:
-        payload = json.loads(raw)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # Байты могут быть не UTF-8; содержимое не эхуем.
+        raise ReviewFixRunError(
+            f"task is not valid UTF-8 JSON ({type(exc).__name__})"
+        ) from None
+    try:
+        payload = loads_bounded(text, max_chars=MAX_TASK_BYTES)
     except json.JSONDecodeError as exc:
         raise ReviewFixRunError(
             f"task is not valid JSON: {exc.msg} at line {exc.lineno} "
             f"column {exc.colno}"
         ) from None
-    except (UnicodeDecodeError, ValueError) as exc:
-        # Байты могут быть не UTF-8; содержимое не эхуем.
+    except (ValueError, RecursionError) as exc:
+        # Содержимое не эхуем.
         raise ReviewFixRunError(
             f"task is not valid UTF-8 JSON ({type(exc).__name__})"
         ) from None
@@ -501,14 +509,19 @@ def check_exact_head(
 def load_chain(path: str | Path, disabled_routes: str = "") -> list[dict[str, Any]]:
     """Цепочка маршрутов через run_chain.validate_chain (без изменений)."""
     try:
-        chain = json.loads(Path(path).read_text(encoding="utf-8"))
+        chain = loads_bounded(Path(path).read_text(encoding="utf-8"))
     except OSError as exc:
         raise ReviewFixRunError(f"cannot read chain: {exc}") from None
-    except json.JSONDecodeError as exc:
-        raise ReviewFixRunError(
-            f"chain is not valid JSON: {exc.msg} at line {exc.lineno}"
-        ) from None
-    _require(isinstance(chain, list), "chain must be a JSON list of routes")
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            raise ReviewFixRunError(
+                f"chain is not valid JSON: {exc.msg} at line {exc.lineno}"
+            ) from None
+        raise ReviewFixRunError(f"chain is not valid JSON ({type(exc).__name__})") from None
+    _require(
+        isinstance(chain, list) and all(isinstance(route, dict) for route in chain),
+        "chain must be a JSON list of routes",
+    )
     run_chain.validate_chain(chain)
     disabled = {
         name.strip()
