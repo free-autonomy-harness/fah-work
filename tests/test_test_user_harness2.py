@@ -157,11 +157,17 @@ class ScriptedModel(tub.DecisionModel):
 
 class DisabledByDefaultTest(unittest.TestCase):
     def test_repo_config_disabled_noop_exit_zero(self) -> None:
+        # Владелец 31.12: shipped-конфиг harness2_abc теперь enabled=true
+        # (daily-обязанность, план раздел 2). Disabled-путь остаётся: явный
+        # конфиг с enabled=false даёт noop-отчёт disabled и exit 0.
         with tempfile.TemporaryDirectory() as tmp:
+            cfg = write_config(
+                Path(tmp) / "fah.config.yml", valid_section(enabled=False)
+            )
             out_dir = Path(tmp) / "out"
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
-                rc = tuh.main(["--out-dir", str(out_dir)])
+                rc = tuh.main(["--out-dir", str(out_dir), "--config", str(cfg)])
             self.assertEqual(rc, 0, stdout.getvalue())
             summary = json.loads(stdout.getvalue().strip())
             self.assertEqual(summary["status"], "disabled")
@@ -194,10 +200,13 @@ class DisabledByDefaultTest(unittest.TestCase):
     def test_disabled_ignores_missing_task_args(self) -> None:
         # Выключенный скрипт — noop даже без --issue/--task-file (daily не трогаем).
         with tempfile.TemporaryDirectory() as tmp:
+            cfg = write_config(
+                Path(tmp) / "fah.config.yml", valid_section(enabled=False)
+            )
             out_dir = Path(tmp) / "out"
             stdout = io.StringIO()
             with contextlib.redirect_stdout(stdout):
-                rc = tuh.main(["--out-dir", str(out_dir)])
+                rc = tuh.main(["--out-dir", str(out_dir), "--config", str(cfg)])
             self.assertEqual(rc, 0)
             self.assertEqual(
                 json.loads((out_dir / tuh.REPORT_NAME).read_text(encoding="utf-8"))["status"],
@@ -209,7 +218,8 @@ class DisabledByDefaultTest(unittest.TestCase):
 
         config = tuh.load_config(env={})
         self.assertIsNotNone(config)
-        self.assertFalse(config.enabled)  # daily не затрагивается по умолчанию
+        # Владелец 31.12: daily-включение — обязанность плана (раздел 2).
+        self.assertTrue(config.enabled)
         self.assertEqual([c.name for c in config.candidates], ["A", "B"])
         self.assertEqual([c.strategy for c in config.candidates], ["explore", "goal"])
         self.assertEqual(config.base_url, BASE_URL)
@@ -1086,7 +1096,8 @@ class Phase3PublishConfigTest(unittest.TestCase):
     def test_repo_config_has_publish_true_and_stays_disabled(self) -> None:
         config = tuh.load_config(env={})
         assert config is not None
-        self.assertFalse(config.enabled)
+        # Владелец 31.12: схема включена в daily (enabled=true), publish true.
+        self.assertTrue(config.enabled)
         self.assertTrue(config.publish.write_findings)
 
 

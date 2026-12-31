@@ -98,14 +98,17 @@ test_user:
     confirmation:
       min_evidence_steps: 1
   # Test-user Harness² phase 1 (scripts/test_user_harness2.py): параллельные
-  # кандидаты A («голый», explore) и B (знает задание, goal) + отчёт
-  # testuser-harness2-report.json. Отдельная секция-сосед: test_user.harness2
-  # строго парсится test_user_scheme.py (лишние ключи там — ошибка), поэтому
-  # phase 1 читает только harness2_abc. enabled=false (дефолт) — скрипт пишет
-  # noop-отчёт disabled и выходит 0, daily не затрагивается. Все параметры
-  # (модели/маршруты, шаги, таймауты, base_url) — только отсюда.
+  # кандидаты A («голый», explore) и B (знает задание, goal) + ассемблер C
+  # (verify) + отчёт testuser-harness2-report.json. Отдельная секция-сосед:
+  # test_user.harness2 строго парсится test_user_scheme.py (лишние ключи там —
+  # ошибка), поэтому phase 1 читает только harness2_abc. Владелец 31.12: daily-
+  # включение — обязанность по плану (раздел 2), а не вопрос: enabled=true,
+  # шаг «Harness2 A/B/C scheme» в test-user.yml идёт после browser probe
+  # (continue-on-error: схема не роняет вердикт A2). enabled=false/нет секции —
+  # прежний noop-отчёт disabled, exit 0. Все параметры (модели/маршруты,
+  # шаги, таймауты, base_url) — только отсюда.
   harness2_abc:
-    enabled: false
+    enabled: true
     parallel: true
     session_timeout_seconds: 1800
     base_url: https://free-autonomy-harness.github.io/fain/
@@ -129,6 +132,6 @@ test_user:
     confirmation:
       min_evidence_steps: 1
     # phase 3: публикация confirmed-находок в test-user-findings.json
-    # (действует только при enabled: true; daily-шаг пока не подключается).
+    # (действует при enabled: true; daily-шаг подключён в test-user.yml).
     publish:
       write_findings: true
