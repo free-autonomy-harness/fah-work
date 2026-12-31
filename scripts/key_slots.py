@@ -97,10 +97,12 @@ CLI (env-режим, workflow-allowlist)::
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Mapping
@@ -783,6 +785,42 @@ def queue_key_names(
     return []
 
 
+# fah.config.yml читается из checkout/--config: не грузим в память без лимита.
+# 1 MiB — как MAX_META_BYTES в gitleaks_scan.py; конфиг ~2.6 KiB.
+MAX_CONFIG_BYTES = 1024 * 1024
+
+
+def _read_config_bytes(path: Path, limit: int = MAX_CONFIG_BYTES) -> bytes:
+    """Прочитать обычный файл конфига без симлинка и не больше ``limit`` байт.
+
+    Эталон — gitleaks_scan._read_regular_bytes: O_NOFOLLOW + S_ISREG по fstat
+    (симлинк/каталог/FIFO → OSError), st_size > limit или рост после fstat →
+    OSError(errno.EFBIG). Вызывающий переводит OSError в QueueSelectionError.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path.name}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
     """Прочитать ``fah.config.yml`` → декларативные имена/очереди/лимиты.
 
@@ -805,8 +843,14 @@ def load_key_config(path: str | Path = DEFAULT_CONFIG_PATH) -> dict:
             "refusing to guess the key alias"
         ) from None
     try:
-        data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    except yaml.YAMLError:
+        raw = _read_config_bytes(config_path)
+    except OSError as exc:
+        raise QueueSelectionError(
+            f"{DEFAULT_CONFIG_PATH} cannot be read: {exc}"
+        ) from None
+    try:
+        data = yaml.safe_load(raw.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError):
         raise QueueSelectionError(f"{DEFAULT_CONFIG_PATH} is not valid YAML") from None
     if data is None:
         return {}

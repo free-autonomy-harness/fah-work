@@ -25,11 +25,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import urllib.error
@@ -106,6 +108,43 @@ MAX_EXTRACTED_FILES = 300
 MAX_HTTP_BODY_BYTES = 1 * 1024 * 1024
 MAX_NIM_BODY_BYTES = 4_000_000
 MAX_HTTP_ERROR_BYTES = 64 * 1024
+# JSON/meta/usage/state и route-*-answer.md из artifact-каталога пишет
+# недоверенный контейнер: чтение с лимитом и без разыменования симлинков.
+# MAX_JSON_BYTES = 1 MiB (как MAX_META_BYTES в gitleaks_scan.py),
+# MAX_ANSWER_BYTES = 1 MiB (answer — короткий markdown, не лог).
+MAX_JSON_BYTES = 1024 * 1024
+MAX_ANSWER_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(path: Path, limit: int, *, what: str) -> bytes:
+    """Прочитать обычный файл без симлинка и не больше ``limit`` байт.
+
+    Эталон — gitleaks_scan._read_regular_bytes: O_NOFOLLOW на открытии +
+    S_ISREG по fstat (симлинк/каталог/FIFO → OSError), st_size > limit или
+    рост после fstat → OSError(errno.EFBIG).
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {what}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 # Высоконадёжные маркеры секретов (те же, что в core/scripts/common.py):
 # env-независимые — секрет мог прийти из чужого лога и не быть в окружении.
@@ -388,7 +427,11 @@ class GitHubAPI:
 # ----------------------------------------------------------------------- facts
 def _read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(
+            _read_bounded_bytes(
+                path, MAX_JSON_BYTES, what=path.name
+            ).decode("utf-8")
+        )
     except (OSError, json.JSONDecodeError) as exc:
         raise ExtractError(f"cannot read JSON {path}: {exc}") from exc
 
@@ -449,7 +492,13 @@ def _final_summary(artifact_dir: Path) -> str:
     answers = sorted(artifact_dir.glob("route-*-answer.md"))
     for path in reversed(answers):
         try:
-            text = path.read_text(encoding="utf-8", errors="replace").strip()
+            text = (
+                _read_bounded_bytes(
+                    path, MAX_ANSWER_BYTES, what=path.name
+                )
+                .decode("utf-8", errors="replace")
+                .strip()
+            )
         except OSError:
             continue
         if text:

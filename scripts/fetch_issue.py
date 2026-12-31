@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import http.client
 import json
 import os
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -29,6 +31,45 @@ PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / "memory" / "playbook.md"
 # redact() (и до среза).
 MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
 MAX_HTTP_ERROR_BYTES = 64 * 1024
+# Локальные файлы, которые читает fetch_issue: playbook/шаблон/model_chain.json
+# лежат в репозитории, но путь шаблона задаёт вызывающий, а файлы читаются в
+# память целиком. Лимит с запасом (playbook ~3 KiB, prompt ~12 KiB,
+# model_chain.json ~0.3 KiB); значения — как MAX_JSON_BYTES в cost_report.py.
+MAX_PLAYBOOK_BYTES = 1024 * 1024
+MAX_TEMPLATE_BYTES = 1024 * 1024
+MAX_MODEL_CHAIN_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(path: Path, limit: int, *, what: str) -> bytes:
+    """Прочитать обычный файл без симлинка и не больше ``limit`` байт.
+
+    Эталон — gitleaks_scan._read_regular_bytes: O_NOFOLLOW на открытии +
+    S_ISREG по fstat (симлинк/каталог/FIFO → OSError), st_size > limit или
+    рост после fstat → OSError(errno.EFBIG). Текст ошибки не раскрывает
+    содержимое файла (только имя и размер).
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {what}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _effective_port(parts: urllib.parse.SplitResult) -> int | None:
@@ -133,7 +174,9 @@ def resolve_template(template_arg: str) -> tuple[Path, str]:
 
 def load_playbook(path: Path) -> tuple[str, str]:
     """Вернуть SHA-256 исходного файла и его непустой UTF-8 текст."""
-    raw = path.read_bytes()
+    raw = _read_bounded_bytes(
+        Path(path), MAX_PLAYBOOK_BYTES, what="playbook"
+    )
     text = raw.decode("utf-8").strip()
     if not text:
         raise ValueError("playbook must be non-empty UTF-8 text")
@@ -277,7 +320,11 @@ def load_state(token: str, repo: str, issue: int, bot_login: str = "") -> dict |
 def known_models(lang: str = LANG_RU) -> str:
     """Точные ID моделей, которые реально разрешены в model_chain.json."""
     path = Path(__file__).with_name("model_chain.json")
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(
+        _read_bounded_bytes(
+            path, MAX_MODEL_CHAIN_BYTES, what="model_chain.json"
+        ).decode("utf-8")
+    )
     lines = []
     for route in data:
         if lang == LANG_EN:
@@ -577,7 +624,13 @@ def main(argv: list[str] | None = None) -> int:
         iteration = int(state.get("iteration", 0) or 1) + 1 if state else 1
     except (TypeError, ValueError):
         iteration = 1
-    template = template_path.read_text(encoding="utf-8")
+    try:
+        template = _read_bounded_bytes(
+            template_path, MAX_TEMPLATE_BYTES, what="template"
+        ).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"error: {redact(str(exc))}", file=sys.stderr)
+        return 1
     no_state = (
         "(no previous state — this is the first run)"
         if lang == LANG_EN

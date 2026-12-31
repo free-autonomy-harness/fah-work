@@ -183,6 +183,67 @@ class FactsPackageTest(unittest.TestCase):
         self.assertNotIn("nvapi-", facts["error"])
         self.assertIn("***", facts["error"])
 
+    def test_oversized_meta_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp)
+            payload = json.dumps(META) + " " * extractor.MAX_JSON_BYTES
+            (artifact / "meta.json").write_text(payload, encoding="utf-8")
+            with self.assertRaises(extractor.ExtractError) as raised:
+                extractor.build_facts(artifact)
+            self.assertIn("cannot read JSON", str(raised.exception))
+
+            # Ровно на лимите — валидный meta.json читается как обычно.
+            at_limit = json.dumps(META)
+            at_limit += " " * (extractor.MAX_JSON_BYTES - len(at_limit))
+            (artifact / "meta.json").write_text(at_limit, encoding="utf-8")
+            facts = extractor.build_facts(artifact, run_id=RUN_ID)
+            self.assertEqual(facts["status"], "success")
+
+    def test_oversized_usage_and_state_are_skipped_not_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = write_artifact(root)
+            (artifact / "usage-big.json").write_text(
+                json.dumps({"api_calls": 9}) + " " * extractor.MAX_JSON_BYTES,
+                encoding="utf-8",
+            )
+            # usage — справочный факт: огромный файл пропускается, не роняет.
+            facts = extractor.build_facts(artifact, run_id=RUN_ID)
+            self.assertEqual(
+                [row["file"] for row in facts["usage"]], ["usage-minimax.json"]
+            )
+            self.assertEqual(facts["usage"][0]["api_calls"], 3)
+
+    def test_symlinked_meta_and_answer_not_followed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "artifact"
+            artifact.mkdir()
+            victim = root / "victim.json"
+            victim.write_text(json.dumps({**META, "route": "victim"}), encoding="utf-8")
+            (artifact / "meta.json").symlink_to(victim)
+            with self.assertRaises(extractor.ExtractError):
+                extractor.build_facts(artifact)
+
+            # Симлинк answer.md наружу не читается: final_summary пуст.
+            answer_victim = root / "victim.md"
+            answer_victim.write_text("SECRET-VICTIM-SUMMARY", encoding="utf-8")
+            meta = json.loads(json.dumps(META))
+            artifact2 = write_artifact(root / "a2", meta=meta)
+            for p in artifact2.glob("route-*-answer.md"):
+                p.unlink()
+            (artifact2 / "route-minimax-answer.md").symlink_to(answer_victim)
+            facts = extractor.build_facts(artifact2, run_id=RUN_ID)
+            self.assertEqual(facts["final_summary"], "")
+            # Огромный answer.md не читается целиком: лимит → пропуск
+            # (state в artifact2 нет → сводка пустая, секрет не утёк).
+            (artifact2 / "route-minimax-answer.md").unlink()
+            (artifact2 / "route-minimax-answer.md").write_text(
+                "A" * (extractor.MAX_ANSWER_BYTES + 1), encoding="utf-8"
+            )
+            facts = extractor.build_facts(artifact2, run_id=RUN_ID)
+            self.assertEqual(facts["final_summary"], "")
+
 
 class FailClosedParsingTest(unittest.TestCase):
     def test_garbage_empty_and_non_json_are_rejected(self) -> None:

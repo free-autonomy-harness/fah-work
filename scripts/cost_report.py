@@ -13,8 +13,11 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -39,6 +42,41 @@ COPY_NAME = "usage.json"
 FAILURE_CHARS = 200
 CELL_CHARS = 80
 UNKNOWN_COST_STATUSES = frozenset({"unknown", "unavailable", "none"})
+# usage*.json/meta.json пишет недоверенный контейнер в out_dir: файл не
+# читаем в память без лимита. 1 MiB — как MAX_META_BYTES в gitleaks_scan.py.
+MAX_JSON_BYTES = 1024 * 1024
+
+
+def _read_bounded_bytes(path: Path, limit: int = MAX_JSON_BYTES) -> bytes:
+    """Прочитать обычный файл без симлинка и не больше ``limit`` байт.
+
+    Эталон — gitleaks_scan._read_regular_bytes / smoke_model._read_workspace_file:
+    O_NOFOLLOW на открытии + S_ISREG по fstat (симлинк/каталог/FIFO → OSError),
+    st_size > limit или рост после fstat → OSError(errno.EFBIG). Вызывающий
+    ловит OSError своим прежним путём (мусор/нечитаемый файл → {}).
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file: {path.name}")
+        if st.st_size > limit:
+            raise OSError(
+                errno.EFBIG, f"file is {st.st_size} bytes; limit is {limit}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, f"file exceeds {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _safe_int(value: Any) -> int:
@@ -107,7 +145,7 @@ def load_usage(path: Path) -> dict[str, Any]:
     """
     path = Path(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_bounded_bytes(path).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         # RecursionError: патологически вложенный JSON не роняет отчёт.
         return {}
@@ -154,13 +192,16 @@ def _drop_copy(paths: list[Path]) -> list[Path]:
     copies = [path for path in paths if path.name == COPY_NAME]
     if not copies:
         return named
+    # Сравниваем bounded-чтения обеих сторон: слишком большой файл с любой
+    # стороны даёт OSError(EFBIG) и идёт прежним OSError-путём (копия
+    # нечитаема → copy отбрасывается; именованный файл нечитаем → не копия).
     try:
-        copy_bytes = copies[0].read_bytes()
+        copy_bytes = _read_bounded_bytes(copies[0])
     except OSError:
         return named
     for path in named:
         try:
-            if path.read_bytes() == copy_bytes:
+            if _read_bounded_bytes(path) == copy_bytes:
                 return named
         except OSError:
             continue
@@ -187,7 +228,9 @@ def _empty_row(name: str) -> dict[str, Any]:
 def _load_meta(directory: Path) -> dict[str, Any]:
     """meta.json из каталога артефакта: status, route, model, число attempts."""
     try:
-        data = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        data = json.loads(
+            _read_bounded_bytes(directory / "meta.json").decode("utf-8")
+        )
     except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(data, dict):

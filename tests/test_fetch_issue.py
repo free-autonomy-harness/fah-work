@@ -778,5 +778,85 @@ class FetchIssueHttpCapsRedactTest(unittest.TestCase):
         self.assertIn("***", str(report["error"]))
 
 
+class FetchIssueBoundedLocalReadsTest(unittest.TestCase):
+    """Локальные файлы fetch_issue читаются bounded и без симлинков."""
+
+    def test_template_oversize_and_symlink_fail_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "prompt.md"
+            at_limit = "A" * fetch_issue.MAX_TEMPLATE_BYTES
+            template.write_text(at_limit, encoding="utf-8")
+            out_dir = root / "out"
+            issue = {"number": 7, "title": "T", "body": "B", "labels": []}
+
+            def fake_get(path: str, token: str) -> dict:
+                if path.endswith("/issues/7"):
+                    return issue
+                return {}
+
+            env = {
+                "GH_TOKEN": "t",
+                "HARNESS_MEMORY_ENABLED": "false",
+                "HARNESS_MEMORY_SHADOW": "false",
+                "HARNESS_MEMORY_PLAYBOOK": "false",
+            }
+            args = [
+                "--repo", "org/harness-core", "--issue", "7", "--target", "sandbox",
+                "--base-sha", "abc", "--template", str(template),
+                "--out-dir", str(out_dir),
+            ]
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                fetch_issue, "api_get", fake_get
+            ):
+                # Ровно на лимите: шаблон читается и prompt пишется.
+                self.assertEqual(fetch_issue.main(args), 0)
+                self.assertIn(at_limit, (out_dir / "prompt.txt").read_text(encoding="utf-8"))
+
+                # На байт больше: чистый exit 1 через redacted stderr, без traceback.
+                template.write_text(at_limit + "A", encoding="utf-8")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = fetch_issue.main(args)
+                self.assertEqual(code, 1)
+                self.assertIn("limit is", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+
+                # Симлинк шаблона наружу не разыменовывается.
+                (out_dir / "prompt.txt").unlink()
+                victim = root / "victim.md"
+                victim.write_text("SECRET-VICTIM-CONTENT", encoding="utf-8")
+                template.unlink()
+                template.symlink_to(victim)
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = fetch_issue.main(args)
+                self.assertEqual(code, 1)
+                self.assertNotIn("SECRET-VICTIM-CONTENT", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                self.assertFalse((out_dir / "prompt.txt").exists())
+
+    def test_playbook_oversize_and_symlink_not_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            playbook = root / "playbook.md"
+            good = "PLAYBOOK OK"
+            playbook.write_text(good, encoding="utf-8")
+            digest, text = fetch_issue.load_playbook(playbook)
+            self.assertEqual(text, good)
+            self.assertEqual(len(digest), 64)
+
+            playbook.write_text("A" * (fetch_issue.MAX_PLAYBOOK_BYTES + 1), encoding="utf-8")
+            with self.assertRaises(OSError):
+                fetch_issue.load_playbook(playbook)
+
+            victim = root / "victim.md"
+            victim.write_text(good, encoding="utf-8")
+            link = root / "link.md"
+            link.symlink_to(victim)
+            with self.assertRaises(OSError):
+                fetch_issue.load_playbook(link)
+
+
 if __name__ == "__main__":
     unittest.main()

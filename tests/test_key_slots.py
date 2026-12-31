@@ -626,6 +626,35 @@ class ConfigAliasTest(unittest.TestCase):
                 key_slots.load_key_config(path)
             self.assertNotIn("unclosed", str(cm.exception))
 
+    def test_config_oversize_and_symlink_fail_closed(self) -> None:
+        config = (
+            "providers:\n"
+            "  nvidia-service:\n"
+            "    secret: NVIDIA_API_KEY_2\n"
+            "    queue: service\n"
+            "    limit: 1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "fah.config.yml"
+            at_limit = config + "#" * (key_slots.MAX_CONFIG_BYTES - len(config))
+            path.write_text(at_limit, encoding="utf-8")
+            cfg = key_slots.load_key_config(path)
+            self.assertEqual(cfg.get("alias"), "NVIDIA_API_KEY_2")
+
+            path.write_text(at_limit + "x", encoding="utf-8")
+            with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                key_slots.load_key_config(path)
+            self.assertIn("cannot be read", str(cm.exception))
+
+            victim = root / "victim.yml"
+            victim.write_text(config, encoding="utf-8")
+            link = root / "link.yml"
+            link.symlink_to(victim)
+            with self.assertRaises(key_slots.QueueSelectionError) as cm:
+                key_slots.load_key_config(link)
+            self.assertIn("cannot be read", str(cm.exception))
+
     def test_config_queue_mismatch_fails_closed(self) -> None:
         cfg = {"alias": "NVIDIA_API_KEY_2", "queue": "service"}
         with self.assertRaises(key_slots.QueueSelectionError):
