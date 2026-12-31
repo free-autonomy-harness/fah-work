@@ -155,9 +155,12 @@ class DeclarativeLimitTest(unittest.TestCase):
 
     def test_config_limit_is_source_of_truth(self) -> None:
         config = key_slots.load_key_config(ROOT / "fah.config.yml")
+        # Владелец 31.12: providers.subq удалён из shipped-конфига целиком;
+        # без декларации лимит subq — дефолт 1 (source=default).
+        self.assertNotIn("subq", config.get("providers") or {})
         self.assertEqual(
             key_slots.provider_key_limit("subq", clean_env(), config),
-            {"limit": 5, "source": "config:providers.subq.limit"},
+            {"limit": 1, "source": "default"},
         )
         self.assertEqual(
             key_slots.provider_key_limit("nvidia", clean_env(), config),
@@ -802,10 +805,8 @@ class SubqPriorityTest(unittest.TestCase):
 class RepoConfigTest(unittest.TestCase):
     def test_config_declares_subq_name_queue_and_limit(self) -> None:
         cfg = key_slots.load_key_config(ROOT / "fah.config.yml")
-        subq = cfg["providers"]["subq"]
-        self.assertEqual(subq["secret"], "SUBQ_API_KEY")
-        self.assertEqual(subq["queue"], "subq")
-        self.assertEqual(subq["limit"], 5)
+        # Владелец 31.12: providers.subq удалён из shipped-конфига целиком.
+        self.assertNotIn("subq", cfg["providers"])
         self.assertEqual(cfg["providers"]["nvidia"]["limit"], 5)
 
     def test_config_providers_are_names_queues_limits(self) -> None:
@@ -822,9 +823,9 @@ class RepoConfigTest(unittest.TestCase):
 
     def test_config_declares_subq_queue_priority(self) -> None:
         cfg = key_slots.load_key_config(ROOT / "fah.config.yml")
-        priority = cfg["providers"]["subq"]["priority"]
-        self.assertEqual(priority["issue"], [3])      # Q6 первым
-        self.assertEqual(priority["service"], [1, 2])  # Q4/Q5 первыми, Q6 потом
+        # Приоритет subq жил в providers.subq: блок удалён владельцем 31.12,
+        # priority machinery остаётся generic (синтетические конфиги выше).
+        self.assertNotIn("subq", cfg["providers"])
         # Значений ключей в конфиге нет: только индексы/имена/лимиты.
         raw = (ROOT / "fah.config.yml").read_text(encoding="utf-8").lower()
         for marker in ("subq-secret", "sk-", "value="):
@@ -888,11 +889,23 @@ class SelectSlotCliTest(unittest.TestCase):
                 self.assertNotIn(value, err)
 
     def test_config_limit_is_used_by_cli(self) -> None:
-        code, out, err = self._run(
-            "--provider", "subq", "--slot", "6",
-            "--config", str(ROOT / "fah.config.yml"),
-            env={"SUBQ_API_KEY": VALUE_1, "SUBQ_API_KEY_2": VALUE_2},
-        )
+        # Shipped-конфиг subq больше не объявляет: CLI-путь с config-лимитом
+        # проверяем на временном конфиге с явной декларацией subq.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "fah.config.yml"
+            cfg_path.write_text(
+                "providers:\n"
+                "  subq:\n"
+                "    secret: SUBQ_API_KEY\n"
+                "    queue: subq\n"
+                "    limit: 5\n",
+                encoding="utf-8",
+            )
+            code, out, err = self._run(
+                "--provider", "subq", "--slot", "6",
+                "--config", str(cfg_path),
+                env={"SUBQ_API_KEY": VALUE_1, "SUBQ_API_KEY_2": VALUE_2},
+            )
         self.assertEqual(code, 0)
         self.assertIn("slots=10\n", out)
         self.assertIn("limit_per_key=5\n", out)
