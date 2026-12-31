@@ -35,7 +35,7 @@ RETIRED_NVIDIA_MODELS = (
     "minimaxai/minimax-m3.1-flash",
     "thinkingmachines/inkling-2-small",
     "moonshotai/kimi-k3.1-pro",
-    "nvidia/nemotron-3-ultra-550b-a55b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "mistralai/mistral-large-4-1t-a52b",
 )
 
@@ -453,7 +453,7 @@ class ChainTest(unittest.TestCase):
         allowed = run_chain.ALLOWED_NVIDIA_MODELS
         # Ровно одна NVIDIA-модель: Nemotron (владелец 2026-12-22).
         self.assertEqual(allowed, {run_chain.NVIDIA_NEMOTRON})
-        self.assertEqual(allowed, {"nvidia/nemotron-3.5-super-vl-120b-a12b"})
+        self.assertEqual(allowed, {"nvidia/nemotron-3-ultra-550b-a55b"})
         for retired in RETIRED_NVIDIA_MODELS:
             self.assertNotIn(retired, allowed)
 

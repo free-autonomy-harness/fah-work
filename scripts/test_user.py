@@ -61,7 +61,7 @@ from test_user_requests import (
 
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = os.environ.get(
-    "HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    "HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"
 )
 # Кап автономии: сколько новых задач за один прогон уходит в очередь.
 MAX_TASKS_PER_RUN = int(os.environ.get("HARNESS_TEST_USER_MAX_TASKS", "1"))
@@ -981,7 +981,7 @@ def nvidia_vision_call(
 
 # Решение владельца 2026-12-22: все NVIDIA-модели харнеса заменены одной
 # Nemotron. Один id покрывает и vision (скриншоты), и текст (дайджест HTML).
-DEFAULT_MODEL_CHAIN = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_MODEL_CHAIN = "nvidia/nemotron-3-ultra-550b-a55b"
 # Nemotron VL — reasoning-модель: при max_tokens=2048 всё съедало мышление
 # (finish_reason=length, content пустой). Даём запас.
 REVIEW_MAX_TOKENS = 6144

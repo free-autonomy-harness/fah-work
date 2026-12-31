@@ -38,7 +38,7 @@ MAX_LEVEL = 6
 # Лестница не обязана совпадать с порядком model_chain.json (там порядок
 # fallback'а baseline-цепочки).
 MODEL_CAPABILITY_LEVELS: dict[str, int] = {
-    "nvidia/nemotron-3.5-super-vl-120b-a12b": 1,
+    "nvidia/nemotron-3-ultra-550b-a55b": 1,
 }
 
 # «Сложные» маркеры (P5.2): попадание любого из них повышает уровень.

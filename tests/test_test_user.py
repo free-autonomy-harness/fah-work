@@ -975,25 +975,29 @@ class FallbackChainTest(unittest.TestCase):
     def test_vision_model_gets_images_text_model_gets_digest(self) -> None:
         seen: dict[str, list] = {}
 
+        calls: list[str] = []
+
         def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="", timeout=180):
             seen[model] = list(screenshots)
-            # VL возвращает прозу (невалидный вердикт) -> цепочка идёт дальше.
-            return "мне всё понравилось" if "vl" in model else '{"verdict": "done"}'
+            calls.append(model)
+            # Первая (vision) модель возвращает прозу (невалидный вердикт) ->
+            # цепочка идёт дальше; вторая отвечает валидным JSON.
+            return "мне всё понравилось" if len(calls) == 1 else '{"verdict": "done"}'
 
         with mock.patch.object(tu, "nvidia_vision_call", side_effect=_call):
             raw, used, errors = tu.review_with_fallback(
                 "key", prompt="p", issue_text="i",
                 screenshots=[Path("x.png")], html=b"",
-                models=["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/moonshotai/kimi-k3.1-pro"],
+                models=["nvidia/nemotron-3-ultra-550b-a55b", "nvidia/moonshotai/kimi-k3.1-pro"],
                 is_valid=tu.verdict_is_parseable,
             )
         self.assertEqual(used, "nvidia/moonshotai/kimi-k3.1-pro")
         self.assertEqual(list(seen), [
-            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
             "nvidia/moonshotai/kimi-k3.1-pro",
         ])
         self.assertEqual(seen, {
-            "nvidia/nemotron-3.5-super-vl-120b-a12b": [Path("x.png")],
+            "nvidia/nemotron-3-ultra-550b-a55b": [Path("x.png")],
             "nvidia/moonshotai/kimi-k3.1-pro": [Path("x.png")],
         })
         self.assertTrue(any("unparseable" in e for e in errors))
@@ -1030,7 +1034,7 @@ class ModelChainTest(unittest.TestCase):
         # (владелец убрал их из неё 2026-12-21). ID по-прежнему сверяем с
         # известными валидными id, чтобы поймать регрессию префикса `nvidia/`.
         vision_only = {
-            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
             "moonshotai/kimi-k3.1-pro",
         }
         for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):

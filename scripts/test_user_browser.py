@@ -126,7 +126,7 @@ def _open(request: urllib.request.Request, timeout: int):
     return _OPENER.open(request, timeout=timeout)
 DEFAULT_MODEL = os.environ.get(
     "HARNESS_BROWSER_MODEL",
-    os.environ.get("HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    os.environ.get("HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3-ultra-550b-a55b"),
 )
 # Текущий живой URL проекта fain (core/targets/fain.yml). Исторические/renamed
 # URL в allowlist не попадают: расхождение по ссылке допустимо только для
