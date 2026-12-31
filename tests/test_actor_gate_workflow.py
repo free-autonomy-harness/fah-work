@@ -66,6 +66,22 @@ class ActorGateWorkflowTest(unittest.TestCase):
                 )
                 self.assertEqual(gate.get("env"), EXPECTED_ENV)
 
+    def test_test_user_installs_pyyaml_before_gate(self) -> None:
+        # Live-кейс 31.12 (run 53050618533): гейт test-user стоял ДО установки
+        # PyYAML; operators из fah.config.yml не читались (vars-only), и ручной
+        # dispatch оператора beassaf01 отклонялся. До гейта обязан быть pip
+        # install PyYAML (канон agent.yml).
+        steps = load_steps("test-user.yml")
+        gate = step_index(steps, lambda s: s.get("name") == GATE_NAME)
+        yaml_steps = [
+            i
+            for i, s in enumerate(steps)
+            if "PyYAML" in str(s.get("run", ""))
+            and "pip install" in str(s.get("run", ""))
+        ]
+        self.assertTrue(yaml_steps, "нет шага pip install PyYAML в test-user.yml")
+        self.assertLess(min(yaml_steps), gate)
+
     def test_gate_runs_before_tokens_and_protected_steps(self) -> None:
         for name, (_job, _run_path, _script, protected) in CASES.items():
             with self.subTest(workflow=name):
