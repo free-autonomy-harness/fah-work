@@ -90,6 +90,13 @@ jobs:
         with:
           python-version: "3.12"
 
+      # PyYAML нужен actor-гейту ДО App-токенов: operators читаются из
+      # fah.config.yml (operator из vars/operators). Без него гейт работает
+      # vars-only и ручной dispatch оператора отклоняется (live-кейс 31.12,
+      # run 53050618533: actor beassaf01 / operators [beassaf01] в конфиге).
+      - name: Install PyYAML (actor gate config)
+        run: python -m pip install 'PyYAML>=6.0,<7'
+
       # T33: actor-гейт ручного dispatch. Автоматический dispatch из
       # core/daily идёт от harness-бота; ручной - только от оператора
       # (HARNESS_OPERATOR). Прочие акторы отклоняются fail-closed до создания
