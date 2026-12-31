@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.parse
@@ -181,7 +183,14 @@ def load_agent_state(artifact_dir: Path) -> dict[str, Any]:
         iteration = None
     if isinstance(iteration, int) and iteration >= 0:
         state["iteration"] = iteration
-    elif isinstance(iteration, float) and iteration >= 0 and iteration == int(iteration):
+    elif (
+        isinstance(iteration, float)
+        and math.isfinite(iteration)
+        and iteration >= 0
+        and iteration.is_integer()
+    ):
+        # 1e999/Infinity — валидный JSON-литерал, но int(inf) роняет notify
+        # OverflowError; non-finite iteration просто игнорируем.
         state["iteration"] = int(iteration)
     elif isinstance(iteration, str):
         try:
@@ -278,7 +287,7 @@ def load_marked(
                 parsed = json.loads(match.group(1).strip())
                 if isinstance(parsed, dict):
                     return parsed, int(comment["id"])
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 pass
         return {}, int(comment["id"])
     return {}, None
@@ -301,6 +310,58 @@ GITLEAKS_FIELD_CHARS = 200
 # выше лимита комментария GitHub 65k. Реальные номера строк на много
 # порядков меньше.
 GITLEAKS_LINE_MAX = 1_000_000_000
+# JSON-файлы артефакта (gitleaks.json, usage-*.json) пишет недоверенный
+# контейнер: bounded-чтение без symlink/FIFO и без материализации гиганта.
+ARTIFACT_JSON_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _load_artifact_json(path: Path, *, limit: int = ARTIFACT_JSON_MAX_BYTES) -> Any:
+    """Прочитать JSON-файл артефакта: только обычный файл <= limit, без symlink.
+
+    lstat отсекает symlink/каталог/FIFO до open; O_NOFOLLOW|O_NONBLOCK
+    закрывают гонку; fstat подтверждает обычный файл и размер. Ошибки
+    (OSError/ValueError/UnicodeDecodeError/RecursionError) поднимаются
+    вызывающему, который решает fail-soft.
+    """
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"artifact file is not a regular file: {path.name}")
+    if st.st_size > limit:
+        raise ValueError(f"artifact file exceeds {limit} bytes: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"artifact file is not a regular file: {path.name}")
+        if fst.st_size > limit:
+            raise ValueError(f"artifact file exceeds {limit} bytes: {path.name}")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > limit:
+        raise ValueError(f"artifact file exceeds {limit} bytes: {path.name}")
+    return json.loads(raw.decode("utf-8"))
+
+
+def _read_meta(artifact_dir: Path) -> dict[str, Any] | None:
+    """meta.json агента из artifact: обычный файл <= 4MiB, иначе None.
+
+    Артефакт пишет недоверенный контейнер: symlink/FIFO/огромный/битый/
+    глубокий meta не должен читать файл хоста и ронять notify; при ошибке
+    вызывающий падает обратно на разбор run-name.
+    """
+    path = Path(artifact_dir) / "meta.json"
+    if not path.exists():
+        return None
+    try:
+        data = _load_artifact_json(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def gitleaks_field(value: Any) -> str:
@@ -338,10 +399,11 @@ def gitleaks_findings(artifact_dir: Path) -> list[dict[str, Any]]:
     """
     path = Path(artifact_dir) / GITLEAKS_REPORT
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = _load_artifact_json(path)
+    except (OSError, ValueError, RecursionError):
         # ValueError покрывает JSONDecodeError/UnicodeDecodeError и лимит
-        # длины int: число в отчёте может быть длиннее лимита парсера.
+        # длины int; RecursionError — глубокую вложенность; symlink/огромный
+        # файл отклоняются до чтения.
         return []
     if not isinstance(data, list):
         return []
@@ -386,8 +448,10 @@ def load_usage(artifact_dir: Path) -> dict[str, dict[str, Any]]:
     for path in sorted(artifact_dir.glob("usage-*.json")):
         route = path.name[len("usage-") : -len(".json")]
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+            data = _load_artifact_json(path)
+        except (OSError, ValueError, RecursionError):
+            # Битый/не-UTF8/глубокий/огромный/symlink usage-файл не должен
+            # ронять notify (иначе успешный прогон уходит в fatal без publish).
             continue
         if not isinstance(data, dict):
             continue
@@ -454,9 +518,14 @@ def summarize_routes(items: list[dict[str, Any]]) -> str:
             continue
         route = str(item.get("route") or "?")
         duration = item.get("duration_s")
-        duration_text = (
-            f" / {round(float(duration))} s" if isinstance(duration, (int, float)) else ""
-        )
+        duration_text = ""
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            try:
+                seconds = float(duration)
+            except (OverflowError, ValueError):
+                seconds = float("nan")
+            if math.isfinite(seconds):
+                duration_text = f" / {round(seconds)} s"
         usage = item.get("usage") or {}
         failure = usage.get("failure")
         if failure:
@@ -738,11 +807,13 @@ def main() -> int:
                 work_repo = os.environ.get("WORK_REPO", "").strip() or run.get("repository", {}).get("full_name", "")
                 artifact_dir = Path(os.environ.get("ARTIFACT_DIR", "artifact"))
                 target, issue = None, None
-                meta_path = artifact_dir / "meta.json"
-                if meta_path.exists():
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                meta = _read_meta(artifact_dir)
+                if meta is not None:
                     target = str(meta.get("target") or "") or None
-                    issue = int(meta["issue"]) if meta.get("issue") is not None else None
+                    try:
+                        issue = int(meta["issue"]) if meta.get("issue") is not None else None
+                    except (TypeError, ValueError, OverflowError):
+                        issue = None
                 if not target or not issue:
                     target, issue = parse_run_name(str(run.get("name") or ""))
                 if target and issue and token and core_repo:
@@ -790,12 +861,13 @@ def _main() -> int:
     artifact_dir = Path(os.environ.get("ARTIFACT_DIR", "artifact"))
     target: str | None = None
     issue: int | None = None
-    meta: dict | None = None
-    meta_path = artifact_dir / "meta.json"
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta: dict | None = _read_meta(artifact_dir)
+    if meta is not None:
         target = str(meta.get("target") or "") or None
-        issue = int(meta["issue"]) if meta.get("issue") is not None else None
+        try:
+            issue = int(meta["issue"]) if meta.get("issue") is not None else None
+        except (TypeError, ValueError, OverflowError):
+            issue = None
     if not target or not issue:
         target, issue = parse_run_name(str(run.get("name") or ""))
 
@@ -897,9 +969,17 @@ def _main() -> int:
     route = str((meta or {}).get("route") or "unknown")
     model = str((meta or {}).get("model") or "unknown")
     attempt_items = (meta or {}).get("attempts") or []
-    main_attempts = sum(1 for item in attempt_items if item.get("kind") != "preflight")
+    if not isinstance(attempt_items, list):
+        attempt_items = []
+    main_attempts = sum(
+        1
+        for item in attempt_items
+        if isinstance(item, dict) and item.get("kind") != "preflight"
+    )
     partial = meta_status == "partial"
     partial_files = (meta or {}).get("files") or []
+    if not isinstance(partial_files, list):
+        partial_files = []
     update_progress(
         token,
         core_repo,
