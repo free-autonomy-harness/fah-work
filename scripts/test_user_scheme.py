@@ -189,23 +189,50 @@ def _req_bool(value: Any, where: str) -> bool:
     return value
 
 
+def _safe_repr(value: Any) -> str:
+    """repr для текста ошибки, не падающий на int >4300 цифр."""
+    try:
+        text = repr(value)
+    except (ValueError, OverflowError):
+        bits = getattr(value, "bit_length", None)
+        return f"<int ~{bits()} bits>" if callable(bits) else f"<{type(value).__name__}>"
+    return text
+
+
 def _req_int(value: Any, where: str, *, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise SchemeError("action", f"{where}: expected int, got {type(value).__name__}", source="config")
     if value < minimum:
-        raise SchemeError("action", f"{where}: must be >= {minimum}, got {value}", source="config")
+        raise SchemeError(
+            "action", f"{where}: must be >= {minimum}, got {_safe_repr(value)}", source="config"
+        )
     return value
 
 
 def _req_positive_number(value: Any, where: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) <= 0
-    ):
-        raise SchemeError("action", f"{where}: expected finite number > 0, got {value!r}", source="config")
-    return float(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SchemeError(
+            "action",
+            f"{where}: expected finite number > 0, got {_safe_repr(value)}",
+            source="config",
+        )
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        # Гигантский int (напр. YAML 10**400) не конвертируется в float:
+        # контракт — SchemeError, а не сырой OverflowError.
+        raise SchemeError(
+            "action",
+            f"{where}: expected finite number > 0, got {_safe_repr(value)}",
+            source="config",
+        ) from None
+    if not math.isfinite(number) or number <= 0:
+        raise SchemeError(
+            "action",
+            f"{where}: expected finite number > 0, got {_safe_repr(value)}",
+            source="config",
+        )
+    return number
 
 
 def _req_str(value: Any, where: str) -> str:
@@ -500,7 +527,7 @@ def summarize_session(out_dir: Path, manifest: Mapping[str, Any] | None = None) 
     if manifest is None:
         try:
             manifest = json.loads((out_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             manifest = {}
     events: list[dict[str, Any]] = []
     try:
@@ -512,7 +539,7 @@ def summarize_session(out_dir: Path, manifest: Mapping[str, Any] | None = None) 
             continue
         try:
             record = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(record, dict):
             continue
@@ -646,6 +673,15 @@ def _extract_json_object(text: str) -> dict[str, Any]:
             obj, _ = decoder.raw_decode(text[idx:])
         except json.JSONDecodeError:
             continue
+        except RecursionError:
+            raise SchemeError(
+                "model", "assembler verdict JSON is too deeply nested", source="assembler"
+            ) from None
+        except ValueError:
+            # Huge-int литерал (>4300 цифр) даёт ValueError из парсера.
+            raise SchemeError(
+                "model", "assembler verdict JSON has an invalid number", source="assembler"
+            ) from None
         if isinstance(obj, dict):
             return obj
     raise SchemeError(

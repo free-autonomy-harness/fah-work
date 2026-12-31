@@ -34,10 +34,15 @@ def main(argv: list[str] | None = None) -> int:
     if len(args) != 1:
         print("usage: live_url_prefix.py <live-url>", file=sys.stderr)
         return 2
-    prefix = live_url_prefix(args[0])
+    try:
+        prefix = live_url_prefix(args[0])
+        netloc = urlsplit(prefix).netloc
+    except ValueError:
+        print(f"live URL is not a valid URL: {args[0]!r}", file=sys.stderr)
+        return 2
     # Probe принимает только https-префиксы (normalize_prefix): падаем здесь
     # понятной ошибкой, а не внутри браузерной сессии.
-    if not prefix.startswith("https://") or not urlsplit(prefix).netloc:
+    if not prefix.startswith("https://") or not netloc:
         print(f"live URL must be an https URL: {args[0]!r}", file=sys.stderr)
         return 2
     print(prefix)
