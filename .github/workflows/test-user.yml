@@ -277,6 +277,30 @@ jobs:
       # test_user.py (dry-run, read-only): merge confirmed в findings и
       # перезапись out/test-user-findings.json + out/verdict.json с counts.
       # Unconfirmed игнорируются; нет файла/битый JSON — прежний путь.
+      # Harness² A/B/C test-user (план A, раздел 2): параллельные кандидаты
+      # A/B + ассемблер C со своей проверочной сессией, confirmed-находки —
+      # в out/test-user-findings.json. Управляется конфигом work-репо
+      # (test_user.harness2_abc); daily.enabled=false или отсутствующая
+      # секция — noop-отчёт status=disabled, exit 0 (daily не ломается).
+      # Оборачивается в if -- ошибка схемы не роняет вердикт A2 (fail-soft),
+      # полная трасса всегда в артефактах.
+      - name: Harness2 A/B/C scheme
+        if: github.event.inputs.browser_steps != 'false'
+        continue-on-error: true
+        env:
+          NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
+          GH_TOKEN: ${{ steps.issue-token.outputs.token }}
+          ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
+          ISSUE_NUMBER: ${{ github.event.inputs.issue }}
+          LIVE_URL: ${{ github.event.inputs.live_url }}
+          TEST_USER_HARNESS2_CONFIG: fah.config.yml
+          TEST_USER_HARNESS2_ISSUE_REPO: ${{ github.event.inputs.issue_repo || format('{0}/fah-core', github.repository_owner) }}
+        run: |
+          python scripts/test_user_harness2.py \
+            --issue "$ISSUE_NUMBER" \
+            --base-url "$LIVE_URL" \
+            --out-dir out
+
       - name: Ingest confirmed browser findings
         if: github.event.inputs.browser_steps != 'false'
         env:
