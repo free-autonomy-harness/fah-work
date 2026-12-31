@@ -20,7 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 import complexity  # noqa: E402
 import test_user  # noqa: E402
 
-NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b"
 NEMOTRON_ROUTE = "nemotron-super-vl-nvidia"
 # Чужие NVIDIA model id, которые обязаны исчезнуть из цепочки.
 FOREIGN_NVIDIA_PREFIXES = (

@@ -164,7 +164,7 @@ class HelpersLanguageTest(unittest.TestCase):
         self.assertNotIn("маршрут", en)
         self.assertIn("route", en)
         for text in (ru, en):
-            self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
+            self.assertIn("nvidia/nemotron-3-ultra-550b-a55b", text)
 
     def test_verify_checks_language(self) -> None:
         payload = json.dumps(

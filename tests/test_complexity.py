@@ -103,7 +103,7 @@ class LabelOverrideTest(unittest.TestCase):
 class GradedChainTest(unittest.TestCase):
     # Канон (2026-12-23): в лестнице способностей одна NVIDIA-модель
     # Nemotron (уровень 1); уровни 1..6 отображаются на неё.
-    LADDER = ["nvidia/nemotron-3.5-super-vl-120b-a12b"]
+    LADDER = ["nvidia/nemotron-3-ultra-550b-a55b"]
     NEMOTRON_ROUTE = "nemotron-super-vl-nvidia"
     # Синтетическая лестница для проверки самого алгоритма градации: в боевой
     # конфигурации уровней больше нет, но start-выбор и пропуски обязаны

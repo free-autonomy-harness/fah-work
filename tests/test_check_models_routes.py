@@ -106,7 +106,7 @@ class CheckModelsRoutesTest(unittest.TestCase):
                     {
                         "name": "dotted-test-route-1.4",
                         "provider": "nvidia",
-                        "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        "model": "nvidia/nemotron-3-ultra-550b-a55b",
                         "key_env": "NVIDIA_API_KEY",
                         "timeout_seconds": 600,
                     }

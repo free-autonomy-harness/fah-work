@@ -72,7 +72,7 @@ NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 # Единственная NVIDIA-модель харнеса (владелец 2026-12-22); канон id —
 # run_chain.NVIDIA_NEMOTRON. Литерал, а не импорт: extract_lesson не должен
 # тянуть весь chain-runner ради одной строки.
-DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 MAX_TOKENS = 8192
 ARTIFACT_NAME = "harness-output"
 DEFAULT_WORK_REPO = canonical_repo("work")

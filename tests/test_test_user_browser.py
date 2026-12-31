@@ -401,7 +401,7 @@ class DecisionParsingTest(unittest.TestCase):
 class ProviderModelTest(unittest.TestCase):
     def _model(self, **kw):
         return tub.NvidiaDecisionModel(
-            "k" * 20, model="nvidia/nemotron-3.5-super-vl-120b-a12b", timeout=5, **kw
+            "k" * 20, model="nvidia/nemotron-3-ultra-550b-a55b", timeout=5, **kw
         )
 
     @staticmethod

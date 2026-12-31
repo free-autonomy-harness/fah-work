@@ -55,7 +55,7 @@ DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc44
 # Единственная NVIDIA-модель харнеса (решение владельца 2026-12-22): все
 # NVIDIA-маршруты сведены к Nemotron. Чужой NVIDIA model id в цепочке
 # отклоняется на валидации (ChainError), а не пропускается молча.
-NVIDIA_NEMOTRON = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_NEMOTRON = "nvidia/nemotron-3-ultra-550b-a55b"
 PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")

@@ -877,7 +877,7 @@ class NvidiaPayloadTest(unittest.TestCase):
             extractor.post_json = original
         payload = stub.payloads[0]
         self.assertEqual(payload["model"], extractor.DEFAULT_MODEL)
-        self.assertEqual(payload["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+        self.assertEqual(payload["model"], "nvidia/nemotron-3-ultra-550b-a55b")
         self.assertGreaterEqual(payload["max_tokens"], 8192)
         self.assertEqual(payload["messages"][0]["role"], "system")
         self.assertIn("СТРОГО JSON", payload["messages"][0]["content"])
@@ -886,10 +886,10 @@ class NvidiaPayloadTest(unittest.TestCase):
 
     def test_model_override_via_env(self) -> None:
         previous = os.environ.get("LESSON_MODEL")
-        os.environ["LESSON_MODEL"] = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        os.environ["LESSON_MODEL"] = "nvidia/nemotron-3-ultra-550b-a55b"
         try:
             self.assertEqual(
-                extractor.resolve_model(), "nvidia/nemotron-3.5-super-vl-120b-a12b"
+                extractor.resolve_model(), "nvidia/nemotron-3-ultra-550b-a55b"
             )
             self.assertEqual(
                 extractor.resolve_model("custom/lesson-model"),
@@ -905,7 +905,7 @@ class NvidiaPayloadTest(unittest.TestCase):
         previous = os.environ.pop("LESSON_MODEL", None)
         try:
             self.assertEqual(
-                extractor.resolve_model(), "nvidia/nemotron-3.5-super-vl-120b-a12b"
+                extractor.resolve_model(), "nvidia/nemotron-3-ultra-550b-a55b"
             )
             self.assertEqual(extractor.resolve_model(), extractor.DEFAULT_MODEL)
         finally:

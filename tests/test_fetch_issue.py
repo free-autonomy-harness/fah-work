@@ -28,7 +28,7 @@ class FetchIssueTest(unittest.TestCase):
         )
         for route in chain:
             self.assertIn(route["model"], text, route["name"])
-        self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
+        self.assertIn("nvidia/nemotron-3-ultra-550b-a55b", text)
         for retired in (
             "subq-savant-1.4",
             "thinkingmachines/inkling-2-small",
@@ -36,7 +36,7 @@ class FetchIssueTest(unittest.TestCase):
             "minimaxai/minimax-m3.1-flash",
             "mistral-large-4",
             "moonshotai/kimi-k3.1-pro",
-            "nvidia/nemotron-3-ultra-550b-a55b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
         ):
             self.assertNotIn(retired, text)
 

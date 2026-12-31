@@ -871,7 +871,7 @@ class CliSchemeHookTest(unittest.TestCase):
             self.assertEqual(goal_kwargs["task_text"], TASK)
             self.assertEqual(verify_kwargs["task_text"], TASK)
             self.assertIn("Кандидат A", verify_kwargs["context"])
-            self.assertEqual(explore_kwargs["model"], "nvidia/nemotron-3.5-super-vl-120b-a12b")
+            self.assertEqual(explore_kwargs["model"], "nvidia/nemotron-3-ultra-550b-a55b")
             # В артефактах схемы нет секрета.
             for path in out_dir.rglob("*"):
                 if path.is_file() and path.suffix in (".json", ".jsonl"):
