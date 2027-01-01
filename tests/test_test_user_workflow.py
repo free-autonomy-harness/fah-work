@@ -37,5 +37,35 @@ class TestUserWorkflowTimeoutTest(unittest.TestCase):
         self.assertIn('--allow-prefix "$PREFIX"', probe["run"])
 
 
+class TestUserWorkflowImmuneWiringTest(unittest.TestCase):
+    """Единый источник immune-списка: repo_scope.py --print-immune-list."""
+
+    def setUp(self) -> None:
+        self.doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.steps = self.doc["jobs"]["review"]["steps"]
+
+    def test_immune_list_comes_from_repo_scope(self) -> None:
+        immune_step = next(
+            step for step in self.steps if step.get("id") == "immune"
+        )
+        self.assertIn("--print-immune-list", immune_step["run"])
+        self.assertIn("scripts/repo_scope.py", immune_step["run"])
+        names = next(step for step in self.steps if step.get("id") == "names")
+        self.assertEqual(
+            names["env"]["IMMUNE_LIST"], "${{ steps.immune.outputs.list }}"
+        )
+        ids = [step.get("id") for step in self.steps]
+        self.assertLess(ids.index("immune"), ids.index("names"))
+        # Шаг immune идёт до первого create-github-app-token.
+        token_indexes = [
+            i
+            for i, step in enumerate(self.steps)
+            if str(step.get("uses", "")).startswith("actions/create-github-app-token")
+        ]
+        self.assertTrue(token_indexes)
+        for index in token_indexes:
+            self.assertLess(ids.index("immune"), index)
+
+
 if __name__ == "__main__":
     unittest.main()

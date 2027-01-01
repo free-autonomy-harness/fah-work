@@ -5,7 +5,10 @@
 """
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -52,6 +55,11 @@ class RepoAnchorPinTest(unittest.TestCase):
                 "free-autonomy-harness/fah-", text, f"литерал в {path.name}"
             )
 
+    def test_real_config_matches_anchor(self) -> None:
+        cfg = repo_scope.load_fah_config()
+        self.assertEqual(cfg.get("owner"), repo_scope.REPO_ANCHOR["owner"])
+        self.assertEqual(cfg.get("repos"), repo_scope.REPO_ANCHOR["repos"])
+
     def test_canonical_repo_from_real_config(self) -> None:
         self.assertEqual(repo_scope.canonical_owner(), "free-autonomy-harness")
         self.assertEqual(
@@ -59,12 +67,59 @@ class RepoAnchorPinTest(unittest.TestCase):
             "free-autonomy-harness/fah-manage-settings",
         )
         self.assertEqual(
+            repo_scope.canonical_repo("proxy"),
+            "free-autonomy-harness/fah-proxy",
+        )
+        self.assertEqual(
+            repo_scope.canonical_repo("fah-proxy"),
+            "free-autonomy-harness/fah-proxy",
+        )
+        self.assertEqual(
             repo_scope.DEFAULT_IMMUNE_REPOS,
             (
                 "free-autonomy-harness/fah-manage-settings",
                 "free-autonomy-harness/fah-verify",
+                "free-autonomy-harness/fah-proxy",
             ),
         )
+        self.assertEqual(
+            repo_scope.DEFAULT_IMMUNE_LIST,
+            "free-autonomy-harness/fah-manage-settings,"
+            "free-autonomy-harness/fah-verify,"
+            "free-autonomy-harness/fah-proxy",
+        )
+        # Review-fix exemption auto-covers every immune role, case-insensitive.
+        self.assertIn(
+            "free-autonomy-harness/fah-proxy", repo_scope.PR_FIX_IMMUNE_EXEMPT
+        )
+        self.assertEqual(
+            repo_scope.PR_FIX_IMMUNE_EXEMPT,
+            frozenset(r.lower() for r in repo_scope.DEFAULT_IMMUNE_REPOS),
+        )
+
+    def test_anchor_and_immune_list_import_without_config(self) -> None:
+        """repo_scope/test_user_requests импортируются без fah.config.yml."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("repo_scope.py", "test_user_requests.py"):
+                shutil.copy(SCRIPTS / name, Path(tmp) / name)
+            code = (
+                "import sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import repo_scope\n"
+                "import test_user_requests\n"
+                "print(repo_scope.DEFAULT_IMMUNE_LIST)\n"
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", code, tmp],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = result.stdout.strip().split(",")
+        self.assertIn("free-autonomy-harness/fah-manage-settings", entries)
+        self.assertIn("free-autonomy-harness/fah-verify", entries)
+        self.assertIn("free-autonomy-harness/fah-proxy", entries)
 
     def test_drift_and_unknown_role_raise(self) -> None:
         drift = {
