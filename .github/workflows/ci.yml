@@ -34,3 +34,75 @@ jobs:
         env:
           PYTHON_BIN: python
         run: bash tests/test_runner.sh
+
+      # --- Пробуждение merge-train (fah-manage-settings) после ci PR ---
+      # Живой разрыв автономии (2027-01-01): merge-train в fah-manage-settings
+      # слушает workflow_run только СВОЕГО репозитория, а schedule */15 GitHub
+      # коалесцирует часами (наблюдались тики 21:29Z, 02:05Z). Новый PR/push
+      # в fah-work ждал тика, прежде чем train вообще замечал PR. После тестов
+      # PR (same-repo, не форк) шлём repository_dispatch producer-complete в
+      # manage: train сразу переоценивает каналы. Payload — advisory
+      # координаты; режим apply/dry-run manage решает сам по валидированному
+      # payload'у (merge_train.py), гейты merge смотрят на статусы ci.
+      # Условие одинаково у всех трёх шагов: pull_request, head-репо == этот
+      # репозиторий (форки пропускаем: их секреты недоступны), always() —
+      # будить train полезно и после падения тестов (статус ci всё равно
+      # проверяется гейтами manage). Все шаги fail-soft: сбой пробуждения не
+      # должен ронять ci (train разбудит schedule).
+      - name: Resolve manage repo (wake merge-train)
+        id: manage-repo
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          # Канон резолва внешних репо (notify/lessons-extract): repo
+          # variable с дефолтом из fah.config.yml (repos.manage:
+          # fah-manage-settings), owner — github.repository_owner.
+          MANAGE_REPO: ${{ vars.HARNESS_MANAGE_REPO || format('{0}/fah-manage-settings', github.repository_owner) }}
+        run: |
+          # create-github-app-token с owner: ждёт ИМЯ без owner (CV107),
+          # wake_train.py --repo ждёт owner/name. Отдаём оба.
+          echo "full=${MANAGE_REPO}" >> "$GITHUB_OUTPUT"
+          echo "name=${MANAGE_REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Manage dispatch token (wake merge-train)
+        id: wake-token
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        # Fail-soft: нет секретов App/доступа к manage — ci остаётся зелёным,
+        # train разбудит schedule. Токен живёт только в output'е шага.
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.manage-repo.outputs.name }}
+          # repository_dispatch требует Contents: write на целевом репо;
+          # других прав токену не нужно.
+          permission-contents: write
+
+      - name: Wake merge-train (producer-complete)
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.wake-token.outputs.token }}
+          MANAGE_REPO: ${{ steps.manage-repo.outputs.full }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "wake_train: App-токен не создан — dispatch в manage пропущен (fail-soft)"
+            exit 0
+          fi
+          # Все значения — через env; интерполяции выражений в run-скрипте
+          # нет (CV103), токен читается скриптом из env (--token-env), не из
+          # argv и не печатается.
+          python scripts/wake_train.py \
+            --repository "$REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --head-sha "$HEAD_SHA" \
+            --workflow ci \
+            --run-id "$RUN_ID" \
+            --repo "$MANAGE_REPO" \
+            --token-env GH_TOKEN
