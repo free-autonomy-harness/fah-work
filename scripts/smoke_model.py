@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.json_bounds import loads_bounded  # noqa: E402
+from scripts.json_bounds import loads_bounded, read_regular_bytes  # noqa: E402
 from scripts.model_chains import CHAIN_FILE_MAX_CHARS, resolve_chain_for_route  # noqa: E402
 from scripts.run_chain import (  # noqa: E402
     DEFAULT_IMAGE,
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         chain_path = Path(args.chain)
         try:
             chain = loads_bounded(
-                chain_path.read_text(encoding="utf-8"),
+                read_regular_bytes(chain_path, CHAIN_FILE_MAX_CHARS).decode("utf-8"),
                 max_chars=CHAIN_FILE_MAX_CHARS,
             )
         except (OSError, ValueError, RecursionError) as exc:

@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:  # imported as ``scripts.model_chains`` from the repo root
-    from scripts.json_bounds import loads_bounded
+    from scripts.json_bounds import loads_bounded, read_regular_bytes
 except ImportError:  # pragma: no cover - direct script dir import
-    from json_bounds import loads_bounded
+    from json_bounds import loads_bounded, read_regular_bytes
 
 CHAIN_DIR = Path(__file__).resolve().parent
 CHAIN_FILE_MAX_CHARS = 1024 * 1024
@@ -52,7 +52,8 @@ def load_chain(path: Path) -> list[dict[str, Any]]:
     давал ValueError, а не RecursionError мимо обработчиков вызывающих.
     """
     return loads_bounded(
-        path.read_text(encoding="utf-8"), max_chars=CHAIN_FILE_MAX_CHARS
+        read_regular_bytes(path, CHAIN_FILE_MAX_CHARS).decode("utf-8"),
+        max_chars=CHAIN_FILE_MAX_CHARS,
     )
 
 

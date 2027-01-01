@@ -69,16 +69,18 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
 
 try:  # imported as ``scripts.task_spec`` from the repo root
-    from scripts.json_bounds import loads_bounded
+    from scripts.json_bounds import loads_bounded, read_regular_bytes
 except ImportError:  # pragma: no cover - direct scripts dir import
-    from json_bounds import loads_bounded
+    from json_bounds import loads_bounded, read_regular_bytes
 
 MAX_SPEC_BYTES = 65536
 # Как у merger'а (#138): title и summary режутся одним лимитом 2000.
@@ -989,12 +991,14 @@ def load_spec_file(path: str | Path) -> Any:
     """
     spec_path = Path(path)
     try:
-        size = spec_path.stat().st_size
+        st = spec_path.lstat()
     except OSError as exc:
         raise TaskSpecError(f"cannot read spec file: {type(exc).__name__}") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise TaskSpecError("cannot read spec file: not a regular file")
     _require(
-        size <= MAX_SPEC_BYTES,
-        f"spec file is too large ({size} bytes > {MAX_SPEC_BYTES})",
+        st.st_size <= MAX_SPEC_BYTES,
+        f"spec file is too large ({st.st_size} bytes > {MAX_SPEC_BYTES})",
     )
     try:
         with spec_path.open("rb") as handle:
@@ -1078,16 +1082,12 @@ def _cmd_new_head(args: argparse.Namespace) -> int:
 def _load_json_object(path: Path, what: str) -> dict[str, Any]:
     """Прочитать JSON-объект без эха содержимого (API-payload)."""
     try:
-        size = path.stat().st_size
+        raw = read_regular_bytes(path, MAX_SPEC_BYTES)
     except OSError as exc:
-        raise TaskSpecError(f"cannot read {what}: {type(exc).__name__}") from None
-    _require(
-        size <= MAX_SPEC_BYTES,
-        f"{what} is too large ({size} bytes > {MAX_SPEC_BYTES})",
-    )
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise TaskSpecError(
+                f"{what} is too large (> {MAX_SPEC_BYTES} bytes)"
+            ) from None
         raise TaskSpecError(f"cannot read {what}: {type(exc).__name__}") from None
     try:
         payload = loads_bounded(raw.decode("utf-8"), max_chars=MAX_SPEC_BYTES)

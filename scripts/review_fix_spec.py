@@ -29,9 +29,11 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -394,10 +396,12 @@ def load_spec(path: str | Path) -> dict[str, Any]:
     review_fix_run.py).
     """
     spec_path = Path(path)
-    size = spec_path.stat().st_size
+    st = spec_path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"{spec_path.name} is not a regular file")
     _require(
-        size <= MAX_SPEC_BYTES,
-        f"spec file is too large ({size} bytes > {MAX_SPEC_BYTES})",
+        st.st_size <= MAX_SPEC_BYTES,
+        f"spec file is too large ({st.st_size} bytes > {MAX_SPEC_BYTES})",
     )
     with spec_path.open("rb") as handle:
         raw = handle.read(MAX_SPEC_BYTES + 1)

@@ -37,7 +37,7 @@ if str(ROOT) not in sys.path:
 # Ожидаем результат smoke по каждому маршруту ВСЕХ chain-файлов: plan
 # диспатчит объединение, и пропавший результат дополнительной цепочки
 # (freellmapi и т.п.) не должен остаться незамеченным.
-from scripts.json_bounds import loads_bounded  # noqa: E402
+from scripts.json_bounds import loads_bounded, read_regular_bytes  # noqa: E402
 from scripts.model_chains import route_names  # noqa: E402
 
 
@@ -144,9 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             all_ok = False
             continue
         try:
-            raw = path.read_bytes()
-            if len(raw) > RESULT_FILE_LIMIT:
-                raise ValueError(f"result file exceeds {RESULT_FILE_LIMIT} bytes")
+            raw = read_regular_bytes(path, RESULT_FILE_LIMIT)
             data = loads_bounded(
                 raw.decode("utf-8"), max_chars=RESULT_FILE_LIMIT
             )
