@@ -318,10 +318,21 @@ jobs:
           BOT_ACTOR: ${{ vars.HARNESS_BOT_ACTOR || 'free-autonomy-harness-bot[bot]' }}
         run: python3 work/scripts/actor_gate.py
 
+      # Единый источник immune-списка — DEFAULT_IMMUNE_LIST из repo_scope.py
+      # (пин REPO_ANCHOR), а не литерал в YAML: третья роль (fah-proxy)
+      # добавляется в одном месте. Вывод пишется в GITHUB_OUTPUT; шаг до
+      # создания любого App-токена, падение = fail-closed.
+      - name: Resolve immune list
+        id: immune
+        run: |
+          set -euo pipefail
+          list=$(python3 work/scripts/repo_scope.py --print-immune-list)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
       # Runtime-guard перед созданием токена: списки репозиториев считает
       # work/scripts/resolve_token_repos.py (валидация owner/name + immune-list),
-      # а не shell-подстановка в YAML. Immune-репозитории (fah-verify,
-      # fah-manage-settings) здесь отклоняются с exit 2 — токен не будет создан.
+      # а не shell-подстановка в YAML. Immune-репозитории из DEFAULT_IMMUNE_LIST
+      # здесь отклоняются с exit 2 — токен не будет создан.
       # Два независимых списка: target-токен видит только target, issue-токен —
       # только issue-репо (App-токен не должен уметь больше, чем нужно шагу).
       - name: Resolve token repositories
@@ -330,7 +341,7 @@ jobs:
           TARGET_REPO: ${{ inputs.target_repo }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
           OWNER: ${{ github.repository_owner }}
-          IMMUNE_LIST: ${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}
+          IMMUNE_LIST: ${{ steps.immune.outputs.list }}
         run: |
           # Issue-путь передаёт issue_repo явно (plan отклоняет пустой);
           # fallback на target -- защита от пустого входа, не режим.

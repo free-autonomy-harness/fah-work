@@ -13,6 +13,7 @@ Runtime-часть контракта (валидация формата, immune
 """
 from __future__ import annotations
 
+import sys
 import unittest
 from pathlib import Path
 
@@ -20,6 +21,12 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import repo_scope  # noqa: E402
+
 WORKFLOW = ROOT / ".github" / "workflows" / "agent.yml"
 CORE_TARGETS = ROOT.parent / "core" / "targets"
 INLINE_TARGET_MANIFEST = """
@@ -27,10 +34,8 @@ alias: sandbox
 repo: free-autonomy-harness/harness-sandbox
 branch: main
 """
-IMMUNE_REPOS = {
-    "free-autonomy-harness/fah-verify",
-    "free-autonomy-harness/fah-manage-settings",
-}
+# Единый источник immune-списка — repo_scope.DEFAULT_IMMUNE_REPOS.
+IMMUNE_REPOS = set(repo_scope.DEFAULT_IMMUNE_REPOS)
 
 
 def target_manifests() -> list[dict[str, object]]:
@@ -63,6 +68,9 @@ class AgentTokenScopeTest(unittest.TestCase):
         )
         cls.resolve_step = next(
             step for step in cls.steps if step.get("id") == "resolve"
+        )
+        cls.immune_step = next(
+            step for step in cls.steps if step.get("id") == "immune"
         )
 
     def test_agent_token_scoped_to_target_repo(self) -> None:
@@ -98,7 +106,8 @@ class AgentTokenScopeTest(unittest.TestCase):
             )
 
         # target_repo приходит из repo в target YAML-манифесте; immune-list
-        # передаётся в скрипт явно (fah-verify / fah-manage-settings).
+        # берётся из единого источника repo_scope.py (DEFAULT_IMMUNE_LIST),
+        # а не из литерала в YAML.
         self.assertEqual(
             self.resolve_step["env"]["TARGET_REPO"],
             "${{ inputs.target_repo }}",
@@ -109,8 +118,22 @@ class AgentTokenScopeTest(unittest.TestCase):
         )
         self.assertEqual(
             self.resolve_step["env"]["IMMUNE_LIST"],
-            "${{ format('{0}/fah-manage-settings,{0}/fah-verify', github.repository_owner) }}",
+            "${{ steps.immune.outputs.list }}",
         )
+        self.assertIn("--print-immune-list", self.immune_step["run"])
+        self.assertIn("work/scripts/repo_scope.py", self.immune_step["run"])
+        self.assertLess(
+            step_ids.index("immune"),
+            resolve_index,
+            "immune list must be resolved before the token scope step",
+        )
+        self.assertNotIn(
+            "fah-manage-settings", self.resolve_step["env"]["IMMUNE_LIST"]
+        )
+        self.assertNotIn("fah-verify", self.resolve_step["env"]["IMMUNE_LIST"])
+        self.assertIn("free-autonomy-harness/fah-proxy", IMMUNE_REPOS)
+        self.assertIn("free-autonomy-harness/fah-verify", IMMUNE_REPOS)
+        self.assertIn("free-autonomy-harness/fah-manage-settings", IMMUNE_REPOS)
         # create-github-app-token получает `owner:` отдельно и ждёт имена без
         # owner; resolver обязан отдать ровно имя и сверить owner.
         self.assertEqual(
