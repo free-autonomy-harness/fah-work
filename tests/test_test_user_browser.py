@@ -448,13 +448,17 @@ class ProviderModelTest(unittest.TestCase):
 
     def test_http_error_is_transport(self) -> None:
         err = urllib.error.HTTPError(tub.NVIDIA_URL, 502, "bad gateway", None, None)
-        with mock.patch.object(urllib.request, "urlopen", side_effect=err):
+        with mock.patch.object(tub, "_sleep"), mock.patch.object(
+            urllib.request, "urlopen", side_effect=err
+        ):
             with self.assertRaises(tub.BrowserUserError) as ctx:
                 self._model().decide({"url": FAIN_URL}, b"")
         self.assertEqual(ctx.exception.error_class, "transport")
 
     def test_timeout_is_transport(self) -> None:
-        with mock.patch.object(urllib.request, "urlopen", side_effect=TimeoutError("t")):
+        with mock.patch.object(tub, "_sleep"), mock.patch.object(
+            urllib.request, "urlopen", side_effect=TimeoutError("t")
+        ):
             with self.assertRaises(tub.BrowserUserError) as ctx:
                 self._model().decide({"url": FAIN_URL}, b"")
         self.assertEqual(ctx.exception.error_class, "transport")
@@ -776,10 +780,17 @@ class WorkflowIntegrationTest(unittest.TestCase):
         for name in (
             "Browser scheme task (issue title+body)",
             "Browser-driven multi-step probe",
-            "Ingest confirmed browser findings",
         ):
             step = next(s for s in steps if s.get("name") == name)
             self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
+        # Ingest обязан отработать и после падения probe (always()), иначе
+        # confirmed-находки A/B/C не попадут в вердикт.
+        ingest = next(
+            s for s in steps if s.get("name") == "Ingest confirmed browser findings"
+        )
+        self.assertEqual(
+            ingest["if"], "always() && github.event.inputs.browser_steps != 'false'"
+        )
 
     def test_probe_receives_live_url_key_and_project_allowlist(self) -> None:
         # Нужные inputs: live_url, Q2-ключ (без новых секретов) и allowlist

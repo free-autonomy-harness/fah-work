@@ -290,9 +290,12 @@ jobs:
       # (test_user.harness2_abc); daily.enabled=false или отсутствующая
       # секция — noop-отчёт status=disabled, exit 0 (daily не ломается).
       # Оборачивается в if -- ошибка схемы не роняет вердикт A2 (fail-soft),
-      # полная трасса всегда в артефактах.
+      # полная трасса всегда в артефактах. always(): схема A/B/C по плану
+      # (раздел 2) идёт независимо от падения browser probe (live-кейс
+      # 53052815423/53053471999: probe упал на 429, и без always() схема
+      # скипалась, хотя могла дать confirmed-находки).
       - name: Harness2 A/B/C scheme
-        if: github.event.inputs.browser_steps != 'false'
+        if: always() && github.event.inputs.browser_steps != 'false'
         continue-on-error: true
         env:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
@@ -308,8 +311,10 @@ jobs:
             --base-url "$LIVE_URL" \
             --out-dir out
 
+      # always(): confirmed-находки A/B/C должны попасть в вердикт, даже если
+      # probe упал (fail-soft); ingest read-only и идемпотентен.
       - name: Ingest confirmed browser findings
-        if: github.event.inputs.browser_steps != 'false'
+        if: always() && github.event.inputs.browser_steps != 'false'
         env:
           NVIDIA_API_KEY: ${{ secrets[steps.nvidia-key.outputs.name] }}
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}

@@ -148,6 +148,48 @@ MAX_TASK_BYTES = 65536
 MAX_OUT_TASK_BYTES = 1024 * 1024
 
 
+def _env_number(names: tuple[str, ...], default: float, *, low: float, high: float) -> float:
+    """Первое валидное env-значение из names, с clamp в [low, high].
+
+    Канон scripts/test_user.py (_env_number): пустое/мусорное значение
+    игнорируется, диапазон ограничен именованными границами.
+    """
+    for name in names:
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        return max(low, min(high, value))
+    return default
+
+
+# Transient-ответы провайдера (канон scripts/test_user.py RETRYABLE_HTTP_STATUS
+# + status >= 500): 429 rate limit/free-limit и 5xx. Владелец: «429/free-limit
+# → одна явная замена/повтор, без плотного retry-loop» — по умолчанию 2
+# попытки (первичный вызов + один явный повтор), не больше 5 даже через env.
+RETRYABLE_HTTP_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+BROWSER_RETRY_ATTEMPTS = int(_env_number(
+    ("HARNESS_TEST_USER_BROWSER_RETRY_ATTEMPTS", "HARNESS_TEST_USER_RETRY_ATTEMPTS"),
+    2, low=1, high=5,
+))
+# Пауза перед повтором: экспонента от базы (2s, 4s, ...) с потолком 10s и
+# учётом Retry-After (секунды, ограничен сверху тем же потолком) — канон
+# BACKOFF_BASE_SECONDS/BACKOFF_CAP_SECONDS в scripts/test_user.py.
+BROWSER_RETRY_BACKOFF_SECONDS = _env_number(
+    ("HARNESS_TEST_USER_BROWSER_RETRY_BACKOFF_SECONDS",
+     "HARNESS_TEST_USER_RETRY_BACKOFF_SECONDS"),
+    2.0, low=0.0, high=60.0,
+)
+BROWSER_RETRY_BACKOFF_CAP_SECONDS = _env_number(
+    ("HARNESS_TEST_USER_BROWSER_RETRY_BACKOFF_CAP_SECONDS",
+     "HARNESS_TEST_USER_RETRY_BACKOFF_CAP_SECONDS"),
+    10.0, low=0.0, high=120.0,
+)
+
+
 def _read_bounded_bytes(path: Path, limit: int, *, what: str) -> bytes:
     """Прочитать обычный файл без симлинка и не больше ``limit`` байт.
 
@@ -897,6 +939,61 @@ class DecisionModel:
         raise NotImplementedError  # pragma: no cover - интерфейс
 
 
+def _sleep(seconds: float) -> None:
+    """Пауза перед повтором; тесты патчат эту обёртку (реальных sleep нет)."""
+    time.sleep(seconds)
+
+
+def _close_http_error(exc: urllib.error.HTTPError) -> None:
+    """Закрыть file-like HTTPError; guard для моков без close().
+
+    Python 3.x HTTPError — file-like с close() (URLError→OSError→addinfourl);
+    альтернативные/мокнутые HTTPError могут не иметь close() или бросать в
+    нём — это не должно маскировать транспортную ошибку.
+    """
+    close = getattr(exc, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 — close() не должен маскировать ошибку
+            pass
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """Retry-After (секунды) из 429/503; HTTP-date не поддерживается.
+
+    Канон scripts/test_user.py _retry_after_seconds: отрицательное → 0,
+    нечисловое/отсутствующее → None (тогда работает только экспонента).
+    """
+    if not isinstance(exc, urllib.error.HTTPError) or exc.headers is None:
+        return None
+    try:
+        raw = exc.headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except ValueError:
+        return None
+
+
+def _retry_delay(
+    attempt: int,
+    retry_after: float | None,
+    *,
+    base: float | None = None,
+    cap: float | None = None,
+) -> float:
+    """min(cap, max(экспонента, Retry-After)) — канон _backoff_delay test_user.py."""
+    base_seconds = BROWSER_RETRY_BACKOFF_SECONDS if base is None else base
+    cap_seconds = BROWSER_RETRY_BACKOFF_CAP_SECONDS if cap is None else cap
+    exponential = base_seconds * (2 ** max(0, attempt - 1))
+    wanted = exponential if retry_after is None else max(exponential, retry_after)
+    return max(0.0, min(cap_seconds, wanted))
+
+
 class NvidiaDecisionModel(DecisionModel):
     """Провайдер NVIDIA (тот же endpoint, что и ревью test-user).
 
@@ -916,6 +1013,9 @@ class NvidiaDecisionModel(DecisionModel):
         prompt_strategy: str = "default",
         task_text: str | None = None,
         context: str = "",
+        retry_attempts: int | None = None,
+        retry_backoff_seconds: float | None = None,
+        retry_backoff_cap_seconds: float | None = None,
     ) -> None:
         if not api_key:
             raise BrowserUserError(
@@ -931,6 +1031,13 @@ class NvidiaDecisionModel(DecisionModel):
         self.stream = stream
         self.prefixes = [normalize_prefix(p) for p in allowed_prefixes]
         self._vision = ".vl" in model.lower() or "vl-" in model.lower()
+        # Параметры retry можно переопределить в конструкторе (тесты/схема);
+        # None → модульные константы/env-дефолты.
+        self.retry_attempts = (
+            int(retry_attempts) if retry_attempts is not None else None
+        )
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.retry_backoff_cap_seconds = retry_backoff_cap_seconds
 
     def _payload(self, content: Any, *, max_tokens: int) -> dict[str, Any]:
         return {
@@ -941,8 +1048,13 @@ class NvidiaDecisionModel(DecisionModel):
             "stream": self.stream,
         }
 
-    def _request(self, payload: dict[str, Any]) -> str:
-        """HTTP-вызов провайдера с машинной классификацией ошибок."""
+    def _request_once(self, payload: dict[str, Any]) -> str:
+        """Один HTTP-вызов провайдера с машинной классификацией ошибок.
+
+        Транспортные исключения (HTTPError/URLError/TimeoutError/OSError)
+        пробрасываются наверх в ``_request``: там ограниченный retry для
+        transient-ошибок и fail-closed конвертация в BrowserUserError.
+        """
         req = urllib.request.Request(
             NVIDIA_URL,
             data=json.dumps(payload).encode("utf-8"),
@@ -973,24 +1085,8 @@ class NvidiaDecisionModel(DecisionModel):
                 f"malformed provider payload ({type(exc).__name__}): {exc}",
                 source="provider",
             ) from exc
-        except urllib.error.HTTPError as exc:
-            # Python 3.x HTTPError is a file-like object with close()
-            # (URLError→OSError→addinfourl→_TemporaryFileWrapper); guard for
-            # alternative/mocked HTTPError that may lack close() or raise.
-            close = getattr(exc, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 — close() не должен маскировать ошибку
-                    pass
-            raise BrowserUserError(
-                "transport", f"provider HTTP {exc.code}: {str(exc.reason)[:200]}",
-                source="provider",
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise BrowserUserError(
-                "transport", f"provider connection failed: {exc}", source="provider"
-            ) from exc
+        # Транспортные исключения (HTTPError/URLError/TimeoutError/OSError)
+        # не перехватываем здесь: их классифицирует и ретраит _request.
         except json.JSONDecodeError as exc:
             raise BrowserUserError(
                 "non_stream", f"provider response is not JSON: {exc}", source="provider"
@@ -1003,6 +1099,78 @@ class NvidiaDecisionModel(DecisionModel):
                 f"provider response is not bounded JSON ({type(exc).__name__})",
                 source="provider",
             ) from exc
+
+    def _wait_before_retry(
+        self, attempt: int, attempts: int, retry_after: float | None, label: str
+    ) -> None:
+        """Пауза перед повтором; в лог — только статус/класс, без reason/ключа."""
+        delay = _retry_delay(
+            attempt,
+            retry_after,
+            base=self.retry_backoff_seconds,
+            cap=self.retry_backoff_cap_seconds,
+        )
+        print(
+            f"[test-user-browser] provider retry {attempt}/{attempts} "
+            f"in {delay:.1f}s ({label})",
+            file=sys.stderr,
+        )
+        if delay > 0:
+            _sleep(delay)
+
+    def _request(self, payload: dict[str, Any]) -> str:
+        """HTTP-вызов провайдера: ограниченный retry + классификация ошибок.
+
+        Канон scripts/test_user.py (RETRYABLE_HTTP_STATUS / Retry-After /
+        _backoff_delay): transient HTTP 429/5xx и таймаут/сетевые сбои
+        повторяем не больше BROWSER_RETRY_ATTEMPTS раз с паузой (Retry-After
+        уважаем, но режем потолком). После исчерпания попыток — та же
+        BrowserUserError("transport", ...), машинный класс сохраняется
+        (fail-closed). Не-transient ошибки (4xx кроме retryable, non_stream,
+        model) не повторяются.
+        """
+        attempts = max(
+            1, int(
+                BROWSER_RETRY_ATTEMPTS
+                if self.retry_attempts is None
+                else self.retry_attempts
+            )
+        )
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._request_once(payload)
+            except BrowserUserError:
+                raise
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                reason = str(exc.reason)[:200]
+                retry_after = _retry_after_seconds(exc)
+                _close_http_error(exc)
+                retryable = status in RETRYABLE_HTTP_STATUS or status >= 500
+                if not retryable or attempt >= attempts:
+                    raise BrowserUserError(
+                        "transport",
+                        f"provider HTTP {exc.code}: {reason}",
+                        source="provider",
+                    ) from exc
+                self._wait_before_retry(
+                    attempt, attempts, retry_after, f"HTTP {status}"
+                )
+            except (TimeoutError, urllib.error.URLError, ConnectionError) as exc:
+                if attempt >= attempts:
+                    raise BrowserUserError(
+                        "transport",
+                        f"provider connection failed: {exc}",
+                        source="provider",
+                    ) from exc
+                label = "timeout" if isinstance(exc, TimeoutError) else "network error"
+                self._wait_before_retry(attempt, attempts, None, label)
+            except OSError as exc:
+                # Прочие OSError (не timeout/сеть) — как раньше: transport без retry.
+                raise BrowserUserError(
+                    "transport", f"provider connection failed: {exc}", source="provider"
+                ) from exc
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def finalize(self, prompt: str) -> str:
         """Текстовый (без скриншота) вызов модели для итога ассемблера C."""

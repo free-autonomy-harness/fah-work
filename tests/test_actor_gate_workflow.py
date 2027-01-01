@@ -103,6 +103,40 @@ class ActorGateWorkflowTest(unittest.TestCase):
                     index = step_index(steps, lambda s, t=title: s.get("name") == t)
                     self.assertLess(gate, index, f"гейт обязан идти до шага {title!r}")
 
+    def test_harness2_abc_and_ingest_run_even_if_probe_fails(self) -> None:
+        # Live-кейс 53052815423/53053471999: probe упал на HTTP 429, и шаг
+        # Harness2 A/B/C scheme скипался без always(). Схема A/B/C и ingest
+        # confirmed-находок обязаны идти независимо от падения probe
+        # (fail-soft: continue-on-error у схемы, ingest read-only).
+        steps = load_steps("test-user.yml")
+        abc = next(
+            step for step in steps if step.get("name") == "Harness2 A/B/C scheme"
+        )
+        self.assertEqual(
+            abc.get("if"), "always() && github.event.inputs.browser_steps != 'false'"
+        )
+        self.assertIs(abc.get("continue-on-error"), True)
+        ingest = next(
+            step
+            for step in steps
+            if step.get("name") == "Ingest confirmed browser findings"
+        )
+        self.assertEqual(
+            ingest.get("if"),
+            "always() && github.event.inputs.browser_steps != 'false'",
+        )
+        self.assertNotIn("continue-on-error", ingest)
+        # Порядок сохранён: probe -> A/B/C -> ingest -> upload.
+        names = [step.get("name") for step in steps]
+        self.assertLess(
+            names.index("Browser-driven multi-step probe"),
+            names.index("Harness2 A/B/C scheme"),
+        )
+        self.assertLess(
+            names.index("Harness2 A/B/C scheme"),
+            names.index("Ingest confirmed browser findings"),
+        )
+
     def test_gate_calls_existing_script_without_input_interpolation(self) -> None:
         for name, (_job, run_path, script, _protected) in CASES.items():
             with self.subTest(workflow=name):

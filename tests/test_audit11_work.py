@@ -194,7 +194,9 @@ class BrowserRedirectAndBoundsTest(unittest.TestCase):
 
         err = NoCloseHTTPError(tub.NVIDIA_URL, 502, "Bad Gateway", {}, None)
         model = tub.NvidiaDecisionModel(SECRET, model="m", stream=False)
-        with mock.patch.object(tub.urllib.request, "urlopen", side_effect=err):
+        with mock.patch.object(tub, "_sleep"), mock.patch.object(
+            tub.urllib.request, "urlopen", side_effect=err
+        ):
             with self.assertRaises(tub.BrowserUserError) as ctx:
                 model.finalize("hi")
         self.assertEqual(ctx.exception.error_class, "transport")
@@ -207,7 +209,7 @@ class BrowserRedirectAndBoundsTest(unittest.TestCase):
             tub.NVIDIA_URL, 500, "Internal Server Error", {}, io.BytesIO(b"body")
         )
         model = tub.NvidiaDecisionModel(SECRET, model="m", stream=False)
-        with mock.patch.object(err, "close") as close_mock:
+        with mock.patch.object(tub, "_sleep"), mock.patch.object(err, "close") as close_mock:
             with mock.patch.object(tub.urllib.request, "urlopen", side_effect=err):
                 with self.assertRaises(tub.BrowserUserError) as ctx:
                     model.finalize("hi")
