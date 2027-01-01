@@ -147,11 +147,13 @@ override — `[alias]` в заголовке или лейбл `target:<alias>`)
   `retrieved`/`playbook`, B — `baseline`/`shadow`) и assembler, который
   всегда пишет свою финальную версию (`DECISION: own_version`). Примитивы —
   `scripts/harness2.py`, слой кандидатов/assembler — `scripts/assembler_layer.py`,
-  проводка — `scripts/run_chain.py`. В workflow включён по умолчанию
-  (`HARNESS2_ENABLED` из vars, default `1`, `0` — выключить), настройки
-  `HARNESS2_STRATEGIES`, `HARNESS2_MEMORY_MODES`, `HARNESS2_ASSEMBLER_ROUTE`;
-  в `fah.config.yml` `harness2.enabled: false` (дефолт run_chain локально/в
-  тестах, пока env не задан); отчёт/бенч —
+  проводка — `scripts/run_chain.py`. Включён по умолчанию и в workflow
+  (`HARNESS2_ENABLED` из vars, default `1`), и в `fah.config.yml`
+  (`harness2.enabled: true`, канон владельца: каждый AI-вызов идёт
+  кандидатами A+B + assembler C); приоритет env > конфиг, opt-out —
+  `HARNESS2_ENABLED=0` в env/workflow vars или `enabled: false` в конфиге;
+  пустой env конфиг не перебивает. Настройки `HARNESS2_STRATEGIES`,
+  `HARNESS2_MEMORY_MODES`, `HARNESS2_ASSEMBLER_ROUTE`; отчёт/бенч —
   `fah-shell/scripts/candidate_report.py` (`out/harness2` → `out/bench`).
 
 ## Что здесь лежит (кратко)

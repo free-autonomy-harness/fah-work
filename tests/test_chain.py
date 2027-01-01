@@ -148,7 +148,7 @@ class ChainTest(unittest.TestCase):
                 "--base", str(base), "--workspace", str(workspace), "--out", str(out),
                 "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), \
                     mock.patch.object(run_chain, "CHAIN_BUDGET_SECONDS", 1), \
                     mock.patch.object(run_chain, "preflight_route") as preflight, \
                     mock.patch.object(run_chain, "run_route") as runner:
@@ -2472,7 +2472,7 @@ class ChainTest(unittest.TestCase):
                 "--out", str(out), "--target", "sandbox", "--issue", "10",
                 "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", side_effect=fake_preflight
             ), mock.patch.object(
                 run_chain, "run_route", return_value={"route": "alive", "exit": 0, "error": None}
@@ -2557,7 +2557,7 @@ class ChainTest(unittest.TestCase):
                 "--issue", "10",
                 "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), mock.patch.object(
                 run_chain,
@@ -2655,7 +2655,7 @@ class ChainTest(unittest.TestCase):
                 "--verify-json",
                 json.dumps([{"name": "npm test", "run": "npm test", "timeout_seconds": 60}]),
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1", "HARNESS2_ENABLED": "0"}, clear=False), \
                     mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
                     mock.patch.object(
                         run_chain, "run_route",
@@ -2725,7 +2725,7 @@ class ChainTest(unittest.TestCase):
                 "--base", str(base), "--workspace", str(workspace), "--out", str(out),
                 "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1"}, clear=False), \
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "supersecret1", "HARNESS2_ENABLED": "0"}, clear=False), \
                     mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
                     mock.patch.object(
                         run_chain, "run_route",
@@ -2823,7 +2823,7 @@ class ChainTest(unittest.TestCase):
                 "--base", str(base), "--workspace", str(workspace),
                 "--out", str(out), "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(
                 run_chain, "call_orchestrated_subagent",
@@ -2872,7 +2872,7 @@ class ChainTest(unittest.TestCase):
                 "--base", str(base), "--workspace", str(workspace), "--out", str(out),
                 "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(
                 run_chain, "call_orchestrated_subagent",
@@ -3190,7 +3190,7 @@ class ChainTest(unittest.TestCase):
                 if kwargs["kind"] == "review":
                     return {"status": "completed", "result": "FAIL: deployment missing"}
                 return {"status": "completed", "result": "explore done"}
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(
                 run_chain, "call_orchestrated_subagent", side_effect=subagent
@@ -3244,7 +3244,7 @@ class ChainTest(unittest.TestCase):
                 "--base", str(base), "--workspace", str(workspace), "--out", str(out),
                 "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
             ), mock.patch.object(
                 run_chain, "call_orchestrated_subagent", side_effect=subagent
@@ -3988,7 +3988,7 @@ class RunchainP2SymlinkAndRedactTest(unittest.TestCase):
                 "--target", "sandbox", "--issue", "14", "--base-sha", "a" * 40,
             ]
             stdout = io.StringIO()
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret, "HARNESS2_ENABLED": "0"}, clear=False), \
                     mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
                     mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent), \
                     mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
@@ -4047,7 +4047,7 @@ class RunchainP2SymlinkAndRedactTest(unittest.TestCase):
                 "--base", str(base), "--workspace", str(workspace), "--out", str(out),
                 "--target", "sandbox", "--issue", "15", "--base-sha", "a" * 40,
             ]
-            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret}, clear=False), \
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": secret, "HARNESS2_ENABLED": "0"}, clear=False), \
                     mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
                     mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent), \
                     mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
@@ -4333,7 +4333,7 @@ class RunchainP2SymlinkAndRedactTest(unittest.TestCase):
             "status": "completed",
             "result": "PASS" if kwargs["kind"] == "review" else "findings",
         }
-        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), \
                 mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0, "error": None}), \
                 mock.patch.object(run_chain, "run_route", side_effect=fake_route), \
                 mock.patch.object(run_chain, "call_orchestrated_subagent", side_effect=subagent):

@@ -109,6 +109,7 @@ class NoIssueChainTest(unittest.TestCase):
             "NVIDIA_API_KEY_2": "k2",
             "HARNESS_KEY_SLOT": "2",
             "HARNESS_KEY_SLOTS": "4",
+            "HARNESS2_ENABLED": "0",
         }
         with mock.patch.dict(os.environ, env, clear=False), \
                 mock.patch.object(run_chain, "preflight_route", return_value={"exit": 0}), \
