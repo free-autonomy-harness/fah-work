@@ -135,7 +135,7 @@ class BudgetAbortNoPublishTest(unittest.TestCase):
             if clock is not None
             else contextlib.nullcontext()
         )
-        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+        with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret", "HARNESS2_ENABLED": "0"}, clear=False), \
                 mock.patch.object(run_chain, "CHAIN_BUDGET_SECONDS", budget), \
                 mock.patch.object(run_chain, "CHAIN_BUDGET_ABORT", abort), \
                 mock.patch.object(

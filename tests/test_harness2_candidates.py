@@ -198,12 +198,14 @@ class Harness2Test(unittest.TestCase):
 
     # ------------------------------------------------------------- flag
     def test_enabled_flag_values(self) -> None:
+        # fah.config.yml включает harness2 по умолчанию (канон владельца):
+        # пустой env не перебивает конфиг (True), явный "0" — opt-out.
         for value, expected in (
             ("1", True),
             ("true", True),
             ("on", True),
             ("0", False),
-            ("", False),
+            ("", True),
             ("maybe", False),
         ):
             with self.subTest(value=value):
@@ -211,6 +213,62 @@ class Harness2Test(unittest.TestCase):
                     os.environ, {run_chain.HARNESS2_ENABLED_ENV: value}, clear=False
                 ):
                     self.assertIs(run_chain.harness2_enabled(), expected)
+
+    def test_repo_config_enables_harness2_by_default(self) -> None:
+        """Канон владельца: shipped fah.config.yml harness2.enabled=true."""
+        import yaml
+
+        cfg = yaml.safe_load(
+            (Path(__file__).resolve().parents[1] / "fah.config.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertIs(cfg["harness2"]["enabled"], True)
+
+    def test_enabled_flag_env_overrides_repo_config(self) -> None:
+        """env > конфиг: явный 0 — opt-out, пустой env наследует конфиг=true."""
+        with mock.patch.object(run_chain, "_HARNESS2_CONFIG_CACHE", None):
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_ENABLED_ENV: ""}, clear=False
+            ):
+                self.assertIs(run_chain.harness2_enabled(), True)
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_ENABLED_ENV: "0"}, clear=False
+            ):
+                self.assertIs(run_chain.harness2_enabled(), False)
+            with mock.patch.dict(
+                os.environ, {run_chain.HARNESS2_ENABLED_ENV: "1"}, clear=False
+            ):
+                self.assertIs(run_chain.harness2_enabled(), True)
+
+    def test_enabled_flag_empty_env_inherits_config_value(self) -> None:
+        """Конфиг-драйвен: пустой env наследует harness2.enabled из конфига
+        (true/false), явный env HARNESS2_ENABLED всё равно перебивает."""
+        import yaml
+
+        cfg_path = self.root / "fah.config.yml"
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                cfg_path.write_text(
+                    yaml.safe_dump({"harness2": {"enabled": configured}}),
+                    encoding="utf-8",
+                )
+                # Кэш конфига сбрасывается на каждую итерацию (как в проде
+                # после старта процесса); ROOT указывает на temp-репо.
+                with mock.patch.object(run_chain, "ROOT", self.root), mock.patch.object(
+                    run_chain, "_HARNESS2_CONFIG_CACHE", None
+                ), mock.patch.dict(
+                    os.environ, {run_chain.HARNESS2_ENABLED_ENV: ""}, clear=False
+                ):
+                    self.assertIs(run_chain.harness2_enabled(), configured)
+                    with mock.patch.dict(
+                        os.environ, {run_chain.HARNESS2_ENABLED_ENV: "0"}, clear=False
+                    ):
+                        self.assertIs(run_chain.harness2_enabled(), False)
+                    with mock.patch.dict(
+                        os.environ, {run_chain.HARNESS2_ENABLED_ENV: "1"}, clear=False
+                    ):
+                        self.assertIs(run_chain.harness2_enabled(), True)
 
     def test_lessons_only_relevant_for_a_and_exclude_current_issue(self) -> None:
         """A (retrieved) в начале получает только релевантные уроки своего

@@ -2939,8 +2939,9 @@ def sha256(path: Path) -> str:
 # ---------------------------------------------------------------------------
 # Harness² (T122): два кандидата + assembler.
 #
-# Включается HARNESS2_ENABLED=1; при выключенном флаге обычная цепочка не
-# меняется. Кандидаты A/B получают ОДИН и тот же prompt, но разные
+# Включён по умолчанию (fah.config.yml harness2.enabled: true, канон владельца);
+# env HARNESS2_ENABLED перебивает конфиг (0 — opt-out), при выключенном флаге
+# обычная цепочка не меняется. Кандидаты A/B получают ОДИН и тот же prompt, но разные
 # model+strategy и изолированные workspace. Assembler (по умолчанию самый
 # способный маршрут цепочки) получает оба патча и ВСЕГДА создаёт свою
 # улучшенную финальную версию: `DECISION: own_version` + rationale + свой
@@ -4575,7 +4576,7 @@ def _main(argv: list[str] | None = None) -> int:
     elif len(available_routes) < len(chain):
         log(f"WARNING: {len(chain) - len(available_routes)} route(s) disabled by smoke gate: {', '.join(disabled)}")
     # Harness² (T122): 2 кандидата + assembler вместо обычной цепочки.
-    # Флаг выключен по умолчанию — обычный путь ниже не меняется.
+    # Включён по умолчанию (конфиг/env); при явном opt-out — обычный путь ниже.
     if harness2_enabled():
         return run_harness2(
             args=args,

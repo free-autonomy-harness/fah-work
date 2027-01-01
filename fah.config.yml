@@ -34,11 +34,13 @@ operators:
   - beassaf01
 
 # Схема Harness² (T129): два кандидата + assembler в каждом вызове шаблона.
-# Параметры здесь — дефолты run_chain; env HARNESS2_* (workflow vars)
-# перебивают их. В шаблоне task_runner включён по умолчанию (env=1),
-# локально/в тестах выключен, пока env не задан.
+# Включена=true по умолчанию (канон владельца: каждый AI-вызов идёт
+# кандидатами A+B + ассемблер C). Параметры здесь — дефолты run_chain;
+# env HARNESS2_* (workflow vars) перебивают их, приоритет env > конфиг:
+# opt-out — HARNESS2_ENABLED=0 в env или workflow var HARNESS2_ENABLED=0;
+# пустой env не перебивает конфиг. В шаблоне workflow env тоже =1.
 harness2:
-  enabled: false
+  enabled: true
   strategies: [direct, tests-first]
   memory_modes: [retrieved, baseline]
   assembler_route: 

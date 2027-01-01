@@ -173,7 +173,7 @@ class DirectProviderTest(unittest.TestCase):
                     return {"exit": 0, "error": None}
                 return real_preflight(route, **kwargs)
 
-            env = {"NVIDIA_API_KEY": "nvidia-secret", "MISTRAL_API_KEY_1": ""}
+            env = {"NVIDIA_API_KEY": "nvidia-secret", "MISTRAL_API_KEY_1": "", "HARNESS2_ENABLED": "0"}
             with mock.patch.dict(os.environ, env, clear=False), \
                     mock.patch.object(run_chain, "preflight_route", side_effect=fake_preflight), \
                     mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), \
