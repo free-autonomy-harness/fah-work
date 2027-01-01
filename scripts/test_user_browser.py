@@ -188,6 +188,16 @@ BROWSER_RETRY_BACKOFF_CAP_SECONDS = _env_number(
      "HARNESS_TEST_USER_RETRY_BACKOFF_CAP_SECONDS"),
     10.0, low=0.0, high=120.0,
 )
+# Предел подряд идущих policy-отказов модели (goto вне allowlist, запрещённое
+# действие/селектор): шаг фиксируется в трассе как result=error, сессия идёт
+# дальше с отказом в observation; после стольких подряд — мягкая остановка
+# (stopped_reason="policy_stop", ok=True, findings/evidence сохранены).
+# Env-override — паттерн BROWSER_RETRY_ATTEMPTS (HARNESS_TEST_USER_BROWSER_*).
+MAX_CONSECUTIVE_POLICY_ERRORS = int(_env_number(
+    ("HARNESS_TEST_USER_BROWSER_MAX_CONSECUTIVE_POLICY_ERRORS",
+     "HARNESS_TEST_USER_MAX_CONSECUTIVE_POLICY_ERRORS"),
+    3, low=1, high=8,
+))
 
 
 def _read_bounded_bytes(path: Path, limit: int, *, what: str) -> bytes:
@@ -253,13 +263,24 @@ BLOCKED_TARGET_RE = re.compile(
 class BrowserUserError(Exception):
     """Машинно-классифицированная ошибка шага/сессии test-user-browser."""
 
-    def __init__(self, error_class: str, message: str, *, source: str = "executor") -> None:
+    def __init__(
+        self,
+        error_class: str,
+        message: str,
+        *,
+        source: str = "executor",
+        terminal: bool = False,
+    ) -> None:
         if error_class not in ERROR_CLASSES:
             raise ValueError(f"unknown error class: {error_class!r}")
         super().__init__(message)
         self.error_class = error_class
         self.source = source
         self.message = message
+        # terminal=True — ошибку нельзя продолжать мягко (например, браузер
+        # уже оказался вне allowlist после навигации/редиректа): сессия
+        # останавливается как раньше.
+        self.terminal = terminal
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -841,9 +862,19 @@ def decision_prompt(
             "Наблюдения кандидатов (для проверки, не принимай на веру):\n"
             f"{str(context or '').strip()}\n\n"
         )
+    rejection = str(obs.get("policy_rejection") or "").strip()
+    rejection_block = ""
+    if rejection:
+        rejection_block = (
+            "Предыдущее действие ОТКЛОНЕНО политикой безопасности: "
+            f"{rejection[:300]}\n"
+            "Оно не выполнено. Выбери другое безопасное действие строго из "
+            "разрешённого списка; не повторяй запрещённую цель.\n\n"
+        )
     return (
         base
         + variant
+        + rejection_block
         + "Выбери ОДНО следующее действие и верни ТОЛЬКО JSON-объект без markdown:\n"
         '{"action": "click|scroll|back|stop|goto", '
         '"target": "...", "reason": "краткое обоснование без секретов"}\n'
@@ -1461,10 +1492,12 @@ def _apply_decision(
         )
     final_url = str(obs.get("url") or "")
     if not url_allowed(final_url, prefixes):
+        # Браузер уже вне allowlist — продолжать мягко нельзя (terminal).
         raise BrowserUserError(
             "action",
             f"resulting URL outside allowlist: {record_url(final_url)}",
             source="policy",
+            terminal=True,
         )
     return obs, driver.screenshot_png()
 
@@ -1482,8 +1515,13 @@ def run_browser_session(
     """Один browser-driven прогон: goto -> (decide -> execute)* -> stop.
 
     Артефакты пишутся инкрементально: строка трассы — сразу после шага, manifest
-    — в конце (в том числе при ошибке). Ничего не превращается в тихий успех:
-    первая ошибка останавливает сессию с machine-readable классом.
+    — в конце (в том числе при ошибке). Policy-отказ модели (goto вне
+    allowlist, запрещённое действие/селектор) — записанный шаг result=error,
+    сессия продолжается с отказом в observation (policy_rejection); после
+    MAX_CONSECUTIVE_POLICY_ERRORS подряд — мягкая остановка policy_stop с
+    сохранением findings/evidence. Прочие ошибки шага/модели/провайдера,
+    ошибки инициализации (шаг 0) и terminal-policy (браузер уже вне
+    allowlist) останавливают сессию с machine-readable классом как прежде.
     """
     out_dir = Path(out_dir)
     steps_dir = out_dir / STEPS_DIR
@@ -1581,6 +1619,13 @@ def run_browser_session(
         manifest["steps"] = 1
 
         # Decision loop: наблюдение -> решение модели -> исполнение -> артефакт.
+        # Policy-отказ (goto вне allowlist, запрещённое действие/селектор)
+        # НЕ убивает сессию: шаг фиксируется в трассе result=error, отказ
+        # возвращается модели в observation (policy_rejection), текущая
+        # страница/скриншот сохраняются. Подряд идущие отказы ограничены
+        # MAX_CONSECUTIVE_POLICY_ERRORS -> мягкая остановка policy_stop.
+        consecutive_policy_errors = 0
+        last_policy_error: dict[str, str] | None = None
         while error is None and obs is not None:
             if step_no + 1 >= max_steps:
                 stopped = "max_steps_reached"
@@ -1637,12 +1682,26 @@ def run_browser_session(
                 record.update(save_screenshot(step_no, shot))
                 record["observation"] = _public_obs(obs)
                 bump(decision["action"])
+                consecutive_policy_errors = 0
             except BrowserUserError as exc:
                 record["result"] = "error"
                 record["error"] = exc.to_dict()
                 record.update(try_screenshot(step_no))
-                error = exc.to_dict()
-                stopped = "error"
+                if exc.source == "policy" and not exc.terminal:
+                    # Graceful policy-stop: отказ записан в трассу, но сессия
+                    # жива; наблюдение — прежняя страница + причина отказа.
+                    consecutive_policy_errors += 1
+                    last_policy_error = exc.to_dict()
+                    record["observation"] = _public_obs(obs) if obs else None
+                    obs = dict(obs or {})
+                    obs["policy_rejection"] = exc.message
+                    if consecutive_policy_errors >= MAX_CONSECUTIVE_POLICY_ERRORS:
+                        stopped = "policy_stop"
+                        write_step(record)
+                        break
+                else:
+                    error = exc.to_dict()
+                    stopped = "error"
             except Exception as exc:  # noqa: BLE001 — незнакомое не маскируем
                 wrapped = _classify_unexpected(exc)
                 record["result"] = "error"
@@ -1658,7 +1717,21 @@ def run_browser_session(
     # «по догадке»); поле есть всегда, пустой список при отсутствии шагов.
     manifest["evidence"] = collect_evidence(trace_records)
     manifest["finished_at"] = _utc_now()
-    manifest["ok"] = error is None and stopped in ("model_stop", "max_steps_reached")
+    manifest["ok"] = error is None and stopped in (
+        "model_stop", "max_steps_reached", "policy_stop"
+    )
+    # Мягкий policy_stop без единого evidence-шага — не успех: модель так и
+    # не сделала ничего полезного, фиксируем ошибку последнего отказа.
+    if manifest["ok"] and stopped == "policy_stop" and not manifest["evidence"]:
+        manifest["ok"] = False
+        manifest["error"] = error or last_policy_error or {
+            "class": "action",
+            "source": "policy",
+            "message": (
+                f"policy_stop without evidence after {MAX_CONSECUTIVE_POLICY_ERRORS} "
+                "consecutive policy rejections"
+            ),
+        }
     manifest_path = out_dir / MANIFEST_NAME
     try:
         manifest_path.write_text(

@@ -477,11 +477,13 @@ class SchemeOrchestrationTest(unittest.TestCase):
     def _run_scheme(self, *, finalize_result: str | None = None, min_evidence: int = 1,
                     parallel: bool = True, task: str | None = TASK,
                     c_decisions=None, a_decisions=None, b_decisions=None,
-                    driver_factory=None):
+                    driver_factory=None, b_max_steps=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         out_dir = Path(tmp.name)
         section = valid_section(parallel=parallel)
+        if b_max_steps is not None:
+            section["candidates"][1]["max_steps"] = b_max_steps
         section["confirmation"] = {"min_evidence_steps": min_evidence}
         config = tus.parse_section(section)
         if finalize_result is None:
@@ -735,6 +737,71 @@ class SchemeOrchestrationTest(unittest.TestCase):
         self.assertEqual(report["confirmed"], [])
         self.assertNotIn("C", [spec.role for spec in specs])
         self.assertIsNone(report["assembler"])
+
+    def test_b_policy_blocked_goto_does_not_fail_candidate_or_report(self) -> None:
+        # B пытается goto вне allowlist (/harness-fain/ при allowlist /fain/):
+        # шаг — error в трассе, сессия жива, B ok, отчёт completed (не partial).
+        off_url = "https://free-autonomy-harness.github.io/harness-fain/"
+        out_dir, report, _specs, _models, _logs = self._run_scheme(
+            b_decisions=[
+                {"action": "goto", "target": off_url, "reason": "иду на live URL"},
+                {"action": "click", "target": "text=Settings", "reason": "иду к цели задания"},
+                {"action": "stop", "reason": "B: настройки открылись"},
+            ]
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["stopped_reason"], "completed")
+        # Прежний ok-путь B не изменился: 1:1 шаги (goto старт + 3 решения).
+        self.assertTrue(report["candidates"]["B"]["ok"])
+        self.assertEqual(report["candidates"]["B"]["stopped_reason"], "model_stop")
+        self.assertEqual(report["candidates"]["B"]["steps"], 4)
+        self.assertIn("B: настройки открылись", report["rationale"] + json.dumps(
+            _models["C"].finalize_prompts, ensure_ascii=False
+        ))
+        b_trace = [
+            json.loads(line)
+            for line in (out_dir / "harness2" / "B" / tub.TRACE_NAME)
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(
+            [(r["step"], r["action"], r["result"]) for r in b_trace],
+            [
+                (0, "goto", "ok"),
+                (1, "goto", "error"),
+                (2, "click", "ok"),
+                (3, "stop", "ok"),
+            ],
+        )
+        self.assertEqual(b_trace[1]["error"]["source"], "policy")
+        self.assertIn("outside allowlist", b_trace[1]["error"]["message"])
+
+    def test_b_repeated_policy_violations_graceful_stop_keeps_report_ok(self) -> None:
+        limit = tub.MAX_CONSECUTIVE_POLICY_ERRORS
+        decisions = [{"action": "scroll", "target": "200", "reason": "осмотрел"}]
+        decisions += [{"action": "goto", "target": "https://evil.example/x"}] * (limit + 3)
+        out_dir, report, _specs, _models, _logs = self._run_scheme(
+            b_decisions=decisions + [{"action": "stop", "reason": "не должно дойти"}],
+            b_max_steps=2 + limit + 2,
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["stopped_reason"], "completed")
+        b_entry = report["candidates"]["B"]
+        self.assertTrue(b_entry["ok"])
+        self.assertEqual(b_entry["stopped_reason"], "policy_stop")
+        self.assertEqual(b_entry["steps"], 2 + limit)
+        self.assertEqual(b_entry["evidence_steps"], 1)
+        b_trace = [
+            json.loads(line)
+            for line in (out_dir / "harness2" / "B" / tub.TRACE_NAME)
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(
+            sum(1 for r in b_trace if r.get("result") == "error"), limit
+        )
 
     def test_goal_without_task_is_config_error(self) -> None:
         out_dir, report, specs, _models, _logs = self._run_scheme(task=None)

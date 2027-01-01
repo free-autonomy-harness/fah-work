@@ -231,26 +231,37 @@ class FailClosedPolicyTest(unittest.TestCase):
         return manifest, read_trace(out_dir), driver
 
     def test_unknown_action_fail_closed_without_execution(self) -> None:
-        manifest, steps, driver = self._run([{"action": "submit", "target": "form#pay"}])
-        self.assertFalse(manifest["ok"])
-        self.assertEqual(manifest["stopped_reason"], "error")
-        err = manifest["error"]
-        self.assertEqual(err["class"], "action")
-        self.assertEqual(err["source"], "policy")
-        self.assertIn("disallowed action", err["message"])
-        self.assertIn("click, scroll, back, stop, goto", err["message"])
+        # Policy-отказ — записанный шаг result=error; сессия продолжается и
+        # завершается штатным stop (не error), действие не исполнялось.
+        manifest, steps, driver = self._run(
+            [{"action": "submit", "target": "form#pay"}, {"action": "stop", "reason": "done"}]
+        )
+        self.assertTrue(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "model_stop")
+        self.assertIsNone(manifest["error"])
         # Исполнение НЕ начиналось: только стартовый goto.
         self.assertEqual(driver.calls, [("goto", FAIN_URL)])
         step = steps[1]
         self.assertEqual(step["result"], "error")
         self.assertEqual(step["error"]["class"], "action")
+        self.assertEqual(step["error"]["source"], "policy")
+        self.assertIn("disallowed action", step["error"]["message"])
+        self.assertIn("click, scroll, back, stop, goto", step["error"]["message"])
 
     def test_goto_outside_allowlist_fail_closed(self) -> None:
-        manifest, steps, driver = self._run([{"action": "goto", "target": OFF_URL}])
-        self.assertFalse(manifest["ok"])
-        self.assertEqual(manifest["error"]["class"], "action")
-        self.assertEqual(manifest["error"]["source"], "policy")
-        self.assertIn("outside allowlist", manifest["error"]["message"])
+        # Goto вне allowlist не исполняется, шаг фиксируется error, сессия
+        # продолжается (модель видит отказ) и завершается ok.
+        manifest, steps, driver = self._run(
+            [{"action": "goto", "target": OFF_URL}, {"action": "stop", "reason": "done"}]
+        )
+        self.assertTrue(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "model_stop")
+        self.assertIsNone(manifest["error"])
+        step = steps[1]
+        self.assertEqual(step["result"], "error")
+        self.assertEqual(step["error"]["class"], "action")
+        self.assertEqual(step["error"]["source"], "policy")
+        self.assertIn("outside allowlist", step["error"]["message"])
         # Чужой сайт не открывался: goto был только стартовый.
         self.assertEqual(driver.calls, [("goto", FAIN_URL)])
 
@@ -274,13 +285,158 @@ class FailClosedPolicyTest(unittest.TestCase):
 
     def test_credential_selector_blocked(self) -> None:
         manifest, steps, driver = self._run(
-            [{"action": "click", "target": "input[type=password]"}]
+            [
+                {"action": "click", "target": "input[type=password]"},
+                {"action": "stop", "reason": "done"},
+            ]
         )
+        self.assertTrue(manifest["ok"])
+        self.assertIsNone(manifest["error"])
+        step = steps[1]
+        self.assertEqual(step["result"], "error")
+        self.assertEqual(step["error"]["class"], "action")
+        self.assertEqual(step["error"]["source"], "policy")
+        self.assertIn("credential/destructive hint", step["error"]["message"])
+        self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+
+class PolicyGracefulStopTest(unittest.TestCase):
+    """Graceful policy-stop: policy-отказ — записанный шаг, сессия жива."""
+
+    def _run(self, decisions, *, max_steps=8):
+        import tempfile
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name)
+        driver = FakeDriver()
+        model = FakeModel(decisions)
+        manifest = tub.run_browser_session(
+            driver, model, out_dir, live_url=FAIN_URL,
+            allowed_prefixes=[FAIN_URL], max_steps=max_steps,
+        )
+        return manifest, read_trace(out_dir), driver, model
+
+    def test_goto_outside_allowlist_recorded_and_session_continues(self) -> None:
+        # B-кейс 01.01: goto на /harness-fain/ вне allowlist /fain/.
+        bad_url = "https://free-autonomy-harness.github.io/harness-fain/"
+        manifest, steps, driver, model = self._run(
+            [
+                {"action": "scroll", "target": "200", "reason": "осмотрел ленту"},
+                {"action": "goto", "target": bad_url, "reason": "перейти к проекту"},
+                {"action": "scroll", "target": "100", "reason": "продолжил осмотр"},
+                {"action": "stop", "reason": "итог"},
+            ]
+        )
+        self.assertTrue(manifest["ok"], manifest)
+        self.assertEqual(manifest["stopped_reason"], "model_stop")
+        self.assertIsNone(manifest["error"])
+        # Чужой URL никогда не открывался драйвером.
+        self.assertEqual(
+            driver.calls,
+            [("goto", FAIN_URL), ("scroll", 200), ("scroll", 100)],
+        )
+        self.assertNotIn(bad_url, [c[1] for c in driver.calls])
+        # Шаг зафиксирован в трассе как error/policy, а не исчез.
+        err_step = steps[2]
+        self.assertEqual(err_step["action"], "goto")
+        self.assertEqual(err_step["result"], "error")
+        self.assertEqual(err_step["error"]["class"], "action")
+        self.assertEqual(err_step["error"]["source"], "policy")
+        self.assertIn("outside allowlist", err_step["error"]["message"])
+        # Отказ передан модели как наблюдение (с прежней страницей).
+        next_obs = model.observations[2]
+        self.assertIn("outside allowlist", next_obs.get("policy_rejection") or "")
+        self.assertEqual(next_obs.get("url"), FAIN_URL)
+        # Findings/evidence сохранены: успешные шаги дали evidence.
+        self.assertGreaterEqual(len(manifest["evidence"]), 2)
+        # Нормальный session flow 1:1 сохранён по шагам (goto+4 решения=5).
+        self.assertEqual(manifest["steps"], 5)
+        self.assertEqual(len(steps), 5)
+
+    def test_repeated_policy_violations_bounded_graceful_stop(self) -> None:
+        limit = tub.MAX_CONSECUTIVE_POLICY_ERRORS
+        decisions = [{"action": "scroll", "target": "100", "reason": "осмотр"}]
+        decisions += [
+            {"action": "goto", "target": OFF_URL, "reason": "упорно вне allowlist"}
+        ] * (limit + 2)  # больше лимита — сессия должна остановиться сама
+        manifest, steps, driver, _model = self._run(decisions, max_steps=12)
+        self.assertTrue(manifest["ok"], manifest)
+        self.assertEqual(manifest["stopped_reason"], "policy_stop")
+        self.assertIsNone(manifest["error"])
+        # Ровно limit подряд policy-ошибок, затем мягкая остановка.
+        error_steps = [st for st in steps if st["result"] == "error"]
+        self.assertEqual(len(error_steps), limit)
+        self.assertEqual(manifest["steps"], 2 + limit)
+        # Findings/evidence сохранены, чужой URL не открывался.
+        self.assertGreaterEqual(len(manifest["evidence"]), 1)
+        self.assertEqual(driver.calls, [("goto", FAIN_URL), ("scroll", 100)])
+
+    def test_policy_error_counter_resets_after_success(self) -> None:
+        limit = tub.MAX_CONSECUTIVE_POLICY_ERRORS
+        decisions = [
+            {"action": "goto", "target": OFF_URL, "reason": "раз"},
+            {"action": "goto", "target": OFF_URL, "reason": "два"},
+            {"action": "scroll", "target": "50", "reason": "успех"},
+        ]
+        if limit >= 3:
+            pass
+        decisions += [
+            {"action": "goto", "target": OFF_URL, "reason": "снова"},
+            {"action": "stop", "reason": "итог"},
+        ]
+        manifest, steps, driver, _model = self._run(decisions, max_steps=8)
+        self.assertTrue(manifest["ok"], manifest)
+        self.assertEqual(manifest["stopped_reason"], "model_stop")
+        self.assertEqual(driver.calls, [("goto", FAIN_URL), ("scroll", 50)])
+
+    def test_policy_stop_without_evidence_is_not_success(self) -> None:
+        limit = tub.MAX_CONSECUTIVE_POLICY_ERRORS
+        decisions = [{"action": "goto", "target": OFF_URL}] * (limit + 1)
+        manifest, steps, driver, _model = self._run(decisions, max_steps=2 + limit)
         self.assertFalse(manifest["ok"])
+        self.assertEqual(manifest["stopped_reason"], "policy_stop")
         self.assertEqual(manifest["error"]["class"], "action")
         self.assertEqual(manifest["error"]["source"], "policy")
-        self.assertIn("credential/destructive hint", manifest["error"]["message"])
+        self.assertEqual(manifest["evidence"], [])
         self.assertEqual(driver.calls, [("goto", FAIN_URL)])
+
+    def test_session_init_failure_still_error(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = FakeDriver()
+
+            def boom(url: str) -> dict:
+                raise tub.BrowserUserError("action", "goto failed: net::ERR")
+
+            driver.goto = boom  # type: ignore[method-assign]
+            manifest = tub.run_browser_session(
+                driver, FakeModel([{"action": "stop", "reason": "x"}]),
+                Path(tmp), live_url=FAIN_URL, allowed_prefixes=[FAIN_URL],
+                max_steps=4,
+            )
+            self.assertFalse(manifest["ok"])
+            self.assertEqual(manifest["stopped_reason"], "error")
+            self.assertIn("goto failed", manifest["error"]["message"])
+
+    def test_decision_prompt_includes_policy_rejection(self) -> None:
+        obs = {
+            "url": FAIN_URL,
+            "title": "Fain",
+            "scroll_y": 0,
+            "scroll_max_y": 100,
+            "elements": [],
+            "digest": "feed",
+            "policy_rejection": "target URL outside allowlist: https://evil.example/x",
+        }
+        prompt = tub.decision_prompt(obs, [FAIN_URL], strategy="goal", task_text="цель")
+        self.assertIn("ОТКЛОНЕНО политикой", prompt)
+        self.assertIn("outside allowlist", prompt)
+        # Без отказа промпт прежний (блока нет).
+        clean = dict(obs)
+        clean.pop("policy_rejection")
+        self.assertNotIn("ОТКЛОНЕНО политикой", tub.decision_prompt(clean, [FAIN_URL]))
 
 
 class ErrorTaxonomyTest(unittest.TestCase):
@@ -852,7 +1008,8 @@ class BrowserHardeningT95Test(unittest.TestCase):
                         "action": "goto",
                         "target": FAIN_URL + "../admin",
                         "reason": "traversal",
-                    }
+                    },
+                    {"action": "stop", "reason": "done"},
                 ]
             )
             manifest = tub.run_browser_session(
@@ -863,9 +1020,12 @@ class BrowserHardeningT95Test(unittest.TestCase):
                 allowed_prefixes=[FAIN_URL],
                 max_steps=4,
             )
-            self.assertFalse(manifest["ok"])
-            self.assertEqual(manifest["error"]["class"], "action")
-            self.assertIn("outside allowlist", manifest["error"]["message"])
+            self.assertTrue(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[1]["result"], "error")
+            self.assertEqual(steps[1]["error"]["class"], "action")
+            self.assertEqual(steps[1]["error"]["source"], "policy")
+            self.assertIn("outside allowlist", steps[1]["error"]["message"])
             # Начальный goto получил канонический URL, traversal-goto не вызывался.
             self.assertEqual(driver.calls, [("goto", FAIN_URL)])
 
@@ -1027,16 +1187,23 @@ class BrowserHardeningT95Test(unittest.TestCase):
             driver = FakeDriver()
             manifest = tub.run_browser_session(
                 driver,
-                FakeModel([{"action": "click", "target": "button", "reason": "any"}]),
+                FakeModel(
+                    [
+                        {"action": "click", "target": "button", "reason": "any"},
+                        {"action": "stop", "reason": "done"},
+                    ]
+                ),
                 out_dir,
                 live_url=FAIN_URL,
                 allowed_prefixes=[FAIN_URL],
                 max_steps=4,
             )
-            self.assertFalse(manifest["ok"])
-            self.assertEqual(manifest["error"]["class"], "action")
-            self.assertEqual(manifest["error"]["source"], "policy")
-            self.assertIn("too generic", manifest["error"]["message"])
+            self.assertTrue(manifest["ok"])
+            steps = read_trace(out_dir)
+            self.assertEqual(steps[1]["result"], "error")
+            self.assertEqual(steps[1]["error"]["class"], "action")
+            self.assertEqual(steps[1]["error"]["source"], "policy")
+            self.assertIn("too generic", steps[1]["error"]["message"])
             self.assertEqual(driver.calls, [("goto", FAIN_URL)])
 
     def test_initial_goto_writes_step_zero(self) -> None:
@@ -1123,7 +1290,8 @@ class ReviewFixes47Test(unittest.TestCase):
                             "action": "goto",
                             "target": "ftp://bob:p4ssw0rd@example.com/x?token=tok12345",
                             "reason": "check https://carol:pw99@example.com/path",
-                        }
+                        },
+                        {"action": "stop", "reason": "done"},
                     ]
                 ),
                 out_dir,
@@ -1131,9 +1299,11 @@ class ReviewFixes47Test(unittest.TestCase):
                 allowed_prefixes=[FAIN_URL],
                 max_steps=4,
             )
-            self.assertFalse(manifest["ok"])
-            self.assertEqual(manifest["error"]["class"], "action")
-            self.assertIn("outside allowlist", manifest["error"]["message"])
+            self.assertTrue(manifest["ok"])
+            step = read_trace(out_dir)[1]
+            self.assertEqual(step["result"], "error")
+            self.assertEqual(step["error"]["class"], "action")
+            self.assertIn("outside allowlist", step["error"]["message"])
             trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
             manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
             for leak in ("bob", "p4ssw0rd", "carol", "pw99", "tok12345"):
@@ -1171,7 +1341,8 @@ class ReviewFixes47Test(unittest.TestCase):
                             "action": "goto",
                             "target": FAIN_URL + "%2e%2e/admin",
                             "reason": "encoded traversal",
-                        }
+                        },
+                        {"action": "stop", "reason": "done"},
                     ]
                 ),
                 out_dir,
@@ -1179,9 +1350,11 @@ class ReviewFixes47Test(unittest.TestCase):
                 allowed_prefixes=[FAIN_URL],
                 max_steps=4,
             )
-            self.assertFalse(manifest["ok"])
-            self.assertEqual(manifest["error"]["class"], "action")
-            self.assertIn("outside allowlist", manifest["error"]["message"])
+            self.assertTrue(manifest["ok"])
+            step = read_trace(out_dir)[1]
+            self.assertEqual(step["result"], "error")
+            self.assertEqual(step["error"]["class"], "action")
+            self.assertIn("outside allowlist", step["error"]["message"])
             self.assertEqual(driver.calls, [("goto", FAIN_URL)])
 
     def test_full_body_typeerror_fallback_capped(self) -> None:
@@ -1314,7 +1487,8 @@ class RereviewFixes47Test(unittest.TestCase):
                             "action": "goto",
                             "target": scheme_rel,
                             "reason": "scheme-relative redirect",
-                        }
+                        },
+                        {"action": "stop", "reason": "done"},
                     ]
                 ),
                 out_dir,
@@ -1322,9 +1496,11 @@ class RereviewFixes47Test(unittest.TestCase):
                 allowed_prefixes=[FAIN_URL],
                 max_steps=4,
             )
-            self.assertFalse(manifest["ok"])
-            self.assertEqual(manifest["error"]["class"], "action")
-            self.assertIn("outside allowlist", manifest["error"]["message"])
+            self.assertTrue(manifest["ok"])
+            step = read_trace(out_dir)[1]
+            self.assertEqual(step["result"], "error")
+            self.assertEqual(step["error"]["class"], "action")
+            self.assertIn("outside allowlist", step["error"]["message"])
             trace_text = (out_dir / tub.TRACE_NAME).read_text(encoding="utf-8")
             manifest_text = (out_dir / tub.MANIFEST_NAME).read_text(encoding="utf-8")
             for leak in ("bob", "p4ssw0rd", "token="):
