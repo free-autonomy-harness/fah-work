@@ -483,6 +483,68 @@ class SchemeRunTest(unittest.TestCase):
             self.assertIn("click failed", broken[0]["text"])
             self.assertEqual(entry["metrics"]["error"]["class"], "action")
 
+    def test_policy_blocked_goto_in_b_does_not_flip_report_to_partial(self) -> None:
+        # Живой кейс 01.01: B (goal, task 3391 chars про migrated project)
+        # пробует goto вне allowlist -> шаг фиксируется error, сессия жива,
+        # кандидат B не error, отчёт completed (не partial/error).
+        off_url = "https://free-autonomy-harness.github.io/harness-fain/"
+        scripts = {
+            "explore": [
+                {"action": "scroll", "target": "10", "reason": "A: непонятно меню"},
+            ],
+            "goal": [
+                {"action": "goto", "target": off_url, "reason": "иду на live URL проекта"},
+                {"action": "click", "target": "text=Settings", "reason": "B: Settings работает"},
+            ],
+        }
+        base_section = valid_section()
+        base_section["candidate_C"] = {
+            "name": "C", "strategy": "verify", "knows_task": True,
+            "max_steps": 4, "model_route": "nemotron-super-vl-nvidia",
+        }
+        base_section["confirmation"] = {"min_evidence_steps": 1}
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out_dir = Path(tmp.name) / "out"
+        config = tuh.parse_section(base_section)
+
+        def model_factory(spec, task_text, model, prefixes, timeout, context=""):
+            if spec.name == "C":
+                return ScriptedModel(
+                    [{"action": "scroll", "target": "10", "reason": "A: непонятно меню"}]
+                )
+            return ScriptedModel([*scripts[spec.strategy], {"action": "stop", "reason": "stop"}])
+
+        report = tuh.run_harness2(
+            config=config,
+            base_url=BASE_URL,
+            task_text=TASK,
+            out_dir=out_dir,
+            task_source="task_file",
+            driver_factory=lambda: FakeDriver(),
+            model_factory=model_factory,
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["status"], "completed")
+        self.assertIsNone(report["error"])
+        b_entry = report["candidates"]["B"]
+        self.assertEqual(b_entry["status"], "ok")
+        self.assertIsNone(b_entry["error"])
+        self.assertEqual(b_entry["metrics"]["stopped_reason"], "model_stop")
+        # Policy-шаг остался в трассе как error, но findings B сохранены.
+        b_trace = [
+            json.loads(line)
+            for line in (out_dir / "B" / tuh.TRACE_NAME).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        policy_step = next(r for r in b_trace if r.get("result") == "error")
+        self.assertEqual(policy_step["error"]["source"], "policy")
+        self.assertIn("outside allowlist", policy_step["error"]["message"])
+        self.assertTrue(any("Settings работает" in f["text"] for f in b_entry["findings"]))
+        # C-верификация A-находки не потерялась (verified_findings > 0).
+        self.assertGreaterEqual(len(report["verified_findings"]), 1, report["unconfirmed_findings"])
+
     def test_browser_unavailable_is_skip(self) -> None:
         def unavailable():
             raise tub.BrowserUnavailable("browser runtime unavailable: playwright is not installed")
