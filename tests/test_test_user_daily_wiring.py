@@ -622,7 +622,9 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertLess(probe_idx, ingest_idx)
         self.assertLess(ingest_idx, upload_idx)
         step = self._step("Ingest confirmed browser findings")
-        self.assertEqual(step["if"], "github.event.inputs.browser_steps != 'false'")
+        self.assertEqual(
+            step["if"], "always() && github.event.inputs.browser_steps != 'false'"
+        )
         self.assertIn("scripts/test_user.py", step["run"])
         self.assertIn("--ingest-browser-only", step["run"])
         self.assertIn("--dry-run", step["run"])
@@ -636,15 +638,19 @@ class WorkflowWiringTest(unittest.TestCase):
         bs = triggers["workflow_dispatch"]["inputs"]["browser_steps"]
         self.assertEqual(bs["type"], "boolean")
         self.assertIs(bs["default"], True)
-        # Все три шага (task/probe/ingest) — под одним default-on условием.
+        # task/probe — под прежним default-on условием; ingest добавляет
+        # always(), чтобы забрать findings A/B/C после падения probe.
         for name in (
             "Browser scheme task (issue title+body)",
             "Browser-driven multi-step probe",
-            "Ingest confirmed browser findings",
         ):
             self.assertEqual(
                 self._step(name)["if"], "github.event.inputs.browser_steps != 'false'"
             )
+        self.assertEqual(
+            self._step("Ingest confirmed browser findings")["if"],
+            "always() && github.event.inputs.browser_steps != 'false'",
+        )
 
 
 if __name__ == "__main__":
