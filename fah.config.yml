@@ -76,6 +76,13 @@ providers:
 # TEST_USER_SCHEME_ASSEMBLER_MAX_STEPS, TEST_USER_SCHEME_MIN_EVIDENCE_STEPS.
 # Мусор в секции/env — ошибка (fail-closed).
 test_user:
+  # Text-only повтор той же модели после HTTP 503 на запросе с картинками
+  # (NVIDIA content safety screening 503 для image_url с 2026-12-19):
+  # один повтор без image_url, с HTML-дайджестом; успех не открывает
+  # breaker. Env-override: HARNESS_TEST_USER_IMAGE_FALLBACK (1/0/true/false);
+  # пустой/мусорный env или значение -> default true.
+  review:
+    image_fallback: true
   harness2:
     enabled: true
     parallel: true

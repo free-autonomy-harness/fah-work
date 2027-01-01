@@ -84,9 +84,13 @@ class FakeTransport:
 
     def __call__(
         self, api_key, *, prompt, issue_text, screenshots,
-        evidence="", model, timeout=180,
+        evidence="", digest="", model, timeout=180, attach_images=True,
     ):
-        self.calls.append({"model": model, "timeout": timeout, "at": self.clock.now})
+        self.calls.append({
+            "model": model, "timeout": timeout, "at": self.clock.now,
+            "screenshots": list(screenshots), "digest": digest,
+            "attach_images": attach_images,
+        })
         if self.cost is not None:
             self.clock.advance(self.cost(timeout))
         value = self.outcomes.pop(0)
