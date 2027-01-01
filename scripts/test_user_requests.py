@@ -51,6 +51,9 @@ RETRY_LABEL = "harness:retry"
 # silently suppressed) and the run must escalate by a witness comment on the
 # parent review issue.
 UNRESOLVED_CLOSED_REASON = "unresolved closed duplicate"
+# Служебная причина записи test-user-dedup.json для открытого дубля,
+# схлопнутого в канонический witness (не подавление находки-кандидата).
+OPEN_DUPLICATE_REASON = "open_duplicate"
 DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
 # Markers of the two bot comments that can carry live resolution proof:
 # publish's merge summary ("- PR: <url> (`<merge sha>`)") and the SPEC note
@@ -356,7 +359,7 @@ class DuplicateResult:
         """
         return cls(
             key=record.identity.key,
-            reason="open_duplicate",
+            reason=OPEN_DUPLICATE_REASON,
             duplicate_of=f"{record.repo}#{record.duplicate_of}",
             match="key",
             witness_class=record.witness_class,

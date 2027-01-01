@@ -777,6 +777,12 @@ class WorkflowIntegrationTest(unittest.TestCase):
 
     def test_all_browser_steps_are_default_on(self) -> None:
         steps = self.doc["jobs"]["review"]["steps"]
+        # Ingest может идти и после падения probe (always() из work#219):
+        # оба варианта условия сохраняют default-on семантику browser_steps.
+        allowed_if = {
+            "github.event.inputs.browser_steps != 'false'",
+            "always() && github.event.inputs.browser_steps != 'false'",
+        }
         for name in (
             "Browser scheme task (issue title+body)",
             "Browser-driven multi-step probe",
