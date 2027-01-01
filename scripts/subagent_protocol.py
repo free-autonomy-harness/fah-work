@@ -206,6 +206,8 @@ class SubagentResponse:
     @staticmethod
     def from_json(data: str) -> "SubagentResponse":
         d = json.loads(data)
+        if not isinstance(d, dict):
+            raise ValueError("response must be object")
         files = d.get("files") or []
         return SubagentResponse(
             id=d["id"], status=d["status"], result=d.get("result", ""),

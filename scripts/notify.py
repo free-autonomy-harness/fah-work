@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.json_bounds import loads_bounded, read_regular_bytes  # noqa: E402
 from scripts.progress import MARKER, render, redact  # noqa: E402
 
 # cost_report лежит в одном каталоге с notify (P2.3): при запуске как
@@ -165,11 +166,8 @@ def load_agent_state(artifact_dir: Path) -> dict[str, Any]:
     if path is None:
         return {}
     try:
-        with path.open("rb") as fh:
-            raw = fh.read(AGENT_STATE_MAX_BYTES + 1)
+        raw = read_regular_bytes(path, AGENT_STATE_MAX_BYTES)
     except OSError:
-        return {}
-    if len(raw) > AGENT_STATE_MAX_BYTES:
         return {}
     try:
         data = json.loads(raw.decode("utf-8", "replace"))
@@ -799,7 +797,11 @@ def main() -> int:
         try:
             event_path = os.environ.get("GITHUB_EVENT_PATH")
             if event_path and Path(event_path).exists():
-                event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+                event_max_bytes = 4 * 1024 * 1024
+                event = loads_bounded(
+                    read_regular_bytes(event_path, event_max_bytes).decode("utf-8"),
+                    max_chars=event_max_bytes,
+                )
                 run = event.get("workflow_run") or {}
                 run_id = run.get("id")
                 token = os.environ.get("GH_TOKEN", "").strip()
@@ -844,7 +846,15 @@ def _main() -> int:
     if not event_path or not Path(event_path).exists():
         print("error: GITHUB_EVENT_PATH is missing", file=sys.stderr)
         return 1
-    event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    event_max_bytes = 4 * 1024 * 1024
+    try:
+        event = loads_bounded(
+            read_regular_bytes(event_path, event_max_bytes).decode("utf-8"),
+            max_chars=event_max_bytes,
+        )
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"error: cannot read GITHUB_EVENT_PATH: {type(exc).__name__}", file=sys.stderr)
+        return 1
     run = event.get("workflow_run") or {}
     run_id = run.get("id")
     if not run_id:

@@ -38,6 +38,7 @@ workflow передал head живого PR). Патч считается от�
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -57,7 +58,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import run_chain  # noqa: E402
-from scripts.json_bounds import loads_bounded  # noqa: E402
+from scripts.json_bounds import loads_bounded, read_regular_bytes  # noqa: E402
 
 RESULT_VERSION = 1
 RESULT_KIND = "review-fix-result"
@@ -426,19 +427,13 @@ def load_task(
     """
     task_path = Path(path)
     try:
-        size = task_path.stat().st_size
+        raw = read_regular_bytes(task_path, MAX_TASK_BYTES)
     except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise ReviewFixRunError(
+                f"task file is too large (> {MAX_TASK_BYTES} bytes)"
+            ) from None
         raise ReviewFixRunError(f"cannot read task file: {exc}") from None
-    _require(
-        size <= MAX_TASK_BYTES,
-        f"task file is too large ({size} bytes > {MAX_TASK_BYTES})",
-    )
-    with task_path.open("rb") as handle:
-        raw = handle.read(MAX_TASK_BYTES + 1)
-    _require(
-        len(raw) <= MAX_TASK_BYTES,
-        f"task file is too large ({len(raw)} bytes > {MAX_TASK_BYTES})",
-    )
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -508,8 +503,10 @@ def check_exact_head(
 
 def load_chain(path: str | Path, disabled_routes: str = "") -> list[dict[str, Any]]:
     """Цепочка маршрутов через run_chain.validate_chain (без изменений)."""
+    chain_max_bytes = 1024 * 1024
     try:
-        chain = loads_bounded(Path(path).read_text(encoding="utf-8"))
+        raw = read_regular_bytes(path, chain_max_bytes)
+        chain = loads_bounded(raw.decode("utf-8"), max_chars=chain_max_bytes)
     except OSError as exc:
         raise ReviewFixRunError(f"cannot read chain: {exc}") from None
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:

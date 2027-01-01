@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.json_bounds import loads_bounded, read_regular_bytes  # noqa: E402
 from scripts.subagent_protocol import (  # noqa: E402
     RoleError,
     SelfCallError,
@@ -109,7 +110,9 @@ def _load_chain(path: Path = DEFAULT_CHAIN) -> list[dict[str, Any]]:
     Битый JSON, не-список и не-объект в списке одинаково fail-closed:
     ValueError с понятным сообщением вместо AttributeError из глубины.
     """
-    chain = json.loads(path.read_text(encoding="utf-8"))
+    chain_max_bytes = 1024 * 1024
+    raw = read_regular_bytes(path, chain_max_bytes)
+    chain = loads_bounded(raw.decode("utf-8"), max_chars=chain_max_bytes)
     if not isinstance(chain, list):
         raise ValueError(f"model chain must be a list: {path}")
     routes: list[dict[str, Any]] = []
@@ -462,7 +465,7 @@ class SubagentMonitor:
         )
         try:
             data = json.loads(proc.stdout.strip().splitlines()[-1])
-        except (json.JSONDecodeError, IndexError) as exc:
+        except (ValueError, RecursionError, IndexError) as exc:
             # Тела stdout/stderr и traceback'и могут цитировать env-ключ
             # маршрута: маскируем и его, и секреты из окружения до
             # дальнейшего подъёма в SubagentResponse.error.

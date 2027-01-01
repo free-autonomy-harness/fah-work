@@ -9,12 +9,42 @@ with a plain ``ValueError`` before/while parsing.
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
+import os
+import stat
+from pathlib import Path
 from typing import Any
 
 JSON_MAX_DEPTH = 100
 DEFAULT_MAX_CHARS = 32 * 1024 * 1024
+
+
+def read_regular_bytes(path: str | Path, max_bytes: int) -> bytes:
+    """Read a regular file without following symlinks or blocking on FIFOs."""
+    target = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(target, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"{target.name} is not a regular file")
+        if st.st_size > max_bytes:
+            raise OSError(errno.EFBIG, f"{target.name} exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OSError(errno.EFBIG, f"{target.name} exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def _reject_constant(value: str) -> Any:
